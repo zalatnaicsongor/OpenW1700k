@@ -1,0 +1,139 @@
+name: Sync upstream ubi2
+
+on:
+  schedule:
+    - cron: '37 1 * * *'
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Check what would change without pushing
+        type: boolean
+        default: true
+
+permissions: {}
+
+concurrency:
+  group: ubi2-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    if: github.repository == 'zalatnaicsongor/OpenW1700k' && (github.event_name == 'schedule' || github.ref == 'refs/heads/main')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Fetch and verify the tracked branch
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+          ALLOW_REWRITE: ${{ vars.UBI2_ALLOW_MIRROR_REWRITE || 'true' }}
+        run: |
+          set -euo pipefail
+
+          readonly fork_url='https://github.com/zalatnaicsongor/OpenW1700k.git'
+          readonly upstream_url='https://github.com/OpenWRT-fanboy/OpenW1700k.git'
+          readonly target='refs/heads/ubi2'
+          readonly marker='refs/heads/automation/ubi2-last-synced'
+
+          workdir=$(mktemp -d)
+          trap 'rm -rf -- "$workdir"' EXIT
+          cd "$workdir"
+          git init -q
+          git remote add origin "$fork_url"
+          git remote add upstream "$upstream_url"
+
+          # Scope the job token to the fork. Do not check out or execute source files.
+          encoded=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          printf '::add-mask::%s\n' "$encoded"
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0="http.${fork_url}.extraHeader"
+          export GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $encoded"
+          export GIT_TERMINAL_PROMPT=0
+          unset GH_TOKEN encoded
+
+          git fetch --no-tags --filter=blob:none origin "$target:refs/remotes/origin/ubi2"
+          git fetch --no-tags --filter=blob:none upstream "$target:refs/remotes/upstream/ubi2"
+          old=$(git rev-parse --verify refs/remotes/origin/ubi2^{commit})
+          new=$(git rev-parse --verify refs/remotes/upstream/ubi2^{commit})
+          printf 'Fork ubi2: %s\nUpstream ubi2: %s\n' "$old" "$new"
+
+          if [[ "$old" != "$new" ]]; then
+            # New workflow files or changes to inherited workflows must be reviewed.
+            if ! git diff --quiet "$old" "$new" -- .github/workflows; then
+              echo '::error::Upstream changes workflow paths; review before updating ubi2.'
+              exit 1
+            fi
+          fi
+
+          if git merge-base --is-ancestor "$old" "$new"; then
+            ff=true
+          else
+            rc=$?
+            [[ $rc -eq 1 ]] || exit "$rc"
+            ff=false
+          fi
+
+          if [[ "${ALLOW_REWRITE:-}" != true ]]; then
+            if [[ "$old" == "$new" ]]; then
+              echo 'ubi2 is already up to date.'
+            elif [[ "$ff" != true ]]; then
+              echo '::error::Upstream ubi2 history changed or your fork has local commits; nothing was pushed.'
+              exit 1
+            elif [[ "${DRY_RUN:-}" == true ]]; then
+              echo "Dry run: would fast-forward ubi2 to $new."
+            else
+              git push --porcelain origin "$new:$target"
+            fi
+            exit
+          fi
+
+          # Owner approved exact mirror mode; only move an untouched mirror we can prove.
+          marker_old=$(git ls-remote --refs origin "$marker" | cut -f1)
+          if [[ -z "$marker_old" && "$old" == "$new" ]]; then
+            if [[ "${DRY_RUN:-}" == true ]]; then
+              echo "Dry run: would initialize mirror marker at verified upstream $new."
+            else
+              # Compare-and-swap expect no existing marker; do not move ubi2.
+              git push --porcelain "--force-with-lease=$marker:" origin "$new:$marker"
+            fi
+            exit
+          fi
+          if [[ "$marker_old" != "$old" ]]; then
+            echo '::error::Fork ubi2 differs from its last verified mirror tip, or has no marker. No refs changed.'
+            exit 1
+          fi
+          if [[ "$old" == "$new" ]]; then
+            echo 'ubi2 is already up to date.'
+            exit
+          fi
+          if [[ "${DRY_RUN:-}" == true ]]; then
+            if [[ "$ff" == true ]]; then
+              echo "Dry run: would fast-forward mirror and marker to $new."
+            else
+              echo "Dry run: would archive $old and mirror rebased upstream $new."
+            fi
+            exit
+          fi
+
+          leases=("--force-with-lease=$target:$old" "--force-with-lease=$marker:$old")
+          refspecs=("$new:$target" "$new:$marker")
+          if [[ "$ff" != true ]]; then
+            backup="refs/heads/automation/ubi2-backups/$old"
+            backup_old=$(git ls-remote --refs origin "$backup" | cut -f1)
+            if [[ -z "$backup_old" ]]; then
+              leases+=("--force-with-lease=$backup:")
+              refspecs+=("$old:$backup")
+            elif [[ "$backup_old" != "$old" ]]; then
+              echo '::error::Existing backup ref does not match expected tip; no refs changed.'
+              exit 1
+            else
+              leases+=("--force-with-lease=$backup:$old")
+              refspecs+=("$old:$backup")
+            fi
+          fi
+
+          # A concurrent change of ubi2 or marker rejects all updates, including backup.
+          git push --atomic --porcelain "${leases[@]}" origin "${refspecs[@]}"
