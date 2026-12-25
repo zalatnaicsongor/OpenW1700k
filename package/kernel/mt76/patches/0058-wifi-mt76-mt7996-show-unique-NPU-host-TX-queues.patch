@@ -1,0 +1,100 @@
+Subject: [PATCH] wifi: mt76: mt7996: show unique NPU host TX queues
+
+The existing per-band TX queue views can display one shared queue twice
+on MT7996. Show a root-readable snapshot keyed by actual unique host
+queue, its logical PHY alias mask, and the distinct WFDMA register ring
+and HIF selection. Include host/supplier recovery generation and pause
+state to distinguish an offline snapshot. No hardware register access,
+mailbox, packet logging or TX-path instrumentation; only existing software
+state, sampled when the debugfs file is read. Indices can wrap and the
+sample is not atomic or a native offload hit counter.
+---
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1337,6 +1337,75 @@
+ 	return 0;
+ }
+ 
++#ifdef CONFIG_MT76_NPU
++/* Read-only snapshot of host bookkeeping, not a radio/PPE packet counter.
++ * Band1 and band2 may alias the same queue. Its WFDMA register location
++ * is distinct from the NPU host adapter selector. Never read or program
++ * firmware/PCI registers solely for this diagnostic.
++ */
++static int mt7996_npu_tx_queues_show(struct seq_file *s, void *data)
++{
++	struct mt7996_dev *dev = s->private;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt76_queue *queues[__MT_MAX_BAND] = {};
++	unsigned int bands[__MT_MAX_BAND] = {};
++	struct airoha_npu *npu;
++	unsigned int i, j, count = 0;
++
++	mutex_lock(&mdev->mutex);
++	if (!is_mt7996(mdev) || !READ_ONCE(dev->recovery.hw_init_done) ||
++	    !mt76_npu_device_active(mdev)) {
++		seq_puts(s, "unavailable\n");
++		goto unlock;
++	}
++
++	npu = mt76_dereference(mdev->mmio.npu, mdev);
++	if (!npu) {
++		seq_puts(s, "unavailable\n");
++		goto unlock;
++	}
++
++	seq_printf(s, "host_generation=%u supplier_generation=%u online=%u paused=%u reset=%u restart=%u bypass5=%u\n",
++		   READ_ONCE(mdev->npu_generation), READ_ONCE(npu->generation),
++		   airoha_npu_is_online(npu), mt76_npu_paused(mdev),
++		   test_bit(MT76_RESET, &dev->mphy.state),
++		   test_bit(MT76_RESTART, &dev->mphy.state),
++		   READ_ONCE(dev->npu_bypass_5g));
++	seq_puts(s, "host software snapshot; indices are modulo, fields non-atomic, not PPE or over-air counters\n");
++
++	for (i = 0; i < __MT_MAX_BAND; i++) {
++		struct mt76_phy *phy = mdev->phys[i];
++		struct mt76_queue *q = phy ? phy->q_tx[MT_TXQ_BE] : NULL;
++
++		if (!q || !q->ndesc || !mt76_queue_is_npu_tx(q))
++			continue;
++
++		for (j = 0; j < count; j++)
++			if (queues[j] == q)
++				break;
++		if (j == count)
++			queues[count++] = q;
++		bands[j] |= BIT(i);
++	}
++
++	for (i = 0; i < count; i++) {
++		struct mt76_queue *q = queues[i];
++		unsigned int selector = FIELD_GET(MT_QFLAG_WED_RING, q->flags);
++
++		seq_printf(s, "host_selector=%u host_reg_ring=%u logical_band_mask=%#x physical_wfdma_ring=%u physical_hif=%u ndesc=%d queued=%d head=%u tail=%u blocked=%u stopped=%u\n",
++			   selector, selector + 2, bands[i], q->hw_idx,
++			   !!(q->flags & MT_QFLAG_HIF2), q->ndesc,
++			   READ_ONCE(q->queued), READ_ONCE(q->head),
++			   READ_ONCE(q->tail), READ_ONCE(q->blocked),
++			   READ_ONCE(q->stopped));
++	}
++unlock:
++	mutex_unlock(&mdev->mutex);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_npu_tx_queues);
++#endif
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1345,6 +1414,10 @@
+ 
+ 	debugfs_create_file("xmit-queues", 0400, dir, dev,
+ 			    &mt7996_xmit_queues_fops);
++#ifdef CONFIG_MT76_NPU
++	debugfs_create_file("npu_tx_queues", 0400, dir, dev,
++			    &mt7996_npu_tx_queues_fops);
++#endif
+ 	debugfs_create_file("tx_stats", 0400, dir, dev, &mt7996_tx_stats_fops);
+ 	debugfs_create_atomic_t("tx_nokey_drops", 0400, dir,
+ 				&dev->tx_nokey_drops);
