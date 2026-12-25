@@ -19,12 +19,13 @@ validate() {
 	mac "$WM" && mac "$AM" && [ "$WM" != "$AM" ] || fail 'Need two distinct unicast endpoint MACs'
 	[ "$WD" != "$WL" ] && [ "$BR" != "$WD" ] && [ "$BR" != "$WL" ] || fail 'Ports and bridge must differ'
 	case "$FAM" in ip|ipv6|both) :;; *) fail 'family must be ip, ipv6 or both';; esac
+	case "$DIR" in lan-to-wifi|both) :;; *) fail 'direction must be lan-to-wifi or both';; esac
 }
 cfg() { uci -q get "airoha_ap_bridge.main.$1"; }
 config() {
 	BR=$(cfg bridge) && WD=$(cfg wired_port) && WL=$(cfg wifi_port) &&
 	WM=$(cfg wired_mac | tr A-F a-f) && AM=$(cfg wifi_mac | tr A-F a-f) &&
-	FAM=$(cfg family) || fail 'Incomplete /etc/config/airoha_ap_bridge'
+	FAM=$(cfg family) && DIR=$(cfg direction) || fail 'Incomplete /etc/config/airoha_ap_bridge'
 	validate
 }
 driver() {
@@ -34,7 +35,7 @@ driver() {
 	MODE=$1; STATS=${1%/*}/ap_bridge_stats
 }
 read_state() {
-	IFS=' ' read -r BR WD WM WL AM FAM COOKIE <"$STATE/session" || fail 'Unreadable session record'
+	IFS=' ' read -r BR WD WM WL AM FAM DIR COOKIE <"$STATE/session" || fail 'Unreadable session record'
 	validate
 	case "$COOKIE" in ''|*[!0-9a-f]*) fail 'Invalid session cookie';; esac
 	[ "${#COOKIE}" = 32 ] || fail 'Invalid session cookie length'
@@ -124,6 +125,7 @@ rules() {
 	for p in $protos; do
 		"$1" "$WD" "$WM" "$WL" "$AM" "$p" || rc=1
 		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
+		[ "$DIR" = both ] || continue
 		"$1" "$WL" "$AM" "$WD" "$WM" "$p" || rc=1
 		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
 	done
@@ -177,15 +179,17 @@ start() {
 	[ "$(cfg enabled)" = 1 ] || fail 'Disabled; configure explicit endpoints and set enabled=1 first'
 	config; preflight
 	COOKIE=$(tr -d '-' <"$PROC/sys/kernel/random/uuid")
-	printf '%s %s %s %s %s %s %s\n' "$BR" "$WD" "$WM" "$WL" "$AM" "$FAM" "$COOKIE" >"$STATE/next"
+	printf '%s %s %s %s %s %s %s %s\n' "$BR" "$WD" "$WM" "$WL" "$AM" "$FAM" "$DIR" "$COOKIE" >"$STATE/next"
 	mv "$STATE/next" "$STATE/session"
 	rollback=1
-	ensure_clsact "$WD" && ensure_clsact "$WL" || fail 'Unable to attach clsact'
+	ensure_clsact "$WD" || fail 'Unable to attach wired clsact'
+	if [ "$DIR" = both ]; then ensure_clsact "$WL" || fail 'Unable to attach Wi-Fi clsact'; fi
 	printf '%s\n' "$BR" >"$MODE" && [ "$(cat "$MODE")" = "$BR" ] || fail 'Driver rejected AP-only mode'
-	rules install_rule || fail 'Cannot register both directions in hardware; reverting'
+	rules install_rule || fail 'Cannot register all selected templates in hardware; reverting'
 	[ "$(cat "$MODE")" = "$BR" ] || fail 'Driver disarmed the bridge during setup'
 	rollback=0
-	echo 'Registered both directions in hardware. A registered template is NOT proof of a payload hit.'
+	echo 'Registered the requested hardware-only template(s). WPA/SAE Wi-Fi uplink stays on CPU.'
+	echo 'A registered template or owned slot is NOT proof of a payload hit.'
 	cat "$STATS"
 }
 status_rule() { r=$(rule_state "$@") && printf '%s -> %s %s: %s\n' "$1" "$3" "$5" "$r"; }
@@ -203,5 +207,5 @@ case "$cmd" in
 	check) config; preflight; echo 'Userspace checks passed. Driver, tc and packet delivery are not tested by check.';;
 	start) start;;
 	stop) if [ -e "$STATE/session" ]; then read_state; revoke || fail 'Could not confirm full revocation; keep mode off and retry stop'; echo 'Revoked session; unrelated qdiscs and policies left intact.'; else echo 'No owned session.'; fi;;
-	status) printf 'driver mode: '; cat "$MODE"; cat "$STATS"; if [ -e "$STATE/session" ]; then read_state; rules status_rule; else echo 'No owned session.'; fi;;
+	status) echo 'Protected Wi-Fi uplink remains CPU-forwarded; owned_* are slots, not hits or bytes.'; printf 'driver mode: '; cat "$MODE"; cat "$STATS"; if [ -e "$STATE/session" ]; then read_state; rules status_rule; else echo 'No owned session.'; fi;;
 esac

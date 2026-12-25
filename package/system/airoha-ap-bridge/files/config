@@ -9,3 +9,6 @@ config session 'main'
 	option wifi_mac ''
 	# ip, ipv6, or both. Authorizes ALL selected IP traffic between this pair.
 	option family 'ip'
+	# WPA2/SAE receive requires host replay checks; don't arm useless uplink rules.
+	# both registers reverse permission as well, NOT a promise of uplink binds.
+	option direction 'lan-to-wifi'
