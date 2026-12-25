@@ -1,0 +1,40 @@
+Subject: [PATCH] net: airoha: reject TX completions for unmapped descriptors
+
+TX reclaim leaves the completed descriptor's DONE bit set. A duplicate
+completion for an unmapped entry can pass the DONE check while another
+packet remains queued and add an already-linked free entry to the list,
+corrupting both ownership and the queued count.
+
+Use the DMA mapping state as the software ownership check under the
+queue lock, before reclaiming an entry. This corresponds to the SDK's
+check that the completed descriptor is not already on the free list.
+The IRQ entry is still consumed, so invalid completions do not stall
+the IRQ FIFO.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 211d156..863bb12 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1361,6 +1361,13 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 		if (!q->queued)
+ 			goto unlock;
+ 
++		e = &q->entry[index];
++		/* A stale completion must not return an already free entry to
++		 * the list again or change the count of mapped descriptors.
++		 */
++		if (e->dma_type == AIROHA_DMA_UNMAPPED)
++			goto unlock;
++
+ 		desc = &q->desc[index];
+ 		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+ 
+@@ -1368,7 +1375,6 @@ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ 		    !(desc_ctrl & QDMA_DESC_DROP_MASK))
+ 			goto unlock;
+ 
+-		e = &q->entry[index];
+ 		skb = e->skb;
+ 		e->skb = NULL;
+ 
