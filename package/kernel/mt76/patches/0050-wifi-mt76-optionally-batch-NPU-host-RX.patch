@@ -1,0 +1,199 @@
+Subject: [PATCH] wifi: mt76: optionally batch host completion on MT7996 NPU RX
+
+Keep receive authorization and packet-number processing on the normal host
+path. Only bound how many ordinary data callbacks one poll can group.
+Disabled unless the operator chooses a batch size of 2, 4 or 8.
+
+diff --git a/npu.c b/npu.c
+index e3ff6f4..bd3816e 100644
+--- a/npu.c
++++ b/npu.c
+@@ -5,12 +5,15 @@
+  */
+ #include <linux/jhash.h>
+ #include <linux/kernel.h>
++#include <linux/moduleparam.h>
++#include <linux/percpu.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ 
+ #include "mt76.h"
+ #include "dma.h"
+ #include "mt76_connac.h"
++#include "mt76_connac3_mac.h"
+ 
+ #define MT76_NPU_RX_BUF_SIZE	(1800 + \
+ 				 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+@@ -183,7 +186,128 @@ static int mt76_npu_rx_check(struct mt76_queue *q, u16 *lens, u32 *info)
+ 	return count;
+ }
+ 
+-static int mt76_npu_rx_process_entry(struct napi_struct *napi)
++/*
++ * Scheduling only, never RX validation or PPE admission. Keep a batch local to
++ * one NAPI poll and its RCU section. Never wait for more traffic to arrive.
++ */
++static unsigned int npu_rx_batch = 1;
++
++static int mt76_npu_batch_set(const char *val, const struct kernel_param *kp)
++{
++	unsigned int n;
++	int ret;
++
++	ret = kstrtouint(val, 10, &n);
++	if (ret)
++		return ret;
++	if (n != 1 && n != 2 && n != 4 && n != 8)
++		return -EINVAL;
++	WRITE_ONCE(*(unsigned int *)kp->arg, n);
++	return 0;
++}
++
++static const struct kernel_param_ops mt76_npu_batch_ops = {
++	.set = mt76_npu_batch_set,
++	.get = param_get_uint,
++};
++module_param_cb(npu_rx_batch, &mt76_npu_batch_ops, &npu_rx_batch, 0600);
++MODULE_PARM_DESC(npu_rx_batch, "Experimental MT7996 NPU host RX batch: 1 (default), 2, 4, 8");
++
++struct mt76_npu_rx_batch {
++	u32 key;
++	unsigned int limit, pending, submitted, drains;
++};
++
++static DEFINE_PER_CPU(unsigned long, mt76_npu_batch_inputs);
++static DEFINE_PER_CPU(unsigned long, mt76_npu_batch_drains);
++
++static int mt76_npu_batch_stats_get(char *buf, const struct kernel_param *kp)
++{
++	u64 inputs = 0, drains = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		inputs += READ_ONCE(per_cpu(mt76_npu_batch_inputs, cpu));
++		drains += READ_ONCE(per_cpu(mt76_npu_batch_drains, cpu));
++	}
++	return scnprintf(buf, PAGE_SIZE, "inputs=%llu data_drains=%llu\n",
++			 inputs, drains);
++}
++
++static const struct kernel_param_ops mt76_npu_batch_stats_ops = {
++	.get = mt76_npu_batch_stats_get,
++};
++module_param_cb(npu_rx_batch_stats, &mt76_npu_batch_stats_ops, NULL, 0400);
++MODULE_PARM_DESC(npu_rx_batch_stats, "Approximate host scheduling totals in experimental batches; not packets or hardware hits");
++
++/* Inspect only the fixed, linear RXD base. Control/MCU notifications, native
++ * 802.11 frames, errors and unrecognised formats keep the old ordering. This
++ * key merely limits coalescing; none of these bits attest packet security.
++ */
++static u32 mt76_npu_rx_batch_key(const struct sk_buff *skb)
++{
++	const __le32 *rxd = (const __le32 *)skb->data;
++	const u32 mesh = MT_RXD0_MESH | MT_RXD0_MHCP;
++	u32 w1, w2, w3, cipher;
++
++	if (skb_headlen(skb) < 8 * sizeof(*rxd) ||
++	    le32_get_bits(rxd[0], MT_RXD0_PKT_TYPE) != PKT_TYPE_NORMAL ||
++	    (le32_to_cpu(rxd[0]) & mesh) == mesh)
++		return 0;
++	w1 = le32_to_cpu(rxd[1]);
++	w2 = le32_to_cpu(rxd[2]);
++	w3 = le32_to_cpu(rxd[3]);
++	if (!(w2 & MT_RXD2_NORMAL_HDR_TRANS) ||
++	    w1 & (MT_RXD1_NORMAL_CM | MT_RXD1_NORMAL_CLM |
++		  MT_RXD1_NORMAL_ICV_ERR | MT_RXD1_NORMAL_TKIP_MIC_ERR) ||
++	    w2 & (MT_RXD2_NORMAL_FRAG | MT_RXD2_NORMAL_NDATA |
++		  MT_RXD2_NORMAL_NULL_FRAME | MT_RXD2_NORMAL_AMSDU_ERR |
++		  MT_RXD2_NORMAL_HDR_TRANS_ERROR | MT_RXD2_NORMAL_MAX_LEN_ERROR |
++		  MT_RXD2_NORMAL_MU_BAR | MT_RXD2_NORMAL_INT_FRAME) ||
++	    w3 & MT_RXD3_NORMAL_FCS_ERR ||
++	    FIELD_GET(MT_RXD3_NORMAL_ADDR_TYPE, w3) != MT_RXD3_NORMAL_U2M)
++		return 0;
++	cipher = FIELD_GET(MT_RXD2_NORMAL_SEC_MODE, w2);
++	if (cipher != MT_CIPHER_AES_CCMP && cipher != MT_CIPHER_CCMP_256 &&
++	    cipher != MT_CIPHER_GCMP && cipher != MT_CIPHER_GCMP_256)
++		return 0;
++	return 1 + ((w1 & (MT_RXD1_NORMAL_WLAN_IDX | MT_RXD1_NORMAL_KEY_ID |
++			   MT_RXD1_NORMAL_BAND_IDX)) |
++		    FIELD_PREP(GENMASK(16, 12), cipher));
++}
++
++static void mt76_npu_rx_drain(struct mt76_dev *dev, enum mt76_rxq_id qid,
++			      struct napi_struct *napi, struct mt76_npu_rx_batch *b)
++{
++	if (!b->pending)
++		return;
++	mt76_rx_poll_complete(dev, qid, napi);
++	b->pending = 0;
++	b->drains++;
++}
++
++static void mt76_npu_rx_submit(struct mt76_dev *dev, enum mt76_rxq_id qid,
++			       struct napi_struct *napi, struct mt76_npu_rx_batch *b,
++			       struct sk_buff *skb, u32 *info)
++{
++	u32 key = b->limit > 1 ? mt76_npu_rx_batch_key(skb) : 0;
++
++	if (b->pending && key != b->key)
++		mt76_npu_rx_drain(dev, qid, napi, b);
++	dev->drv->rx_skb(dev, qid, skb, info);
++	if (!key) {
++		mt76_rx_poll_complete(dev, qid, napi);
++		return;
++	}
++
++	b->key = key;
++	b->submitted++;
++	if (++b->pending == b->limit)
++		mt76_npu_rx_drain(dev, qid, napi, b);
++}
++
++static int mt76_npu_rx_process_entry(struct napi_struct *napi,
++				     struct mt76_npu_rx_batch *batch)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
+@@ -248,10 +372,8 @@ static int mt76_npu_rx_process_entry(struct napi_struct *napi)
+ 
+ out:
+ 	spin_unlock_bh(&q->lock);
+-	if (skb) {
+-		dev->drv->rx_skb(dev, qid, skb, &info);
+-		mt76_rx_poll_complete(dev, qid, napi);
+-	}
++	if (skb)
++		mt76_npu_rx_submit(dev, qid, napi, batch, skb, &info);
+ 
+ 	return ret;
+ }
+@@ -349,6 +471,7 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
+ 	struct mt76_queue *q = &dev->q_rx[qid];
++	struct mt76_npu_rx_batch batch = { .limit = 1 };
+ 	struct airoha_npu *npu;
+ 	unsigned long flags;
+ 	int done = 0, ret = 0;
+@@ -362,12 +485,20 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ 	if (!npu || mt76_npu_paused(dev) || !airoha_npu_is_online(npu))
+ 		goto out;
+ 
++	if (is_mt7996(dev) || is_mt7992(dev))
++		batch.limit = READ_ONCE(npu_rx_batch);
+ 	while (done < budget) {
+-		ret = mt76_npu_rx_process_entry(napi);
++		ret = mt76_npu_rx_process_entry(napi, &batch);
+ 		if (ret)
+ 			break;
+ 		done++;
+ 	}
++	/* Includes full budget, incomplete chain, empty ring and ENOMEM. */
++	mt76_npu_rx_drain(dev, qid, napi, &batch);
++	if (batch.submitted) {
++		this_cpu_add(mt76_npu_batch_inputs, batch.submitted);
++		this_cpu_add(mt76_npu_batch_drains, batch.drains);
++	}
+ 	mt76_npu_fill_rx_queue(dev, q);
+ 
+ 	/* The completed tail can still need an skb after its interrupt
