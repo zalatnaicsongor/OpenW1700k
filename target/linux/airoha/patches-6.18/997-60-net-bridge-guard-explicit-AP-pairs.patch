@@ -402,6 +402,32 @@ index 3613095..730db4e 100644
  	return err;
  }
  
+diff --git a/net/bridge/br_mst.c b/net/bridge/br_mst.c
+index 1654efd..b5e0e06 100644
+--- a/net/bridge/br_mst.c
++++ b/net/bridge/br_mst.c
+@@ -230,9 +230,12 @@ int br_mst_set_enabled(struct net_bridge *br, bool on,
+ 	if (br_opt_get(br, BROPT_MST_ENABLED) == on)
+ 		return 0;
+ 
++	br_ap_change_begin(br, NULL);
+ 	err = switchdev_port_attr_set(br->dev, &attr, extack);
+-	if (err && err != -EOPNOTSUPP)
++	if (err && err != -EOPNOTSUPP) {
++		br_ap_change_end(br);
+ 		return err;
++	}
+ 
+ 	if (on)
+ 		static_branch_inc(&br_mst_used);
+@@ -240,6 +243,7 @@ int br_mst_set_enabled(struct net_bridge *br, bool on,
+ 		static_branch_dec(&br_mst_used);
+ 
+ 	br_opt_toggle(br, BROPT_MST_ENABLED, on);
++	br_ap_change_end(br);
+ 	return 0;
+ }
+ 
 diff --git a/net/bridge/br_netlink.c b/net/bridge/br_netlink.c
 index c81e709..ef68428 100644
 --- a/net/bridge/br_netlink.c
