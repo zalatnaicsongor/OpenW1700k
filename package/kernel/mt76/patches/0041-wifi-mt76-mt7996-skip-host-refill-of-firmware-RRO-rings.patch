@@ -1,0 +1,32 @@
+Subject: [PATCH] wifi: mt76: mt7996: skip host RRO NAPI on NPU rings
+
+NPU initialization already transfers RRO descriptor ownership. Do not initialize host NAPI or fill these queues afterward; their registers now point at firmware-owned descriptors. Keep the existing host-only and WED paths, and host-facing NPU0/1 unchanged.
+
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 499bad0..7a785aa 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -669,6 +669,12 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
+ 		return;
+ 	}
+ 
++	/* NPU firmware owns these RRO queues and has already replaced their
++	 * descriptor bases. Only NPU0/NPU1 are host-facing receive rings.
++	 */
++	if (mt76_npu_device_active(&dev->mt76))
++		return;
++
+ 	if (is_mt7996(&dev->mt76)) {
+ 		mt76_queue_rx_init(dev, MT_RXQ_MSDU_PAGE_BAND1,
+ 				   mt76_dma_rx_poll);
+@@ -692,8 +698,7 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev)
+ 				   mt76_dma_rx_poll);
+ 	}
+ 
+-	if (!mt76_npu_device_active(&dev->mt76))
+-		mt7996_irq_enable(dev, MT_INT_RRO_RX_DONE);
++	mt7996_irq_enable(dev, MT_INT_RRO_RX_DONE);
+ }
+ 
+ int mt7996_dma_init(struct mt7996_dev *dev)
