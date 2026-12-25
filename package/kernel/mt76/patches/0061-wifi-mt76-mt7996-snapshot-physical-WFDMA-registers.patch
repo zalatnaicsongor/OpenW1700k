@@ -1,0 +1,371 @@
+Subject: [PATCH] wifi: mt76: mt7996: snapshot physical WFDMA registers
+
+Expose a root-readable, on-demand diagnostic for physical WFDMA status
+and ring progress, distinct from NPU host adapter queues. Use only the
+known existing MT7996 IRQ/busy aliases and initialized radio ring MMIO
+pointers after exact identity/range validation. Deduplicate aliased TX
+queues, label physical HIF and BAR access, and exclude special RRO,
+NPU host and WED queues. Avoid reset/recovery, detached/offline or narrow
+BAR windows. Reject a racing recovery generation and all-ones globals.
+
+No descriptor addresses/content, writes, mailbox commands, packet logs
+or per-packet overhead. Raw non-atomic hardware indices are not traffic
+or PPE hit counters. Use the existing device mutex, without waiting for
+it on a diagnostic read.
+---
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -3,12 +3,15 @@
+  * Copyright (C) 2022 MediaTek Inc.
+  */
+ 
++#include <linux/capability.h>
+ #include <linux/math64.h>
++#include <linux/pci.h>
+ #include <linux/relay.h>
+ #include "mt7996.h"
+ #include "eeprom.h"
+ #include "mcu.h"
+ #include "mac.h"
++#include "../dma.h"
+ 
+ #define FW_BIN_LOG_MAGIC	0x44d9c99a
+ 
+@@ -1406,6 +1409,328 @@
+ DEFINE_SHOW_ATTRIBUTE(mt7996_npu_tx_queues);
+ #endif
+ 
++/* The WFDMA register allowlist is separate from the NPU host queues. */
++struct mt7996_wfdma_hw_ring {
++	const char *name;
++	unsigned int band_mask;
++	u32 size, cpu, dma;
++	u8 idx, hif;
++	bool secondary_bar, valid;
++};
++
++struct mt7996_wfdma_hw_hif {
++	u32 glo, busy_ena, irq_status, irq_mask;
++};
++
++static bool mt7996_wfdma_hw_pci_ready(struct device *dev)
++{
++	struct pci_dev *pdev;
++
++	if (!dev || !dev_is_pci(dev))
++		return false;
++
++	pdev = to_pci_dev(dev);
++	return !pci_channel_offline(pdev) &&
++	       READ_ONCE(pdev->current_state) == PCI_D0;
++}
++
++static bool mt7996_wfdma_hw_ready(struct mt7996_dev *dev,
++				 unsigned int *running)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	const unsigned long bad = BIT(MT76_RESET) | BIT(MT76_RESTART) |
++		BIT(MT76_MCU_RESET) | BIT(MT76_REMOVED) |
++		BIT(MT76_STATE_POWER_OFF) | BIT(MT76_STATE_SUSPEND) |
++		BIT(MT76_STATE_PM) | BIT(MT76_STATE_WED_RESET);
++	unsigned int i, max_reg;
++	struct pci_dev *pdev;
++
++	lockdep_assert_held(&mdev->mutex);
++	if (!is_mt7996(mdev) || !READ_ONCE(dev->recovery.hw_init_done) ||
++	    READ_ONCE(dev->recovery.restart) ||
++	    READ_ONCE(dev->recovery.hw_full_reset) ||
++	    !test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state) ||
++	    !test_bit(MT76_STATE_REGISTERED, &dev->mphy.state) ||
++	    (READ_ONCE(dev->mphy.state) & bad) ||
++	    !mt76_is_mmio(mdev) || !mdev->mmio.regs ||
++	    !mt7996_wfdma_hw_pci_ready(mdev->dev) ||
++	    mtk_wed_device_active(&mdev->mmio.wed) ||
++	    mtk_wed_device_active(&mdev->mmio.wed_hif2))
++		return false;
++
++	pdev = to_pci_dev(mdev->dev);
++	max_reg = dev->hif2 ? MT_WFDMA0_PCIE1(0x208) :
++		  MT_WFDMA_EXT_CSR_HIF_MISC;
++	if (pci_resource_len(pdev, 0) < max_reg + sizeof(u32) ||
++	    (dev->hif2 && !mt7996_wfdma_hw_pci_ready(dev->hif2_dev)))
++		return false;
++
++	if (mt76_npu_device_active(mdev)) {
++#ifdef CONFIG_MT76_NPU
++		struct airoha_npu *npu = mt76_dereference(mdev->mmio.npu, mdev);
++
++		if (!npu || !dev->hif2 || !mdev->mmio.regs_hif2 ||
++		    mt76_npu_paused(mdev) || !airoha_npu_is_online(npu) ||
++		    READ_ONCE(mdev->npu_generation) != READ_ONCE(npu->generation))
++			return false;
++#else
++		return false;
++#endif
++	}
++
++	*running = 0;
++	for (i = 0; i < __MT_MAX_BAND; i++) {
++		struct mt76_phy *phy = mdev->phys[i];
++		unsigned long state;
++
++		if (!phy)
++			continue;
++
++		state = READ_ONCE(phy->state);
++		if (state & bad)
++			return false;
++		if (state & BIT(MT76_STATE_RUNNING))
++			*running |= BIT(i);
++	}
++
++	return *running != 0;
++}
++
++/* Match the same fixed WFDMA BAR windows used by mt76_dma_alloc_queue(),
++ * including the actual secondary BAR for NPU. Never read a special
++ * RRO/NPU-host queue register layout as a radio WFDMA ring.
++ */
++static bool mt7996_wfdma_hw_ring_read(struct mt7996_dev *dev,
++				     struct mt76_queue *q, bool tx,
++				     unsigned int idx,
++				     struct mt7996_wfdma_hw_ring *out)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	unsigned int ofs, reg;
++	void __iomem *base;
++	struct pci_dev *pdev;
++	bool secondary = false;
++	u8 hif;
++
++	if (!q || q->ndesc <= 0 || !q->regs || q->hw_idx != idx)
++		return false;
++
++	if (tx) {
++		if (idx != MT7996_TXQ_BAND0 && idx != MT7996_TXQ_BAND1 &&
++		    idx != MT7996_TXQ_BAND2)
++			return false;
++	} else if (idx > MT7996_RXQ_MSDU_PG_BAND2 || mt76_queue_is_npu_rx(q)) {
++		return false;
++	}
++
++	ofs = (tx ? 0x300 : 0x500) + idx * MT_RING_SIZE;
++	if (q->flags & MT_QFLAG_HIF2) {
++		if (!mt76_npu_device_active(mdev) || !dev->hif2 ||
++		    !dev->hif2_dev || !mdev->mmio.regs_hif2)
++			return false;
++
++		base = mdev->mmio.regs_hif2;
++		pdev = to_pci_dev(dev->hif2_dev);
++		reg = MT_WFDMA0_PCIE1(ofs);
++		hif = 1;
++		secondary = true;
++	} else {
++		base = mdev->mmio.regs;
++		pdev = to_pci_dev(mdev->dev);
++		reg = MT_WFDMA0(ofs);
++		hif = 0;
++		if (q->regs != base + reg && dev->hif2) {
++			reg = MT_WFDMA0_PCIE1(ofs);
++			hif = 1;
++		}
++	}
++
++	if (q->regs != base + reg ||
++	    pci_resource_len(pdev, 0) < reg + sizeof(*q->regs) ||
++	    !mt7996_wfdma_hw_pci_ready(&pdev->dev) ||
++	    (hif && !mt7996_wfdma_hw_pci_ready(dev->hif2_dev)))
++		return false;
++
++	out->idx = idx;
++	out->hif = hif;
++	out->secondary_bar = secondary;
++	/* No descriptor address or contents. The ring size register may
++	 * contain RRO mode bits, so retain the raw value.
++	 */
++	out->size = readl(&q->regs->ring_size);
++	if (out->size == U32_MAX)
++		return true;
++	out->cpu = readl(&q->regs->cpu_idx);
++	if (out->cpu == U32_MAX)
++		return true;
++	out->dma = readl(&q->regs->dma_idx);
++	out->valid = out->dma != U32_MAX;
++
++	return true;
++}
++
++static bool mt7996_wfdma_hw_hif_read(struct mt7996_dev *dev, unsigned int id,
++				     struct mt7996_wfdma_hw_hif *h)
++{
++	/* Exact driver's primary-BAR IRQ/busy aliases, fixed sub-1MiB
++	 * offsets. IRQ status is read before explicit W1C acknowledge in
++	 * the IRQ tasklet. Never acknowledge or mask it here.
++	 */
++	h->glo = mt76_rr(dev, id ? MT_WFDMA0_PCIE1(0x208) : MT_WFDMA0_GLO_CFG);
++	if (h->glo == U32_MAX)
++		return false;
++	h->busy_ena = mt76_rr(dev, id ? MT_WFDMA0_PCIE1_BUSY_ENA : MT_WFDMA0_BUSY_ENA);
++	if (h->busy_ena == U32_MAX)
++		return false;
++	h->irq_status = mt76_rr(dev, id ? MT_INT1_SOURCE_CSR : MT_INT_SOURCE_CSR);
++	if (h->irq_status == U32_MAX)
++		return false;
++	h->irq_mask = mt76_rr(dev, id ? MT_INT1_MASK_CSR : MT_INT_MASK_CSR);
++	return h->irq_mask != U32_MAX;
++}
++
++static int mt7996_wfdma_hw_show(struct seq_file *s, void *data)
++{
++	static const struct {
++		enum mt76_rxq_id id;
++		const char *name;
++	} rx[] = {
++		{ MT_RXQ_MCU, "mcu" },
++		{ MT_RXQ_MCU_WA, "mcu-wa" },
++		{ MT_RXQ_MAIN, "main" },
++		{ MT_RXQ_MAIN_WA, "main-wa" },
++		{ MT_RXQ_BAND2, "band2" },
++		{ MT_RXQ_BAND2_WA, "band2-wa" },
++		{ MT_RXQ_RRO_BAND0, "rro-band0" },
++		{ MT_RXQ_RRO_BAND2, "rro-band2" },
++		{ MT_RXQ_MSDU_PAGE_BAND0, "msdu-page-band0" },
++		{ MT_RXQ_MSDU_PAGE_BAND1, "msdu-page-band1" },
++		{ MT_RXQ_MSDU_PAGE_BAND2, "msdu-page-band2" },
++		{ MT_RXQ_TXFREE_BAND0, "txfree-band0" },
++		{ MT_RXQ_TXFREE_BAND2, "txfree-band2" },
++	};
++	struct mt7996_dev *dev = s->private;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7996_wfdma_hw_ring rings[__MT_MAX_BAND + ARRAY_SIZE(rx)] = {};
++	struct mt7996_wfdma_hw_hif hifs[2];
++	struct mt76_queue *txq[__MT_MAX_BAND] = {};
++	unsigned int txmask[__MT_MAX_BAND] = {};
++	unsigned int txidx[__MT_MAX_BAND];
++	unsigned int i, j, running, running_end, nhif, ntx = 0, nrings = 0;
++	const char *unavailable = "not ready";
++	u32 generation, hif_misc, driver_irqmask;
++	bool npu;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	if (!mutex_trylock(&mdev->mutex)) {
++		seq_puts(s, "unavailable: device busy\n");
++		return 0;
++	}
++
++	if (!mt7996_wfdma_hw_ready(dev, &running))
++		goto unlock;
++
++	generation = READ_ONCE(dev->recovery.generation);
++	npu = mt76_npu_device_active(mdev);
++	nhif = dev->hif2 ? 2 : 1;
++	hif_misc = mt76_rr(dev, MT_WFDMA_EXT_CSR_HIF_MISC);
++	if (hif_misc == U32_MAX)
++		goto invalid;
++	for (i = 0; i < nhif; i++)
++		if (!mt7996_wfdma_hw_hif_read(dev, i, &hifs[i]))
++			goto invalid;
++	driver_irqmask = READ_ONCE(mdev->mmio.irqmask);
++
++	for (i = 0; i < __MT_MAX_BAND; i++) {
++		struct mt76_phy *phy = mdev->phys[i];
++		struct mt76_queue *q = phy ? phy->q_tx[MT_TXQ_BE] : NULL;
++
++		if (!q || q->ndesc <= 0)
++			continue;
++		for (j = 0; j < ntx; j++)
++			if (txq[j] == q)
++				break;
++		if (j == ntx) {
++			txq[ntx] = q;
++			txidx[ntx++] = MT_TXQ_ID(i);
++		}
++		txmask[j] |= BIT(i);
++	}
++
++	for (i = 0; i < ntx; i++) {
++		struct mt7996_wfdma_hw_ring *r = &rings[nrings];
++
++		if (mt7996_wfdma_hw_ring_read(dev, txq[i], true, txidx[i], r)) {
++			r->name = "tx";
++			r->band_mask = txmask[i];
++			nrings++;
++		}
++	}
++	for (i = 0; i < ARRAY_SIZE(rx); i++) {
++		struct mt7996_wfdma_hw_ring *r = &rings[nrings];
++		enum mt76_rxq_id id = rx[i].id;
++
++		if (mt7996_wfdma_hw_ring_read(dev, &mdev->q_rx[id], false,
++					      MT_RXQ_ID(id), r)) {
++			r->name = rx[i].name;
++			nrings++;
++		}
++	}
++
++	/* Reset requests are asynchronous. The mutex prevents radio reset
++	 * and NPU quiesce from crossing sampling. Discard a changing state.
++	 */
++	if (generation != READ_ONCE(dev->recovery.generation) ||
++	    npu != mt76_npu_device_active(mdev) ||
++	    !mt7996_wfdma_hw_ready(dev, &running_end) ||
++	    running != running_end) {
++		unavailable = "state changed";
++		goto unlock;
++	}
++	mutex_unlock(&mdev->mutex);
++
++	seq_printf(s, "WFDMA hardware snapshot generation=%u npu=%u running_band_mask=%#x; non-atomic, raw indices not packet or PPE hit counters\n",
++		   generation, npu, running);
++	seq_printf(s, "hif_misc=%#x hif_busy=%u driver_irqmask=%#x\n",
++		   hif_misc, !!(hif_misc & MT_WFDMA_EXT_CSR_HIF_MISC_BUSY),
++		   driver_irqmask);
++	for (i = 0; i < nhif; i++) {
++		struct mt7996_wfdma_hw_hif *h = &hifs[i];
++
++		seq_printf(s, "hif=%u access=%s glo_cfg=%#x tx_busy=%u rx_busy=%u tx_en=%u rx_en=%u busy_ena=%#x irq_status=%#x irq_mask=%#x\n",
++			   i, i ? "primary-alias" : "primary-bar",
++			   h->glo, !!(h->glo & MT_WFDMA0_GLO_CFG_TX_DMA_BUSY),
++			   !!(h->glo & MT_WFDMA0_GLO_CFG_RX_DMA_BUSY),
++			   !!(h->glo & MT_WFDMA0_GLO_CFG_TX_DMA_EN),
++			   !!(h->glo & MT_WFDMA0_GLO_CFG_RX_DMA_EN),
++			   h->busy_ena, h->irq_status, h->irq_mask);
++	}
++	for (i = 0; i < nrings; i++) {
++		struct mt7996_wfdma_hw_ring *r = &rings[i];
++		const char *access = r->secondary_bar ? "secondary-bar" :
++				     r->hif ? "primary-alias" : "primary-bar";
++
++		seq_printf(s, "ring=%s idx=%u logical_band_mask=%#x hif=%u access=%s",
++			   r->name, r->idx, r->band_mask, r->hif, access);
++		if (r->valid)
++			seq_printf(s, " ring_size_raw=%#x cpu_idx=%u dma_idx=%u\n",
++				   r->size, r->cpu, r->dma);
++		else
++			seq_puts(s, " unavailable: all-ones register\n");
++	}
++
++	return 0;
++invalid:
++	unavailable = "all-ones WFDMA register";
++unlock:
++	mutex_unlock(&mdev->mutex);
++	seq_printf(s, "unavailable: %s\n", unavailable);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(mt7996_wfdma_hw);
++
+ int mt7996_init_debugfs(struct mt7996_dev *dev)
+ {
+ 	struct dentry *dir;
+@@ -1414,6 +1739,8 @@
+ 
+ 	debugfs_create_file("xmit-queues", 0400, dir, dev,
+ 			    &mt7996_xmit_queues_fops);
++	debugfs_create_file("wfdma_hw", 0400, dir, dev,
++			    &mt7996_wfdma_hw_fops);
+ #ifdef CONFIG_MT76_NPU
+ 	debugfs_create_file("npu_tx_queues", 0400, dir, dev,
+ 			    &mt7996_npu_tx_queues_fops);
