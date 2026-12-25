@@ -1,0 +1,79 @@
+Subject: [PATCH] wifi: mt76: mt7996: check each WFDMA busy status and rearm after init
+
+The vendor MT7990 host and PCIe1 GLO_CFG registers contain TX_DMA_BUSY bit 1 and RX_DMA_BUSY bit 3. Check both as well as HIF_MISC and all enabled FIFO indications before reclaiming DMA. Explicitly schedule the tasklet after INITIALIZED is published, in case an early shared interrupt masked it while initialization was gated.
+
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index a8da379..0580759 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -377,9 +377,24 @@ void mt7996_dma_start(struct mt7996_dev *dev, bool reset, bool wed_reset)
+ 	mt7996_irq_disable(dev, 0);
+ }
+ 
+-/* Both host interfaces feed the same HIF_BUSY indication. Include all
+- * three RX FIFOs and both TX FIFOs on each, as in mt7990/mt7991 PDMA.
++/* Include all three RX FIFOs and both TX FIFOs on each HIF as in
++ * mt7990/mt7991 PDMA. Check each host DMA's own TX/RX busy status too;
++ * neither a single idle indication nor an unverified alias is sufficient.
+  */
++static u32 mt7996_dma_busy(struct mt7996_dev *dev)
++{
++	u32 mask = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
++		   MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
++	u32 busy = mt76_rr(dev, MT_WFDMA_EXT_CSR_HIF_MISC) &
++		   MT_WFDMA_EXT_CSR_HIF_MISC_BUSY;
++
++	busy |= mt76_rr(dev, MT_WFDMA0_GLO_CFG) & mask;
++	if (dev->hif2)
++		busy |= mt76_rr(dev, MT_WFDMA0_PCIE1(0x208)) & mask;
++
++	return busy;
++}
++
+ static int mt7996_dma_wait_idle(struct mt7996_dev *dev)
+ {
+ 	u32 val;
+@@ -389,11 +404,10 @@ static int mt7996_dma_wait_idle(struct mt7996_dev *dev)
+ 	if (dev->hif2)
+ 		mt76_set(dev, MT_WFDMA0_PCIE1_BUSY_ENA, GENMASK(4, 0));
+ 
+-	ret = read_poll_timeout(mt76_rr, val,
+-				!(val & MT_WFDMA_EXT_CSR_HIF_MISC_BUSY),
+-				1000, 100000, false, dev, MT_WFDMA_EXT_CSR_HIF_MISC);
++	ret = read_poll_timeout(mt7996_dma_busy, val, !val,
++				1000, 100000, false, dev);
+ 	if (ret)
+-		dev_err(dev->mt76.dev, "WFDMA idle timeout (HIF_MISC %#x)\n", val);
++		dev_err(dev->mt76.dev, "WFDMA idle timeout (busy %#x)\n", val);
+ 
+ 	return ret;
+ }
+diff --git a/mt7996/init.c b/mt7996/init.c
+index df811de..7a0f0b6 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1542,6 +1542,10 @@ static int mt7996_init_hardware(struct mt7996_dev *dev)
+ 		return ret;
+ 
+ 	set_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
++	/* An early shared IRQ may have masked the device before this bit
++	 * was set. Re-arm it only now that the NAPI instances are live.
++	 */
++	tasklet_schedule(&dev->mt76.irq_tasklet);
+ 
+ 	ret = mt7996_mcu_init(dev);
+ 	if (ret)
+diff --git a/mt7996/regs.h b/mt7996/regs.h
+index 30d4b13..103422d 100644
+--- a/mt7996/regs.h
++++ b/mt7996/regs.h
+@@ -502,6 +502,8 @@ enum offs_rev {
+ #define MT_WFDMA0_MCU_HOST_INT_ENA		MT_WFDMA0(0x1f4)
+ 
+ #define MT_WFDMA0_GLO_CFG			MT_WFDMA0(0x208)
++#define MT_WFDMA0_GLO_CFG_TX_DMA_BUSY		BIT(1)
++#define MT_WFDMA0_GLO_CFG_RX_DMA_BUSY		BIT(3)
+ #define MT_WFDMA0_GLO_CFG_TX_DMA_EN		BIT(0)
+ #define MT_WFDMA0_GLO_CFG_RX_DMA_EN		BIT(2)
+ #define MT_WFDMA0_GLO_CFG_OMIT_RX_INFO_PFET2	BIT(21)
