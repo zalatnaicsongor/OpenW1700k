@@ -1,0 +1,17 @@
+Subject: [PATCH] wifi: mt76: include PCI helpers for quarantine
+
+Use explicit PCI declarations for disabling endpoint bus mastering on unsafe teardown.
+
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 7a74519..a8da379 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/iopoll.h>
++#include <linux/pci.h>
+ #include "mt7996.h"
+ #include "../dma.h"
+ #include "mac.h"
