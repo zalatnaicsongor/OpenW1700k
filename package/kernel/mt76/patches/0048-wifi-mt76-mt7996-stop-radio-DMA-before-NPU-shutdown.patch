@@ -1,0 +1,79 @@
+Subject: [PATCH] wifi: mt76: mt7996: quiesce radio before NPU shutdown
+
+The NPU supplier now asserts its reset on shutdown. Use the existing radio teardown (including STOP and DMA idle verification/quarantine) for NPU-backed PCI radios ahead of supplier shutdown, and clear bus mastering on both PCI functions. Reuse an idempotent PCI stop helper so a subsequent remove can release private allocations without a second NAPI/IRQ teardown.
+
+---
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index 4f30921..dee30a7 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -253,26 +253,53 @@ static void mt7996_hif_remove(struct pci_dev *pdev)
+ 	spin_unlock_bh(&hif_lock);
+ }
+ 
+-static void mt7996_pci_remove(struct pci_dev *pdev)
++static void mt7996_pci_stop(struct mt7996_dev *dev)
+ {
+-	struct mt76_dev *mdev;
+-	struct mt7996_dev *dev;
+-	struct device *hif2_dev;
++	struct mt76_dev *mdev = &dev->mt76;
++
++	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
++		return;
+ 
+-	mdev = pci_get_drvdata(pdev);
+-	dev = container_of(mdev, struct mt7996_dev, mt76);
+-	hif2_dev = dev->hif2_dev;
+ 	mt7996_unregister_device(dev);
+ 	devm_free_irq(mdev->dev, dev->irq, dev);
+ 	if (dev->hif2_irq)
+ 		devm_free_irq(mdev->dev, dev->hif2_irq, dev);
+-	if (dev->irq_tasklet_disabled)
++	if (dev->irq_tasklet_disabled) {
+ 		tasklet_enable(&mdev->irq_tasklet);
++		dev->irq_tasklet_disabled = false;
++	}
+ 	tasklet_kill(&mdev->irq_tasklet);
++}
++
++static void mt7996_pci_remove(struct pci_dev *pdev)
++{
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
++	struct device *hif2_dev = dev->hif2_dev;
++
++	mt7996_pci_stop(dev);
+ 	mt76_free_device(mdev);
+ 	put_device(hif2_dev);
+ }
+ 
++static void mt7996_pci_shutdown(struct pci_dev *pdev)
++{
++	struct mt76_dev *mdev = pci_get_drvdata(pdev);
++	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
++
++	if (!mt76_npu_device_active(mdev))
++		return;
++
++	/* Device links order the radio before its NPU supplier. Stop both
++	 * radio DMA engines before the supplier holds the NPU in reset.
++	 * The device private allocations need not be freed at shutdown.
++	 */
++	mt7996_pci_stop(dev);
++	pci_clear_master(pdev);
++	if (dev->hif2_dev)
++		pci_clear_master(to_pci_dev(dev->hif2_dev));
++}
++
+ struct pci_driver mt7996_hif_driver = {
+ 	.name		= KBUILD_MODNAME "_hif",
+ 	.id_table	= mt7996_hif_device_table,
+@@ -285,6 +312,7 @@ struct pci_driver mt7996_pci_driver = {
+ 	.id_table	= mt7996_pci_device_table,
+ 	.probe		= mt7996_pci_probe,
+ 	.remove		= mt7996_pci_remove,
++	.shutdown	= mt7996_pci_shutdown,
+ };
+ 
+ MODULE_DEVICE_TABLE(pci, mt7996_pci_device_table);
