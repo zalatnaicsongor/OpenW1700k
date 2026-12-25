@@ -1,0 +1,168 @@
+Subject: [PATCH] wifi: mt76: mt7996: update NPU bypass on active MLO links
+
+Track connected, firmware-authorized 5/6 GHz station links instead of
+the allocation count: dynamic MLO link removal may retain its WCID.
+Update the policy on authorization and link change/rollback under the
+same mutex as the station table and restrict it to NPU-backed MT7996.
+
+Retire the affected 5 GHz peer bindings through the existing PPE API
+instead of cleaning every VIF's flow table. This policy denies new PPE
+downlink paths; host-originated NPU traffic is not bypassed.
+
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -8,7 +8,6 @@
+ #include "mt7996.h"
+ #include "mcu.h"
+ #include "mac.h"
+-#include <net/netfilter/nf_flow_table.h>
+ 
+ static u32 mt7996_phy_rts_threshold(struct mt7996_phy *phy)
+ {
+@@ -2321,39 +2320,70 @@
+ 	return err;
+ }
+ 
+-static void mt7996_npu_bypass_flow_cleanup(void *data, u8 *mac,
+-					   struct ieee80211_vif *vif)
++/* An allocated WCID need not be an active, authorized link (MLO keeps
++ * inactive links allocated). The caller holds the station-table mutex.
++ */
++static bool
++mt7996_npu_bypass_link_active(struct mt76_wcid *wcid)
+ {
+-	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++	struct mt7996_sta_link *link;
++
++	if (!wcid || !wcid->sta || wcid->sta_disabled)
++		return false;
+ 
+-	if (wdev && wdev->netdev)
+-		nf_flow_table_cleanup(wdev->netdev);
++	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	return link->connected && link->port_secure &&
++	       link->sta->conn_state == CONN_STATE_PORT_SECURE;
+ }
+ 
+ static void mt7996_npu_bypass_check(struct mt7996_dev *dev)
+ {
+-	struct mt76_phy *phy5, *phy6;
+-	bool bypass;
++	struct mt76_dev *mdev = &dev->mt76;
++	bool active5 = false, active6 = false, bypass;
++	unsigned int i;
+ 
+-	if (!npu_bypass_5g_with_6g)
+-		return;
++	lockdep_assert_held(&mdev->mutex);
+ 
+-	mutex_lock(&dev->mt76.mutex);
+-	phy5 = dev->mt76.phys[MT_BAND1];
+-	phy6 = dev->mt76.phys[MT_BAND2];
+-	bypass = phy5 && phy5->num_sta > 0 && phy6 && phy6->num_sta > 0;
+-	if (bypass == READ_ONCE(dev->npu_bypass_5g)) {
+-		mutex_unlock(&dev->mt76.mutex);
++	/* This policy is for the MT7996 Airoha PPE downlink path only. */
++	if (!is_mt7996(mdev) || !mt76_npu_device_active(mdev))
+ 		return;
++
++	if (READ_ONCE(npu_bypass_5g_with_6g)) {
++		for (i = 0; i < mt7996_wtbl_sta_limit(dev); i++) {
++			struct mt76_wcid *wcid;
++
++			wcid = mt76_dereference(mdev->wcid[i], mdev);
++			if (!mt7996_npu_bypass_link_active(wcid))
++				continue;
++
++			active5 |= wcid->phy_idx == MT_BAND1;
++			active6 |= wcid->phy_idx == MT_BAND2;
++			if (active5 && active6)
++				break;
++		}
+ 	}
++
++	bypass = active5 && active6;
++	if (bypass == READ_ONCE(dev->npu_bypass_5g))
++		return;
++
+ 	WRITE_ONCE(dev->npu_bypass_5g, bypass);
+-	mutex_unlock(&dev->mt76.mutex);
+ 
+-	if (IS_ENABLED(CONFIG_NF_FLOW_TABLE))
+-		ieee80211_iterate_interfaces(dev->mt76.hw,
+-					     IEEE80211_IFACE_ITER_NORMAL,
+-					     mt7996_npu_bypass_flow_cleanup,
+-					     NULL);
++	/* Retire affected 5 GHz peer bindings, not every wireless netdev.
++	 * The PPE will learn a fresh path for subsequent flow offloads.
++	 */
++	for (i = 0; i < mt7996_wtbl_sta_limit(dev); i++) {
++		struct mt76_wcid *wcid;
++		struct ieee80211_sta *sta;
++
++		wcid = mt76_dereference(mdev->wcid[i], mdev);
++		if (!mt7996_npu_bypass_link_active(wcid) ||
++		    wcid->phy_idx != MT_BAND1)
++			continue;
++
++		sta = wcid_to_sta(wcid);
++		mt76_npu_ppe_invalidate(mdev, sta->addr, wcid->idx);
++	}
+ }
+ 
+ static int
+@@ -2383,9 +2413,8 @@
+ 	if (!err)
+ 		msta->seclink_id = mt7996_sta_seclink_get(dev, msta);
+ 
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	mt7996_npu_bypass_check(dev);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return err;
+ }
+@@ -2914,6 +2943,7 @@
+ 	}
+ 
+ out:
++	mt7996_npu_bypass_check(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return err;
+@@ -3248,6 +3278,7 @@
+ out:
+ 	mt7996_sta_scs_sync(dev, sta);
+ 	mt7996_sta_epcs_sync(dev, (struct mt7996_sta *)sta->drv_priv);
++	mt7996_npu_bypass_check(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+@@ -3276,9 +3307,8 @@
+ 	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
+ 		mt7996_mac_sta_remove_link(dev, sta, i, true);
+ 	mt7996_sta_scs_free(dev, msta);
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	mt7996_npu_bypass_check(dev);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static void
+@@ -3355,6 +3385,7 @@
+ 		}
+ 		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
+ 		mt7996_sta_scs_sync(dev, sta);
++		mt7996_npu_bypass_check(dev);
+ 		mutex_unlock(&dev->mt76.mutex);
+ 
+ 		return 0;
+@@ -4813,7 +4844,7 @@
+ 		return -ENODEV;
+ 
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
+-	    !mtk_wed_device_active(wed) && npu_bypass_5g_with_6g &&
++	    !mtk_wed_device_active(wed) && READ_ONCE(npu_bypass_5g_with_6g) &&
+ 	    READ_ONCE(dev->npu_bypass_5g) &&
+ 	    msta_link->wcid.phy_idx == MT_BAND1)
+ 		return -ENODEV;
