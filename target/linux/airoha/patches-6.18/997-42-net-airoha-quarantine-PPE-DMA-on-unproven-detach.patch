@@ -1,0 +1,257 @@
+Subject: [PATCH] net: airoha: retain PPE DMA memory after unproven detach
+
+The FOE DRAM address is programmed into FE table base registers, and
+optional flow statistics share an explicit coherent address with NPU
+firmware. A failed initialization may expose the latter before eth->npu
+is published. Ethernet detaches before its linked NPU supplier, so devres
+must not reclaim exposed DMA memory merely because software rules and
+notifiers have been removed.
+
+Track exposure before programming the DMA address and use explicitly
+released coherent allocations. Stop new binds and detach callbacks, retire
+rules and disable lookups. Require successful PPE_DEINIT, final FE
+table disable readback and a bounded FE idle check before reclaiming
+exposed buffers. If the supplier is unavailable or any check fails,
+quarantine exposed allocations until reboot instead of forcing a reset
+of the shared NPU. Unpublished allocations still unwind normally.
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -668,6 +668,10 @@
+ 	bool invalidating;
+ 	bool lookup_quarantined;
+ 	bool recovering;
++	bool stopping;
++	bool npu_init_attempted;
++	bool foe_dma_exposed;
++	bool stats_dma_exposed;
+ 	u16 *foe_check_time;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -156,6 +156,8 @@
+ 	sram_ppe_num_data_entries =
+ 		PPE_RAM_NUM_ENTRIES_SHIFT(sram_ppe_num_data_entries);
+ 
++	/* TB_BASE exposes the DRAM portion of the coherent table to the FE. */
++	ppe->foe_dma_exposed = true;
+ 	for (i = 0; i < eth->soc->num_ppe; i++) {
+ 		airoha_fe_wr(eth, REG_PPE_TB_BASE(i),
+ 			     ppe->foe_dma + sram_tb_size);
+@@ -804,6 +806,30 @@
+ 	}
+ 
+ 	return err;
++}
++
++/* Only used during detach, after table lookup disable and PPE_DEINIT.
++ * Do not sleep under ppe_lock. No new binds can start at this point.
++ */
++static int airoha_ppe_wait_idle(struct airoha_ppe *ppe)
++{
++	const u32 mask = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	struct airoha_eth *eth = ppe->eth;
++	int i, err;
++	u32 val;
++
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		err = read_poll_timeout(airoha_fe_rr, val,
++					!(val & PPE_GLO_CFG_BUSY_MASK),
++					USEC_PER_MSEC, 100 * USEC_PER_MSEC,
++					false, eth, REG_PPE_GLO_CFG(i));
++		if (err)
++			return err;
++		if (airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i)) & mask)
++			return -EIO;
++	}
++
++	return 0;
+ }
+ 
+ static void airoha_ppe_quarantine_tables(struct airoha_ppe *ppe)
+@@ -1081,7 +1107,8 @@
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 
+-	if (ppe->invalidating || ppe->lookup_quarantined || ppe->recovering)
++	if (ppe->invalidating || ppe->lookup_quarantined || ppe->recovering ||
++	    ppe->stopping)
+ 		goto unlock;
+ 
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+@@ -1714,6 +1741,7 @@
+ 		dma_wmb();
+ 	}
+ 
++	ppe->npu_init_attempted = true;
+ 	err = npu->ops.ppe_init(npu);
+ 	if (err)
+ 		goto error;
+@@ -1725,6 +1753,8 @@
+ 
+ 	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
+ 	if (ppe_num_stats_entries > 0) {
++		/* Even a failed command may have published the DMA address. */
++		ppe->stats_dma_exposed = true;
+ 		err = npu->ops.ppe_init_stats(npu, ppe->foe_stats_dma,
+ 					     ppe_num_stats_entries);
+ 		if (err)
+@@ -1797,7 +1827,7 @@
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
+-	if (!test_bit(DEV_STATE_REGISTERED, &eth->state)) {
++	if (ppe->stopping || !test_bit(DEV_STATE_REGISTERED, &eth->state)) {
+ 		err = -EBUSY;
+ 	} else {
+ 		struct flow_cls_offload *f = type_data;
+@@ -1949,7 +1979,7 @@
+ 	u16 now, diff;
+ 
+ 	if (hash > ppe_hash_mask || READ_ONCE(ppe->lookup_quarantined) ||
+-	    READ_ONCE(ppe->recovering))
++	    READ_ONCE(ppe->recovering) || READ_ONCE(ppe->stopping))
+ 		return;
+ 
+ 	now = (u16)jiffies;
+@@ -2035,6 +2065,43 @@
+ 	put_device(eth->dev);
+ }
+ EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
++
++/* An exposed table whose DMA stop is unproven must not be returned
++ * to the allocator by devres. Retain the device and physical buffers
++ * until reboot; do not reset a shared NPU from a PPE consumer.
++ */
++static void airoha_ppe_release_dma(void *data)
++{
++	struct airoha_ppe *ppe = data;
++	struct device *dev = ppe->eth->dev;
++	bool quarantine = false;
++
++	if (ppe->foe) {
++		if (ppe->foe_dma_exposed) {
++			quarantine = true;
++		} else {
++			size_t size = airoha_ppe_get_total_num_entries(ppe) *
++				      sizeof(struct airoha_foe_entry);
++
++			dma_free_coherent(dev, size, ppe->foe, ppe->foe_dma);
++		}
++	}
++	if (ppe->foe_stats) {
++		if (ppe->stats_dma_exposed) {
++			quarantine = true;
++		} else {
++			size_t size = airoha_ppe_get_total_num_stats_entries(ppe) *
++				      sizeof(*ppe->foe_stats);
++
++			dma_free_coherent(dev, size, ppe->foe_stats,
++					  ppe->foe_stats_dma);
++		}
++	}
++	if (quarantine) {
++		get_device(dev);
++		dev_err(dev, "PPE DMA stop unproven; retaining exposed buffers until reboot\n");
++	}
++}
+ 
+ int airoha_ppe_init(struct airoha_eth *eth)
+ {
+@@ -2055,10 +2122,14 @@
+ 	ppe->eth = eth;
+ 	eth->ppe = ppe;
+ 
++	err = devm_add_action_or_reset(eth->dev, airoha_ppe_release_dma, ppe);
++	if (err)
++		return err;
++
+ 	ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
+ 	foe_size = ppe_num_entries * sizeof(struct airoha_foe_entry);
+-	ppe->foe = dmam_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
+-				       GFP_KERNEL);
++	ppe->foe = dma_alloc_coherent(eth->dev, foe_size, &ppe->foe_dma,
++				      GFP_KERNEL);
+ 	if (!ppe->foe)
+ 		return -ENOMEM;
+ 
+@@ -2076,9 +2147,9 @@
+ 	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
+ 	if (ppe_num_stats_entries > 0) {
+ 		foe_size = ppe_num_stats_entries * sizeof(*ppe->foe_stats);
+-		ppe->foe_stats = dmam_alloc_coherent(eth->dev, foe_size,
+-						     &ppe->foe_stats_dma,
+-						     GFP_KERNEL);
++		ppe->foe_stats = dma_alloc_coherent(eth->dev, foe_size,
++						    &ppe->foe_stats_dma,
++						    GFP_KERNEL);
+ 		if (!ppe->foe_stats)
+ 			return -ENOMEM;
+ 	}
+@@ -2126,8 +2197,12 @@
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e, *next;
+ 	struct airoha_npu *npu, *supplier;
++	int err = 0, table_err = 0;
+ 
+ 	mutex_lock(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	WRITE_ONCE(ppe->stopping, true);
++	spin_unlock_bh(&ppe_lock);
+ 	supplier = ppe->npu;
+ 	ppe->npu = NULL;
+ 	mutex_unlock(&flow_offload_mutex);
+@@ -2136,16 +2211,42 @@
+ 					       &ppe->npu_notifier);
+ 
+ 	unregister_netdevice_notifier(&ppe->vlan_notifier);
++	debugfs_remove(ppe->debugfs_dir);
+ 	airoha_ppe_invalidate_rules(ppe, false, NULL, -1);
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
+ 	npu = rcu_replace_pointer(eth->npu, NULL,
+ 				  lockdep_is_held(&flow_offload_mutex));
+-	if (npu) {
++	if (npu)
+ 		synchronize_rcu();
+-		if (airoha_npu_is_online(npu))
+-			npu->ops.ppe_deinit(npu);
++
++	if (ppe->npu_init_attempted) {
++		spin_lock_bh(&ppe_lock);
++		airoha_ppe_disable_tables(ppe);
++		spin_unlock_bh(&ppe_lock);
++
++		/* The supplier may have seen an initialization request even
++		 * if start_offload() failed before publishing eth->npu.
++		 */
++		if (supplier && airoha_npu_is_online(supplier))
++			err = supplier->ops.ppe_deinit(supplier);
++		else
++			err = -ESHUTDOWN;
++
++		/* The mailbox operation may itself change table enables. */
++		spin_lock_bh(&ppe_lock);
++		table_err = airoha_ppe_disable_tables(ppe);
++		spin_unlock_bh(&ppe_lock);
++		if (!err && !table_err)
++			table_err = airoha_ppe_wait_idle(ppe);
++	}
++	if (!err && !table_err) {
++		ppe->foe_dma_exposed = false;
++		ppe->stats_dma_exposed = false;
++	} else {
++		dev_err(eth->dev, "PPE detach incomplete: NPU %d, FE %d\n",
++			err, table_err);
+ 	}
+ 	if (supplier)
+ 		airoha_npu_put(supplier);
+@@ -2161,5 +2262,4 @@
+ 
+ 	rhashtable_destroy(&ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+-	debugfs_remove(eth->ppe->debugfs_dir);
+-}
++}
