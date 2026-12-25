@@ -1,0 +1,83 @@
+Subject: [PATCH] wifi: mt76: mt7996: restore TX after draining the token pool
+
+L1 and full recovery drain all tokens without receiving TXFREE. Clear
+the shared token block after successful recovery before resuming the
+worker. Handle a rollback and an empty watchdog sweep too, and recheck
+capacity under token_lock so a delayed wake cannot undo fresh pressure.
+
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1188,6 +1188,18 @@
+ 	return mlink && mlink->wcid == wcid;
+ }
+ 
++/* TXFREE and the watchdog drop token_lock before waking the queues.
++ * A new allocation may have consumed the available headroom meanwhile.
++ */
++static void mt7996_tx_token_wake(struct mt76_dev *mdev)
++{
++	spin_lock_bh(&mdev->token_lock);
++	if (!test_bit(MT76_RESET, &mdev->phy.state) &&
++	    mdev->token_count < mdev->token_size - MT76_TOKEN_FREE_THR)
++		__mt76_set_tx_blocked(mdev, false);
++	spin_unlock_bh(&mdev->token_lock);
++}
++
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -1414,6 +1426,7 @@
+ 
+ error_release_token:
+ 	mt76_token_release(mdev, id, NULL);
++	mt7996_tx_token_wake(mdev);
+ 	return -EINVAL;
+ }
+ 
+@@ -1669,7 +1682,7 @@
+ 	}
+ 
+ 	if (wake)
+-		mt76_set_tx_blocked(&dev->mt76, false);
++		mt7996_tx_token_wake(mdev);
+ 
+ 	mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
+@@ -2727,6 +2740,9 @@
+ 		    mt76_queue_is_npu_rx(&mdev->q_rx[i]))
+ 			mt7996_mac_resume_napi(&mdev->napi[i], !ret);
+ 
++	/* The drained pool cannot generate another TXFREE to lift the block. */
++	if (!ret)
++		mt7996_tx_token_wake(mdev);
+ 	mt7996_mac_resume_napi(&mdev->tx_napi, true);
+ 	mt76_worker_enable(&mdev->tx_worker);
+ 	return ret;
+@@ -3164,6 +3180,7 @@
+ 	mt7996_for_each_phy(dev, phy)
+ 		clear_bit(MT76_RESET, &phy->mt76->state);
+ 
++	mt7996_tx_token_wake(&dev->mt76);
+ 	mt7996_mac_reset_napi_enable(dev, true);
+ 
+ 	mt76_put_kept_links(&dev->mt76);
+@@ -3537,6 +3554,8 @@
+ 
+ 	wake = mt76_tx_token_reclaim(&dev->mt76, &txwi_list,
+ 				     MT7996_TOKEN_SKB_TIMEOUT);
++	if (wake)
++		mt7996_tx_token_wake(&dev->mt76);
+ 	if (list_empty(&txwi_list))
+ 		return;
+ 
+@@ -3544,9 +3563,6 @@
+ 		list_del_init(&t->list);
+ 		mt7996_txwi_free(dev, t, NULL, NULL, &free_list);
+ 	}
+-
+-	if (wake)
+-		mt76_set_tx_blocked(&dev->mt76, false);
+ 
+ 	mt76_worker_schedule(&dev->mt76.tx_worker);
+ 
