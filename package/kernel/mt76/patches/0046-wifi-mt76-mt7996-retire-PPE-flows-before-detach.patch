@@ -1,0 +1,18 @@
+Subject: [PATCH] wifi: mt76: mt7996: retire WLAN PPE flows before detach
+
+Invalidate remaining WLAN PPE forwarding entries while the endpoint is gated, before the existing NPU STOP handshake, to keep stale flows from accessing a detached radio.
+
+---
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 52d1e6e..6c64aba 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -786,6 +786,8 @@ void mt7996_npu_hw_shutdown(struct mt7996_dev *dev)
+ 		goto unlock;
+ 	WRITE_ONCE(mdev->npu_paused, true);
+ 	mt76_npu_disable_irqs(mdev);
++	/* Retire forwarding entries before stopping this WLAN endpoint. */
++	mt76_npu_ppe_invalidate(mdev, NULL, -1);
+ 	if (!mdev->npu_dma_busy)
+ 		goto unlock;
+ 
