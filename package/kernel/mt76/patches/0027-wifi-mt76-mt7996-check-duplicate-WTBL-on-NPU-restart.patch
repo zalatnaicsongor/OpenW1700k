@@ -1,0 +1,25 @@
+Subject: [PATCH] wifi: mt76: check duplicate WTBL before NPU restart
+
+Probe checks the synchronous duplicate WTBL command. Require the same
+success on full NPU recovery before programming new reorder sessions
+and restarting the data path. Keep other transports best effort.
+
+---
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2712,9 +2712,13 @@
+ 	if (ret)
+ 		goto out;
+ 
+-	mt7996_mcu_set_dup_wtbl(dev);
+-
++	ret = mt7996_mcu_set_dup_wtbl(dev);
+ 	if (mt76_npu_device_active(mdev)) {
++		if (ret) {
++			dev_err(mdev->dev, "Failed to restore duplicate WTBL: %d\n", ret);
++			goto out;
++		}
++
+ 		if (is_mt7996(mdev)) {
+ 			/* A full reset discards the old radio and NPU sessions. */
+ 			ret = mt7996_rro_init_tables(dev);
