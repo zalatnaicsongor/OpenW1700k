@@ -1,7 +1,10 @@
 Subject: [PATCH] net: airoha: decode native W1700K L2 keys in existing snapshots
 
-Publish the learned wire source/destination, protocol, ingress port and tag
-rather than unrelated IPv4 rewrite words for AN7581/W1700K type 2 slots.
+Publish the learned source/destination, EtherType, raw HSK UNI code
+and in_vlan rather than unrelated IPv4 rewrite words for W1700K type 2.
+The historical in_port and out_tag labels remain byte-for-byte unchanged
+for parsers: the former is not QDMA SPORT, and the latter is the raw
+output action etype field (also used for WDMA/DSA metadata).
 Separate learned keys from committed actions. Returning accounting as
 unavailable is more useful than reporting zero/foreign per-IP counters.
 No new register or table reads, polling, interfaces or packet path changes.
@@ -24,9 +27,9 @@ No new register or table reads, polling, interfaces or packet path changes.
  		seq_printf(m, ":%d", *dest_port);
 +}
 +
-+/* On the W1700K the learned key, not the IPv4 rewrite overlay, holds
-+ * the original MACs. Only BIND entries have materialised actions. The
-+ * native bridge ABI has no verified per-pair packet/byte accounting.
++/* Legacy labels preserve userspace parsing: in_port is HSK UNI code,
++ * not QDMA SPORT; out_tag is raw action etype, including WDMA/DSA
++ * metadata rather than always a tag. Native accounting unavailable.
 + */
 +static void airoha_debugfs_ppe_print_native(struct seq_file *m,
 +					    const struct airoha_foe_entry *e,

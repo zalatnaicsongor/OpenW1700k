@@ -336,7 +336,7 @@ Subject: [PATCH] net: airoha: add experimental native AP L2 pair offload
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +/* AN7581's native 80-byte L2 bridge entry, not its IPv4 overlay.
 + * See SDK foe_fdb_7581_64Byte.h::_l2_bridge32. Offsets include IB1.
-+ * Keep all six learned words, never synthesize an ingress hardware key.
++ * Keep the five learned key words; rebuild IB1 for the bind.
 + */
 +#define AP_HSK_IP		BIT(7)
 +#define AP_HSK_TAG_TLS		GENMASK(6, 4)

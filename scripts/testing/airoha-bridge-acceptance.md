@@ -57,10 +57,14 @@ the required ancillary data.
    Collect it once per interval, check age/validity, and find the **exact
    unicast MAC pair in each direction**. An opted-in W1700K native binding
    reads `BND L2B` with `eth=SRC->DST`, input `etype=0800` or `86dd`,
-   `in_port` (hardware ingress, not Linux ifindex), `in_vlan`, full `hsk`
-   key word, and separate action data. `UNB` is not a bound rule. A native
-   rule matches **all** selected unicast IP traffic between its two MACs
-   in that direction, not the UDP tuple alone. A class change can select
+   `in_port` (legacy label for the raw four-bit HSK UNI code; neither
+   physical five-bit QDMA SPORT nor Linux ifindex), raw `in_vlan`, full
+   `hsk` key word and separate action data. `out_tag` is the legacy label
+   for the output action etype word: it can carry WDMA WCID/band or DSA
+   metadata, not necessarily a tag. Labels remain unchanged for parsers.
+   `UNB` is not a bound rule. The intended native permission covers all
+   selected unicast IP traffic between its two MACs in that direction,
+   not the UDP tuple alone; exact silicon comparison still needs proof. A class change can select
    a different hardware key even for the same IP tuple. Never infer actual
    packets/bytes from the array index; native accounting is unavailable.
    `ap_bridge_stats` reports armed/owned templates, hints, binds and revokes;
@@ -89,6 +93,43 @@ the required ancillary data.
    per-flow/per-port hit or equivalent path evidence correlated with the
    active test; the firmware may not implement per-flow accounting. If
    no such instrument exists, label the result *installed; hits unverified*.
+
+## Pinned TLB7.7.0.0_v08 readiness and evidence ledger
+
+* Record image/source revision and NPU RV32/data hashes, correct 0xe000-byte
+  tx-bufid reservation and FLOW_STATS=n for this ABI. The service-5 stats
+  ID4 is unsupported in the actual blob. The opt-in mode checks both PPE
+  parser profiles (documented mask 0x001f0f7f, expected 0x001d077f), flow
+  enable and IP EtherType pair. It refuses an unknown profile. Do not
+  override the refusal, read raw registers, or use this configuration
+  signature as proof of silicon TPID/stack/UNI comparison.
+* Start with feature off and preserve an independent working recovery path.
+  The passive `ap_vlan_probe` can correlate ordinary LAN2 SPORT 0x18
+  with acknowledged UNBIND SRAM snapshots, with no new register access
+  or bind. `native_hints`, `key_mismatch`, `ambiguous_skipped`, `dram_skipped`
+  and sample sequence numbers establish what was observed, not hits. A
+  missing sample proves nothing. Raw table snapshots are diagnostic and
+  may change during display. Keep the fixture trace and snapshots private.
+* A flat single ordinary non-MLD peer and directly attached LAN2 is the
+  first candidate, not an already qualified hardware path. Protected
+  Wi-Fi uplink remains software. Report each direction, and each other
+  external port, separately. Internal/pingpong SPORT0/1/7, missing wired
+  source witnesses, and aggregate hints cannot establish physical ingress.
+* Actual consumption evidence, synchronized endpoint captures, baseline
+  delivery and negative policy witnesses must agree. Distinguish normal
+  NPU TX DMA and DSA switching from native L2 PPE hits. When no independent
+  documented hit/path instrument is available, retain the result as
+  **installed; payload hits unverified**, regardless of BND or throughput.
+* With unknown hardware state or unacknowledged SRAM command, stop native
+  qualification and do not reuse the command window. A software quarantine
+  flag does not by itself establish physical quiescence if FE disable
+  readback fails. Treat that state as unavailable until a verified safe
+  lifecycle restores it. No fault injection on a serving AP.
+* Tagged/SSID VLAN endpoints still require the independent conditions in
+  `airoha-vlan-acceptance.md` and `airoha-vlan-tx.md`. Do not create native
+  VLAN rules merely because an UNBIND sample matches the intended VID.
+  Obtain separate, authorized fixture qualification before extending any
+  claimed support.
 
 ## Correctness boundaries to verify before broad use
 

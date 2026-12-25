@@ -1,8 +1,11 @@
 Subject: [PATCH] airoha: reserve PSE pages for WDMA-queues
 
-Queues 0-1 are the WDMA NBQs used by NPU-offloaded WiFi flows.
-Reserve them so CDM3 stats traffic from wired flows cannot
-drain the shared pool and backpressure WiFi.
+The host WDMA action compiler selects CDM4 NBQ from wdma_idx.
+For the AN7581/MT7996 NPU path, band2 maps to idx1 and the other
+bands use idx0/1. Reserve those two queues against shared-pool
+pressure. FLOW_STATS is disabled for the pinned TLB7.7.0.0_v08
+firmware, so CDM3 accounting traffic is not an established cause
+of pressure in this image. Performance still needs measurement.
 
 ---
 --- a/drivers/net/ethernet/airoha/airoha_eth.c
