@@ -1,0 +1,59 @@
+Subject: [PATCH] net: airoha: validate RX checksum status before marking skbs checked
+
+Ordinary RX currently marks every skb CHECKSUM_UNNECESSARY, even if the
+hardware did not parse IP/L4, reported checksum failure, or RXCSUM is
+disabled. The vendor AN7581 RX message has IP6/IP4, IP4F, L4VLD and L4F
+bits in msg1 (bits 30..26). The SDK's Ethernet LAN receive path checks
+the IP family, L4 validity and both failure flags and excludes QDMA
+loopback traffic.
+
+Default to CHECKSUM_NONE. Only trust valid, unambiguous IP/L4 status on
+a complete ordinary frame from a non-pingpong source with RXCSUM enabled.
+Use software checksum processing for scattered frames, where the status
+placement is not established by the SDK. Actual LRO reconstruction still
+sets CHECKSUM_PARTIAL and the associated checksum/GSO metadata.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 654125b..1238cc7 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -883,6 +883,22 @@ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
+ 	return 0;
+ }
+ 
++static bool airoha_qdma_rx_csum_ok(u32 msg1)
++{
++	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1);
++	u32 ip = msg1 & (QDMA_ETH_RXMSG_IP4_MASK | QDMA_ETH_RXMSG_IP6_MASK);
++
++	/* The receive parser does not provide trustworthy checksums for
++	 * QDMA loopback traffic. Also exclude NPU pingpong (sport 7).
++	 */
++	if (sport < 2 || (sport >= 5 && sport <= 7))
++		return false;
++
++	return (ip == QDMA_ETH_RXMSG_IP4_MASK || ip == QDMA_ETH_RXMSG_IP6_MASK) &&
++	       (msg1 & QDMA_ETH_RXMSG_L4_VALID_MASK) &&
++	       !(msg1 & (QDMA_ETH_RXMSG_IP4F_MASK | QDMA_ETH_RXMSG_L4F_MASK));
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+@@ -933,7 +949,14 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			__skb_put(q->skb, len);
+ 			skb_mark_for_recycle(q->skb);
+ 			q->skb->dev = netdev;
+-			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
++			q->skb->ip_summed = CHECKSUM_NONE;
++			/* Use descriptor checksum status only for an ordinary
++			 * complete frame. LRO below sets its own checksum state.
++			 */
++			if ((netdev->features & NETIF_F_RXCSUM) &&
++			    !(desc_ctrl & QDMA_DESC_MORE_MASK) &&
++			    airoha_qdma_rx_csum_ok(msg1))
++				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 			skb_record_rx_queue(q->skb, qid);
+ 
+ 			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
