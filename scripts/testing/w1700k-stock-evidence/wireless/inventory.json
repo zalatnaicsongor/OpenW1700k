@@ -1,0 +1,286 @@
+[
+  {
+    "file": "mt7996_dsp.bin",
+    "size": 192688,
+    "sha256": "bd12f941e61130ff657f5b74cce8e0ce47484f501fd7547d1a18b14bbf0230e6",
+    "format": "mt7996/connac RAM container",
+    "format_version": 2,
+    "build_date": "20261209201610",
+    "region_count": 6,
+    "regions": [
+      {
+        "index": 0,
+        "address": "0x86000000",
+        "bytes": 58256,
+        "file_offset": "0x0",
+        "protected": true
+      },
+      {
+        "index": 1,
+        "address": "0x86200000",
+        "bytes": 5840,
+        "file_offset": "0xe390",
+        "protected": true
+      },
+      {
+        "index": 2,
+        "address": "0x86400000",
+        "bytes": 58256,
+        "file_offset": "0xfa60",
+        "protected": true
+      },
+      {
+        "index": 3,
+        "address": "0x86600000",
+        "bytes": 5840,
+        "file_offset": "0x1ddf0",
+        "protected": true
+      },
+      {
+        "index": 4,
+        "address": "0x86800000",
+        "bytes": 58256,
+        "file_offset": "0x1f4c0",
+        "protected": true
+      },
+      {
+        "index": 5,
+        "address": "0x86a00000",
+        "bytes": 5840,
+        "file_offset": "0x2d850",
+        "protected": true
+      }
+    ],
+    "all_regions_protected": true
+  },
+  {
+    "file": "mt7996_rom_patch.bin",
+    "size": 37152,
+    "sha256": "12ca9046b6afa250c6c765be1ac4c1a4e161e892a64d01b85712bea7016a51ed",
+    "format": "ROM patch container (not RAM image trailer)",
+    "build_date": "20261209201700a\n"
+  },
+  {
+    "file": "mt7996_wa.bin",
+    "size": 510064,
+    "sha256": "488a44c82e580085ad4e7858d19b43b5a66dc24003352c3a00eab6ad0ee5db21",
+    "format": "mt7996/connac RAM container",
+    "format_version": 2,
+    "build_date": "20261209201622",
+    "region_count": 3,
+    "regions": [
+      {
+        "index": 0,
+        "address": "0x10000000",
+        "bytes": 106704,
+        "file_offset": "0x0",
+        "protected": true
+      },
+      {
+        "index": 1,
+        "address": "0x10200000",
+        "bytes": 385168,
+        "file_offset": "0x1a0d0",
+        "protected": true
+      },
+      {
+        "index": 2,
+        "address": "0xe0000000",
+        "bytes": 18000,
+        "file_offset": "0x78160",
+        "protected": true
+      }
+    ],
+    "all_regions_protected": true
+  },
+  {
+    "file": "mt7996_wm.bin",
+    "size": 2666168,
+    "sha256": "a259a7110f7ec7cf94b4159349b755db9b4676da96faa439142089dcb4373784",
+    "format": "mt7996/connac RAM container",
+    "format_version": 2,
+    "build_date": "20261209201657",
+    "region_count": 9,
+    "regions": [
+      {
+        "index": 0,
+        "address": "0x916400",
+        "bytes": 137488,
+        "file_offset": "0x0",
+        "protected": true
+      },
+      {
+        "index": 1,
+        "address": "0x407200",
+        "bytes": 32720,
+        "file_offset": "0x21910",
+        "protected": true
+      },
+      {
+        "index": 2,
+        "address": "0xe0088000",
+        "bytes": 736208,
+        "file_offset": "0x298e0",
+        "protected": true
+      },
+      {
+        "index": 3,
+        "address": "0xe013bc00",
+        "bytes": 798672,
+        "file_offset": "0xdd4b0",
+        "protected": true
+      },
+      {
+        "index": 4,
+        "address": "0xe01fec00",
+        "bytes": 511952,
+        "file_offset": "0x1a0480",
+        "protected": true
+      },
+      {
+        "index": 5,
+        "address": "0x220e800",
+        "bytes": 115664,
+        "file_offset": "0x21d450",
+        "protected": true
+      },
+      {
+        "index": 6,
+        "address": "0x404000",
+        "bytes": 12752,
+        "file_offset": "0x239820",
+        "protected": true
+      },
+      {
+        "index": 7,
+        "address": "0xe005c400",
+        "bytes": 146384,
+        "file_offset": "0x23c9f0",
+        "protected": true
+      },
+      {
+        "index": 8,
+        "address": "0xe0031800",
+        "bytes": 173776,
+        "file_offset": "0x2605c0",
+        "protected": true
+      }
+    ],
+    "all_regions_protected": true
+  },
+  {
+    "file": "WIFI_MT7990_PATCH_MCU_1_1_hdr.bin",
+    "size": 24096,
+    "sha256": "5333d52cf7b9d0f44e37699ddd52a07cbdc887fc251726f491e5c8fcec4b4128",
+    "format": "ROM patch container (not RAM image trailer)",
+    "build_date": "20240726161535a\n"
+  },
+  {
+    "file": "WIFI_MT7990_WACPU_RAM_CODE_1_1.bin",
+    "size": 516272,
+    "sha256": "a91df888ffc8c7c24b6fcd7208f938e2e8d8539c8d8d7d665f8ad727e7bd26da",
+    "format": "mt7996/connac RAM container",
+    "format_version": 2,
+    "build_date": "20240613111802",
+    "region_count": 3,
+    "regions": [
+      {
+        "index": 0,
+        "address": "0x10000000",
+        "bytes": 113744,
+        "file_offset": "0x0",
+        "protected": true
+      },
+      {
+        "index": 1,
+        "address": "0x10200000",
+        "bytes": 386064,
+        "file_offset": "0x1bc50",
+        "protected": true
+      },
+      {
+        "index": 2,
+        "address": "0xe0000000",
+        "bytes": 16272,
+        "file_offset": "0x7a060",
+        "protected": true
+      }
+    ],
+    "all_regions_protected": true
+  },
+  {
+    "file": "WIFI_RAM_CODE_MT7990_1_1.bin",
+    "size": 2620720,
+    "sha256": "acd45d1b1696be1ef80bf7dae7a58384e626b5b54caa71e221a0c36ac6221c7e",
+    "format": "mt7996/connac RAM container",
+    "format_version": 2,
+    "build_date": "20240726161530",
+    "region_count": 9,
+    "regions": [
+      {
+        "index": 0,
+        "address": "0x916c00",
+        "bytes": 135440,
+        "file_offset": "0x0",
+        "protected": true
+      },
+      {
+        "index": 1,
+        "address": "0x407200",
+        "bytes": 32720,
+        "file_offset": "0x21110",
+        "protected": true
+      },
+      {
+        "index": 2,
+        "address": "0xe0091c00",
+        "bytes": 711632,
+        "file_offset": "0x290e0",
+        "protected": true
+      },
+      {
+        "index": 3,
+        "address": "0xe013f800",
+        "bytes": 784336,
+        "file_offset": "0xd6cb0",
+        "protected": true
+      },
+      {
+        "index": 4,
+        "address": "0xe01ff000",
+        "bytes": 511952,
+        "file_offset": "0x196480",
+        "protected": true
+      },
+      {
+        "index": 5,
+        "address": "0x220e800",
+        "bytes": 115664,
+        "file_offset": "0x213450",
+        "protected": true
+      },
+      {
+        "index": 6,
+        "address": "0x404000",
+        "bytes": 12752,
+        "file_offset": "0x22f820",
+        "protected": true
+      },
+      {
+        "index": 7,
+        "address": "0xe005b400",
+        "bytes": 146384,
+        "file_offset": "0x2329f0",
+        "protected": true
+      },
+      {
+        "index": 8,
+        "address": "0xe0031800",
+        "bytes": 169296,
+        "file_offset": "0x2565c0",
+        "protected": true
+      }
+    ],
+    "all_regions_protected": true
+  }
+]
