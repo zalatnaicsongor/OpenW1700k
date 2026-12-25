@@ -1,0 +1,221 @@
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -4,6 +4,8 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/capability.h>
++#include <linux/debugfs.h>
+ #include <linux/devcoredump.h>
+ #include <linux/firmware.h>
+ #include <linux/platform_device.h>
+@@ -12,6 +14,7 @@
+ #include <linux/of_reserved_mem.h>
+ #include <linux/regmap.h>
+ #include <linux/reset.h>
++#include <linux/seq_file.h>
+ 
+ #include "airoha_eth.h"
+ 
+@@ -1163,6 +1166,193 @@
+ 	}
+ }
+ 
++#ifdef CONFIG_DEBUG_FS
++/* Fixed, read-only register aperture for the W1700K EN7581 MT7996 profile.
++ * Do not turn this into a register dump: some other offsets are destructive
++ * on read or not safe from the host. IRQ status below is W1C, read only here.
++ * Queue index names follow the Linux host view (+8/+c), not a claim about
++ * firmware ownership or a native WDMA/over-air ring.
++ */
++static const struct {
++	const char *name;
++	u32 reg;
++} airoha_npu_diag_regs[] = {
++	{ "boot_config_raw", REG_CR_BOOT_CONFIG },
++	{ "mailbox_irq_status", REG_CR_MBOX_INT_STATUS },
++	{ "mailbox_host_sequence", REG_CR_MBQ0_CTRL(2) },
++	{ "mailbox_host_status", REG_CR_MBQ0_CTRL(3) },
++	{ "mailbox_notify_sequence", REG_CR_MBQ8_CTRL(2) },
++	{ "mailbox_notify_status", REG_CR_MBQ8_CTRL(3) },
++	{ "wlan_irq_status", REG_IRQ_STATUS },
++	{ "wlan_rx0_irq_mask", REG_IRQ_RXDONE(0) },
++	{ "wlan_rx1_irq_mask", REG_IRQ_RXDONE(1) },
++	{ "host_tx2_count", REG_TX_DSCP_NUM(2) },
++	{ "host_tx2_linux_cpu_idx", REG_TX_CPU_IDX(2) },
++	{ "host_tx2_linux_dma_idx", REG_TX_DMA_IDX(2) },
++	{ "host_tx3_count", REG_TX_DSCP_NUM(3) },
++	{ "host_tx3_linux_cpu_idx", REG_TX_CPU_IDX(3) },
++	{ "host_tx3_linux_dma_idx", REG_TX_DMA_IDX(3) },
++	{ "host_rx0_count", REG_RX_DSCP_NUM(0) },
++	{ "host_rx0_linux_cpu_idx", REG_RX_CPU_IDX(0) },
++	{ "host_rx0_linux_dma_idx", REG_RX_DMA_IDX(0) },
++	{ "host_rx1_count", REG_RX_DSCP_NUM(1) },
++	{ "host_rx1_linux_cpu_idx", REG_RX_CPU_IDX(1) },
++	{ "host_rx1_linux_dma_idx", REG_RX_DMA_IDX(1) },
++	{ "watchdog0_ctrl", REG_WDT_TIMER_CTRL(0) },
++	{ "watchdog1_ctrl", REG_WDT_TIMER_CTRL(1) },
++	{ "watchdog2_ctrl", REG_WDT_TIMER_CTRL(2) },
++	{ "watchdog3_ctrl", REG_WDT_TIMER_CTRL(3) },
++	{ "watchdog4_ctrl", REG_WDT_TIMER_CTRL(4) },
++	{ "watchdog5_ctrl", REG_WDT_TIMER_CTRL(5) },
++	{ "watchdog6_ctrl", REG_WDT_TIMER_CTRL(6) },
++	{ "watchdog7_ctrl", REG_WDT_TIMER_CTRL(7) },
++};
++
++static bool airoha_npu_diag_available(unsigned long state)
++{
++	return (state & AIROHA_NPU_ONLINE) &&
++	       !(state & (AIROHA_NPU_FAULTS | AIROHA_NPU_RESETTING |
++			  AIROHA_NPU_STOPPING | AIROHA_NPU_MBOX_STALLED));
++}
++
++static int airoha_npu_diag_capture(struct airoha_npu *npu, u32 *values,
++				  unsigned long *state, u32 *generation)
++{
++	struct airoha_npu_core *core = &npu->cores[0];
++	int i, err = -EAGAIN;
++
++	*state = atomic_long_read_acquire(&npu->state);
++	*generation = READ_ONCE(npu->generation);
++	if (!airoha_npu_diag_available(*state) || !spin_trylock_bh(&core->lock))
++		return err;
++
++	/* The stop and reset/boot paths drain this lock before entering
++	 * reset. Do not wait on a mailbox command (its poll can be long).
++	 * Check state again under the lock, and discard any sample raced by
++	 * a fault/stop. The firmware/host queues may still advance in it.
++	 */
++	*state = atomic_long_read_acquire(&npu->state);
++	*generation = READ_ONCE(npu->generation);
++	if (!airoha_npu_diag_available(*state))
++		goto unlock;
++
++	for (i = 0; i < ARRAY_SIZE(airoha_npu_diag_regs); i++) {
++		if (*state != atomic_long_read_acquire(&npu->state) ||
++		    *generation != READ_ONCE(npu->generation)) {
++			err = -EAGAIN;
++			goto unlock;
++		}
++		err = regmap_read(npu->regmap, airoha_npu_diag_regs[i].reg,
++				  &values[i]);
++		/* A bus failure can return all ones, without a regmap error.
++		 * Lose a diagnostic sample rather than interpret that value.
++		 */
++		if (err || values[i] == U32_MAX) {
++			err = err ?: -EIO;
++			goto unlock;
++		}
++	}
++	if (*state != atomic_long_read_acquire(&npu->state) ||
++	    *generation != READ_ONCE(npu->generation))
++		err = -EAGAIN;
++unlock:
++	spin_unlock_bh(&core->lock);
++
++	return err;
++}
++
++static int airoha_npu_diag_show(struct seq_file *m, void *v)
++{
++	static const char * const region_names[] = {
++		"binary", "pkt", "tx-pkt", "tx-bufid", "ba", "dma",
++	};
++	struct airoha_npu *npu = m->private;
++	u32 values[ARRAY_SIZE(airoha_npu_diag_regs)], generation;
++	unsigned long state;
++	int err, i;
++
++	if (!capable(CAP_SYS_ADMIN))
++		return -EPERM;
++
++	err = airoha_npu_diag_capture(npu, values, &state, &generation);
++	seq_printf(m, "state_before=0x%lx generation_before=%u mmio_error=%d\n",
++		   state, generation, err);
++	seq_puts(m, "snapshot_atomic=0 core_idle=unverified layout_ack=not_recorded\n");
++	/* These are named DT reservations, not NPU-acknowledged allocations. */
++	for (i = 0; i < ARRAY_SIZE(region_names); i++) {
++		struct resource res;
++
++		if (!of_reserved_mem_region_to_resource_byname(npu->dev->of_node,
++							       region_names[i], &res))
++			seq_printf(m, "dt_%s_bytes=%llu\n", region_names[i],
++				   (unsigned long long)resource_size(&res));
++	}
++	if (err)
++		return 0;
++
++	for (i = 0; i < ARRAY_SIZE(airoha_npu_diag_regs); i++)
++		seq_printf(m, "%s=0x%08x\n", airoha_npu_diag_regs[i].name,
++			   values[i]);
++
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_npu_diag);
++
++static void airoha_npu_diag_remove(void *data)
++{
++	debugfs_remove(data);
++}
++
++static void airoha_npu_diag_init(struct platform_device *pdev,
++				struct airoha_npu *npu)
++{
++	struct device *dev = &pdev->dev;
++	struct dentry *dir, *file;
++	struct resource *res;
++	const char *name;
++
++	if (!of_machine_is_compatible("gemtek,w1700k-ubi") ||
++	    !of_device_is_compatible(dev->of_node, "airoha,en7581-npu") ||
++	    of_property_count_strings(dev->of_node, "firmware-name") != 2 ||
++	    of_property_match_string(dev->of_node, "firmware-name",
++				     NPU_EN7581_7996_FIRMWARE_RV32) != 0 ||
++	    of_property_match_string(dev->of_node, "firmware-name",
++				     NPU_EN7581_7996_FIRMWARE_DATA) != 1)
++		return;
++
++	res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
++	if (!npu->reset || !res || res->start != 0x1e900000 ||
++	    resource_size(res) < REG_WDT_TIMER_CTRL(7) + sizeof(u32))
++		return;
++
++	name = devm_kasprintf(dev, GFP_KERNEL, "airoha-npu-%s", dev_name(dev));
++	if (!name)
++		return;
++	dir = debugfs_create_dir(name, NULL);
++	if (IS_ERR_OR_NULL(dir))
++		return;
++	/* Use the protected debugfs file operations, not _unsafe: removal
++	 * drains active reads before managed mappings/memory are released.
++	 */
++	file = debugfs_create_file("registers", 0400, dir, npu,
++				   &airoha_npu_diag_fops);
++	if (IS_ERR_OR_NULL(file)) {
++		debugfs_remove(dir);
++		return;
++	}
++	/* Registered last, so this action runs before releasing mailboxes
++	 * and mappings. Failure removes the directory and cannot fail probe.
++	 */
++	if (devm_add_action_or_reset(dev, airoha_npu_diag_remove, dir))
++		return;
++}
++#else
++static void airoha_npu_diag_init(struct platform_device *pdev,
++				struct airoha_npu *npu)
++{
++}
++#endif
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1298,6 +1488,7 @@
+ 	atomic_long_or(AIROHA_NPU_ONLINE, &npu->state);
+ 
+ 	platform_set_drvdata(pdev, npu);
++	airoha_npu_diag_init(pdev, npu);
+ 	if (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)
+ 		airoha_npu_queue_recovery(npu, 0);
+ 
