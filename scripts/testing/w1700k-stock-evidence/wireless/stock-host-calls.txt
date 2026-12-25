@@ -1,0 +1,75 @@
+mt_wifi.ko capstone 5.0.7
+
+UniCmdVLANUpdate: .text+0xc9e90, 428 bytes
+c9ed4: bl os_zero_mem
+c9ee0: bl os_zero_mem
+c9ef0: bl hif_mcu_alloc_msg
+c9f40: bl AndesInitCmdMsg
+c9f48: bl AndesGetCmdMsgSeq
+c9f5c: bl AndesAppendCmdMsg
+c9f9c: bl AndesAppendCmdMsg
+c9fa8: bl chip_cmd_tx
+ca020: bl mtwf_dbg_prt
+
+VlanRxPolicyToFw: .text+0x28a84, 240 bytes
+28aa8: bl hc_get_chip_cap
+28ad8: bl AsicRxHeaderTransCtl
+28b08: bl AsicRxHeaderTransCtl
+28b3c: bl AsicRxHeaderTransCtl
+28b64: bl AsicRxHeaderTransCtl
+
+ConfigVlanRxPolicy: .text+0x28b74, 392 bytes
+28bec: bl mtwf_dbg_prt
+28c38: bl mtwf_dbg_prt
+28c74: bl VlanRxPolicyToFw
+28c90: bl hc_get_chip_bcn_max_num
+28cd0: bl RtmpOsGetNetDevName
+28ce4: bl printk
+
+APMloVlanParamProcessed: .text+0x28ef0, 244 bytes
+28f44: bl bss_mngr_is_wdev_in_mlo_group
+28f90: bl bss_mngr_query_group_wdev_by_link
+28fa8: bl ProcessVlanParam
+28fd0: bl printk
+
+announce_or_forward_802_3_pkt: .text+0x13f190, 920 bytes
+13f1c0: bl HcGetMaxStaNum
+13f224: blr indirect callback
+13f268: bl RTMPFreeNdisPacket
+13f2bc: bl map_ts_rx_process
+13f2d0: bl RTMPFreeNdisPacket
+13f304: bl hc_get_chip_cap
+13f324: bl RtmpOsVLANInsertTag
+13f398: bl announce_802_3_packet
+13f3bc: bl RTMPFreeNdisPacket
+13f3f4: bl mtwf_dbg_prt
+13f424: bl hc_get_chip_cap
+13f450: bl dabs_active_qos_by_ipaddr
+13f494: bl RTMPFreeNdisPacket
+
+RtmpOsVLANInsertTag: .text+0x39c770, 224 bytes
+39c7c4: bl skb_push
+39c7d8: bl memmove
+39c82c: bl pskb_expand_head
+39c83c: bl __dev_kfree_skb_any
+
+announce_802_3_packet: .text+0x3a21e0, 340 bytes
+3a2238: bl RtmpOsPktProtocolAssign
+3a2244: bl RtmpOsPktRcvHandle
+3a2278: blr indirect callback
+3a2284: bl RtmpOsPktNetDevGet
+3a2290: bl MATPktRxNeedConvert
+3a22bc: bl MATEngineRxHandle
+3a22c8: bl RtmpOsPktNetDevGet
+3a22d4: bl MATPktRxNeedConvert
+3a22f8: bl MATEngineRxHandle
+3a2310: bl printk
+3a2314: bl dump_stack
+3a2328: bl printk
+3a232c: bl dump_stack
+
+RtmpOsPktRcvHandle: .text+0x39cee0, 152 bytes
+39cf0c: bl mt_wlan_hook_call
+39cf2c: blr indirect callback
+39cf48: bl netif_rx
+39cf64: bl napi_gro_receive
