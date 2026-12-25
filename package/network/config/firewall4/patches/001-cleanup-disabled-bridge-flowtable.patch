@@ -1,0 +1,96 @@
+Subject: [PATCH] firewall4: remove unverified Airoha bridge offload setup
+
+Do not generate the bridge fb flowtable or its unconditional forward
+offload rule. Both SW and HW forms currently violate transparent
+forwarding. Keep the inet flowtable controlled by the usual UCI settings.
+For an in-place package reload on an old kernel, remove only the exact
+previously generated rule and delete the flowtable if no other rule
+references it. Preserve all unrelated bridge rules, chains and tables.
+Warn instead of deleting a custom rule referencing fb.
+
+The package pin has moved since the previous patch, so use the current
+check_flowtable() location.
+---
+diff --git a/root/usr/share/firewall4/templates/ruleset.uc b/root/usr/share/firewall4/templates/ruleset.uc
+index f5be6be..e28f6dd 100644
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -475,4 +475,14 @@ table inet fw4 {
+ 	}
+ {% fw4.includes('table-append') %}
+ }
++{% let legacy_bridge = fw4.legacy_bridge_cleanup(); %}
++{% if (legacy_bridge): %}
++# Remove the legacy bridge acceleration rule, do not recreate fb.
++{% for (let handle in legacy_bridge.handles): %}
++delete rule bridge fw4 forward handle {{ handle }}
++{% endfor %}
++{% if (legacy_bridge.remove_table): %}
++delete flowtable bridge fw4 fb
++{% endif %}
++{% endif %}
+ {% fw4.includes('ruleset-append') %}
+diff --git a/root/usr/share/ucode/fw4.uc b/root/usr/share/ucode/fw4.uc
+index ccb6d57..c76b542 100644
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -762,6 +762,59 @@ return {
+ 		return false;
+ 	},
+ 
++	// Retire the exact old generated rule and fb, not unrelated bridge rules.
++	legacy_bridge_cleanup: function() {
++		let exists = false;
++
++		for (let item in nft_json_command("list", "flowtables", "bridge"))
++			if (item.flowtable?.table == "fw4" && item.flowtable?.name == "fb")
++				exists = true;
++
++		if (!exists)
++			return null;
++
++		let handles = [];
++		let remove_table = true;
++		let found = false;
++		for (let item in nft_json_command("--handle", "list", "table", "bridge", "fw4")) {
++			if (item.flowtable?.name == "fb") {
++				found = true;
++				continue;
++			}
++
++			let rule = item.rule;
++			if (!rule || !length(filter(rule.expr || [],
++				e => e.flow?.flowtable == "@fb" || e.flow?.flowtable == "fb")))
++				continue;
++
++			let match = rule.expr[0]?.match;
++			let protocols = match?.right?.set;
++			if (rule.chain == "forward" && type(rule.handle) == "int" &&
++			    rule.handle > 0 && length(rule.expr) == 2 &&
++			    rule.expr[1]?.flow?.op == "add" &&
++			    rule.expr[1]?.flow?.flowtable == "@fb" &&
++			    match?.op == "==" && match?.left?.meta?.key == "l4proto" &&
++			    type(protocols) == "array" && length(protocols) == 2 &&
++			    ((index(protocols, 6) >= 0 && index(protocols, 17) >= 0) ||
++			     (index(protocols, "tcp") >= 0 && index(protocols, "udp") >= 0))) {
++				push(handles, rule.handle);
++			}
++			else {
++				remove_table = false;
++			}
++		}
++
++		if (!found) {
++			warn("Unable to inspect legacy Airoha bridge flowtable fb; reload after upgrading the kernel.\n");
++			return null;
++		}
++
++		if (!remove_table)
++			warn("Custom rules reference legacy Airoha bridge flowtable fb; remove those references and fb manually.\n");
++
++		return { handles, remove_table };
++	},
++
+ 	// Whether a reload does anything that the rendered ruleset does not
+ 	// show: let nft include a file or run a script. A file below
+ 	// /etc/nftables.d that holds nothing but comments, like the one that
