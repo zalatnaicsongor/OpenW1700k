@@ -202,6 +202,150 @@ int main(void)
     )
 
 
+def tx_harness(header, npu, dma):
+    masks = "\n".join(
+        line for line in header.splitlines()
+        if line.startswith(("#define NPU_TX_DMA_", "#define NPU_TXWI_LEN"))
+    )
+    desc = extract(header, "struct airoha_npu_tx_dma_desc {", "} __packed;")
+    add_buf = extract(npu, "int mt76_npu_dma_add_buf(", "\n}")
+    kick = extract(dma, "static void\nmt76_dma_kick_queue(", "\n}")
+    return (
+        r"""
+#include <assert.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+typedef uint8_t u8;
+typedef uint16_t u16;
+typedef uint32_t u32;
+typedef uint64_t u64;
+#define __packed __attribute__((packed))
+#define BIT(n) (UINT32_C(1) << (n))
+#define GENMASK(h, l) ((UINT32_MAX >> (31 - (h))) & (UINT32_MAX << (l)))
+#define FIELD_PREP(mask, v) (((u32)(v) << __builtin_ctz(mask)) & (mask))
+#define min_t(t, a, b) ((t)(a) < (t)(b) ? (t)(a) : (t)(b))
+"""
+        + "\n" + masks + "\n" + desc
+        + r"""
+
+struct mt76_driver_ops { unsigned int txwi_size; };
+struct mt76_dev { struct mt76_driver_ops *drv; };
+struct mt76_phy { struct mt76_dev *dev; };
+struct sk_buff { unsigned int len; };
+struct mt76_queue_buf { u64 addr; };
+struct mt76_queue_entry {
+    bool skip_buf0, skip_buf1;
+    void *txwi;
+    struct sk_buff *skb;
+    u16 wcid;
+};
+struct mt76_queue {
+    void *desc;
+    int head, ndesc, queued;
+    struct mt76_queue_entry *entry;
+    u16 *emi_cpu_idx;
+    bool emi;
+    unsigned int cpu_idx;
+};
+
+enum { RING_N = 4 };
+static struct airoha_npu_tx_dma_desc ring[RING_N];
+static struct mt76_queue_entry entry[RING_N];
+static struct airoha_npu_tx_dma_desc *target;
+static u8 txwi[256];
+static unsigned int expected_txwi_len;
+static u32 expected_addr, expected_ctrl;
+static unsigned int stage;
+
+static void mock_dma_wmb(void)
+{
+    /* At the barrier, the payload pointer/TXWI must already be published,
+     * but DONE must still be clear.
+     */
+    assert(stage == 0);
+    assert(target->addr == expected_addr);
+    assert(memcmp(target->txwi, txwi, expected_txwi_len) == 0);
+    assert(!(target->ctrl & BIT(0)));
+    stage = 1;
+}
+
+static void mock_publish(u32 ctrl)
+{
+    assert(stage == 1 && ctrl == expected_ctrl);
+    stage = 2;
+}
+
+static void mock_wmb(void)
+{
+    assert(stage == 2 && target->ctrl == expected_ctrl);
+    stage = 3;
+}
+
+#define dma_wmb() mock_dma_wmb()
+#define WRITE_ONCE(v, val) (mock_publish(val), (v) = (val))
+#define wmb() mock_wmb()
+#define mt76_queue_is_emi(q) ((q)->emi)
+#define cpu_to_le16(v) ((u16)(v))
+#define Q_WRITE(q, field, value) ((void)(dev), (q)->field = (value))
+"""
+        + "\n" + add_buf + "\n" + kick
+        + r"""
+
+int main(void)
+{
+    unsigned int txwi_sizes[] = { 32, NPU_TXWI_LEN, sizeof(txwi) };
+    unsigned int payload_sizes[] = { 64, 1500, 4096, 8191 };
+    unsigned int tested = 0;
+    for (unsigned int i = 0; i < sizeof(txwi); i++)
+        txwi[i] = (u8)(i ^ 0x5a);
+    for (unsigned int h = 0; h < RING_N; h++)
+        for (unsigned int t = 0; t < sizeof(txwi_sizes) / sizeof(txwi_sizes[0]); t++)
+            for (unsigned int p = 0; p < sizeof(payload_sizes) / sizeof(payload_sizes[0]); p++)
+                for (unsigned int emi = 0; emi <= 1; emi++) {
+                    struct mt76_driver_ops drv = { txwi_sizes[t] };
+                    struct mt76_dev dev = { &drv };
+                    struct mt76_phy phy = { &dev };
+                    struct sk_buff skb = { payload_sizes[p] };
+                    struct mt76_queue_buf buf = { 0x87654321 };
+                    u16 emi_idx = 0xffff;
+                    struct mt76_queue q = {
+                        .desc = ring, .head = h, .ndesc = RING_N,
+                        .entry = entry, .emi_cpu_idx = &emi_idx,
+                        .emi = emi, .cpu_idx = 0xffff
+                    };
+                    memset(ring, 0, sizeof(ring));
+                    memset(entry, 0, sizeof(entry));
+                    target = &ring[h];
+                    entry[h].skb = &skb;
+                    entry[h].txwi = txwi;
+                    expected_addr = buf.addr;
+                    expected_txwi_len = txwi_sizes[t] > NPU_TXWI_LEN ?
+                                        NPU_TXWI_LEN : txwi_sizes[t];
+                    /* Literal device ABI rather than reusing driver masks. */
+                    expected_ctrl = (skb.len << 18) |
+                                    (expected_txwi_len << 1) | BIT(0);
+                    stage = 0;
+                    assert(mt76_npu_dma_add_buf(&phy, &q, &skb, &buf, txwi) == (int)h);
+                    assert(stage == 2 && target->ctrl == expected_ctrl);
+                    assert(q.head == (int)((h + 1) % RING_N) && q.queued == 1);
+                    assert(entry[h].skip_buf0 && entry[h].skip_buf1);
+                    assert(entry[h].skb == NULL && entry[h].txwi == NULL);
+                    assert(entry[h].wcid == 0xffff);
+                    mt76_dma_kick_queue(&dev, &q);
+                    assert(stage == 3);
+                    assert(emi ? emi_idx == q.head : q.cpu_idx == (unsigned int)q.head);
+                    tested++;
+                }
+    printf("TX: %u descriptor-publication/kick cases passed\n", tested);
+    return 0;
+}
+"""
+    )
+
+
 def run_fixture(label, source, tmp):
     c_file = tmp / f"{label}.c"
     exe = tmp / label
@@ -220,8 +364,10 @@ def main():
     args = parser.parse_args()
     header = (args.mt76 / "airoha_offload.h").read_text()
     npu = (args.mt76 / "npu.c").read_text()
+    dma = (args.mt76 / "dma.c").read_text()
     with tempfile.TemporaryDirectory(prefix="mt76-npu-desc-test-") as path:
         run_fixture("rx", rx_harness(header, npu), Path(path))
+        run_fixture("tx", tx_harness(header, npu, dma), Path(path))
 
 
 if __name__ == "__main__":
