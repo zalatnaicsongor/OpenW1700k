@@ -1,0 +1,46 @@
+Subject: [PATCH] net: pcs: airoha: require USXGMII receive block sync for link-up
+
+The SDK's xSGMII_Link_STS() reports both physical 10GBASE-R receive
+sync (bit 12 of PCS status 1) and USXGMII AN completion. The partner
+word may remain readable across a loss of PCS sync. Linux only checks
+its LINK and AN-complete flags in USXGMII mode.
+
+Require the same physical RX sync bit that the driver already uses for
+10GBASE-R before reporting carrier. Keep AN-complete gating, speed
+decoding and the existing RX-lock recovery workaround.
+
+---
+diff --git a/drivers/net/pcs/airoha/pcs-airoha-common.c b/drivers/net/pcs/airoha/pcs-airoha-common.c
+index 28651f2..0e86dd4 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -407,7 +407,7 @@ static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_port *port,
+ 	int index = port->index;
+ 	struct airoha_pcs_maps *maps = &priv->maps[index];
+ 	int applied_speed = READ_ONCE(port->usxgmii_speed);
+-	u32 an_done, lpa;
++	u32 an_done, lpa, status;
+ 
+ 	/* Trigger HW workaround if needed. If an error is reported,
+ 	 * consider link down and test again later.
+@@ -423,10 +423,17 @@ static void airoha_pcs_get_state_usxgmii(struct airoha_pcs_port *port,
+ 	regmap_clear_bits(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_CONTROL_6,
+ 			  AIROHA_PCS_USXGMII_TOG_PCS_AUTONEG_STS);
+ 
+-	regmap_read(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_STATS_0, &lpa);
+-	regmap_read(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_STATS_2, &an_done);
++	if (regmap_read(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_BASE_R_10GB_T_PCS_STUS_1,
++			&status) ||
++	    regmap_read(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_STATS_0, &lpa) ||
++	    regmap_read(maps->usxgmii_pcs, AIROHA_PCS_USXGMII_PCS_AN_STATS_2, &an_done)) {
++		state->link = false;
++		return;
++	}
+ 
+-	state->link = !!(lpa & MDIO_USXGMII_LINK);
++	/* A retained partner word is not proof of current PCS block sync. */
++	state->link = !!(status & AIROHA_PCS_USXGMII_RX_LINK_STUS) &&
++		      !!(lpa & MDIO_USXGMII_LINK);
+ 	state->an_complete = !!(an_done & AIROHA_PCS_USXGMII_PCS_AN_COMPLETE);
+ 
+ 	if (neg_mode == PHYLINK_PCS_NEG_INBAND_ENABLED && !state->an_complete) {
