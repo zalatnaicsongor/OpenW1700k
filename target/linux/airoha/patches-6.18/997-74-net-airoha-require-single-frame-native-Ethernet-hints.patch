@@ -1,0 +1,43 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -31,10 +31,12 @@
+  * driver and the SoC RX decoder both identify external Ethernet by
+  * the five-bit QDMA SPORT 0x18. This is not the four-bit HSK UNI ID.
+  * Do not infer the physical source from the netdev alias alone: SPORT
+- * 0x4 also maps to device 0 of GDM4. Leave other SoCs and legacy paths
+- * unchanged. A scattered skb got its netdev from the first descriptor,
+- * whereas the hint carries the final descriptor's SPORT; neither that
+- * nor an LRO aggregate provides the single-frame witness we require.
++ * 0x4 also maps to device 0 of GDM4. Independently of the GDM4 check,
++ * every wired QDMA path obtains the header/netdev from the first
++ * descriptor and SPORT, FOE hint and DSA metadata from the last. A
++ * scattered frame or LRO aggregate is not a single-frame witness.
++ * This guard applies only to native AP learning, not regular forwarding
++ * or the separately validated wireless-peer hint path.
+  */
+ static bool airoha_ap_gdm4_hint_ok(struct airoha_ppe *ppe,
+ 				   const struct sk_buff *skb, u32 ingress,
+@@ -42,7 +44,12 @@
+ {
+ 	struct airoha_gdm_dev *dev;
+ 
+-	if (peer || !airoha_is_7581(ppe->eth) ||
++	if (peer)
++		return true;
++	if (skb_is_nonlinear(skb) || skb_is_gso(skb))
++		return false;
++
++	if (!airoha_is_7581(ppe->eth) ||
+ 	    ingress != skb->dev->ifindex || netdev_uses_dsa(skb->dev))
+ 		return true;
+ 
+@@ -51,8 +58,7 @@
+ 	    dev->port->id != AIROHA_GDM4_IDX || dev->port->devs[0] != dev)
+ 		return true;
+ 
+-	return sport == HSGMII_LAN_7581_ETH_SRCPORT &&
+-	       !skb_is_nonlinear(skb) && !skb_is_gso(skb);
++	return sport == HSGMII_LAN_7581_ETH_SRCPORT;
+ }
+ 
+ static bool airoha_ap_path_current(struct airoha_ppe *ppe,

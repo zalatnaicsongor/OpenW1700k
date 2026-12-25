@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Compile actual GDM4-only hint admission helper against small host stubs.
+"""Compile actual wired native AP GDM4/source and single-frame admission helper.
 Pass expanded, patched kernel tree. Does not use any target hardware."""
 from pathlib import Path
 import argparse, os, re, shlex, subprocess, tempfile
@@ -22,6 +22,14 @@ eth=(root/'airoha_eth.c').read_text()
 assert 'airoha_ppe_check_gdm_skb(&eth->ppe->dev, q->skb, hash,' in eth
 assert 'FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1));' in eth
 assert 'napi_gro_receive(&q->napi, q->skb);' in eth
+rx=eth[eth.index('static int airoha_qdma_rx_process('):]
+assert rx.index('q->skb->dev = netdev;') < rx.index('skb_add_rx_frag') < rx.index('if (more)') < rx.index('skb_dst_set_noref') < rx.index('hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY') < rx.index('airoha_ppe_check_gdm_skb') < rx.index('napi_gro_receive')
+assert 'shinfo->gso_size = DIV_ROUND_UP(len - data_off, agg_count);' in eth
+# DSA ingress is resolved from the skb metadata attached by the final descriptor.
+assert 'md_dst->u.port_info.port_id' in source and 'return udp->user->ifindex;' in source
+# The helper belongs only to native bind, not the general packet hint or GRO path.
+assert text.count('airoha_ap_gdm4_hint_ok(')==2
+assert 'airoha_ap_gdm4_hint_ok(' not in source and 'airoha_ap_gdm4_hint_ok(' not in eth
 # Test actual compiled helper, all 32 descriptor SPORTs plus absent (-1).
 stub=r'''
 #include <assert.h>
@@ -61,16 +69,16 @@ int main(void) {
    skb.nonlinear=nl; skb.gso=gso;
    assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (sport==0x18 && !nl && !gso)); cases++;
    assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,peer,sport)); cases++; /* wifi path unchanged */
-   assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,12,NULL,sport)); cases++; /* DSA-resolved different endpoint legacy */
-   netdev.dsa=true; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport)); cases++; netdev.dsa=false;
-   eth.en7581=false; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport)); cases++; eth.en7581=true;
-   port.id=3; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport)); cases++; port.id=4;
-   netdev.priv=&usb; eth.valid=&usb; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport)); cases++;
-   netdev.priv=&others; eth.valid=&gdm; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport)); cases++;
+   assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,12,NULL,sport) == (!nl && !gso)); cases++; /* DSA-resolved user port */
+   netdev.dsa=true; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (!nl && !gso)); cases++; netdev.dsa=false;
+   eth.en7581=false; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (!nl && !gso)); cases++; eth.en7581=true;
+   port.id=3; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (!nl && !gso)); cases++; port.id=4;
+   netdev.priv=&usb; eth.valid=&usb; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (!nl && !gso)); cases++;
+   netdev.priv=&others; eth.valid=&gdm; assert(airoha_ap_gdm4_hint_ok(&ppe,&skb,11,NULL,sport) == (!nl && !gso)); cases++;
    netdev.priv=&gdm;
   }
  }
- printf("%d GDM4 source/aggregation/scope cases passed\n", cases);
+ printf("%d wired single-frame/GDM4 identity and unchanged wireless-peer cases passed\n", cases);
  return 0;
 }
 '''
