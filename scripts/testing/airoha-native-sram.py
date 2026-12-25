@@ -22,7 +22,8 @@ insert=source[source.index('static void airoha_ppe_foe_insert_entry('):]
 assert insert.index('hwe = airoha_ppe_foe_get_entry_locked') < insert.index('if (!hwe)\n\t\tgoto unlock;') < insert.index('airoha_ap_bind(ppe, skb, hwe, hash, peer, sport)')
 assert insert.index('airoha_ap_bind(ppe, skb, hwe, hash, peer, sport)') < insert.index('airoha_ppe_foe_compare_entry(e, hwe)')
 read=source[source.index('airoha_ppe_foe_get_entry_locked(struct'):source.index('struct airoha_foe_entry *airoha_ppe_foe_get_entry(')]
-assert read.index('read_poll_timeout_atomic') < read.index('return NULL;') < read.index('REG_PPE_RAM_ENTRY')
+poll=read.index('read_poll_timeout_atomic')
+assert poll < read.index('airoha_ppe_sram_failed',poll) < read.index('return NULL;',poll) < read.index('REG_PPE_RAM_ENTRY')
 
 stub=r'''
 #include <assert.h>

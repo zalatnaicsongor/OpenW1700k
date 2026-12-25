@@ -1,0 +1,268 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -711,6 +711,7 @@
+ 	struct airoha_flow_table_entry **owners;
+ 	bool invalidating;
+ 	bool lookup_quarantined;
++	u8 sram_cmd_pending; /* PPE banks with an unacknowledged RAM_CTRL request */
+ 	bool recovering;
+ 	bool stopping;
+ 	bool npu_init_attempted;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -718,28 +718,52 @@
+ 		FIELD_PREP(AIROHA_FOE_IB2_NBQ, nbq);
+ }
+ 
++static void airoha_ppe_quarantine_tables(struct airoha_ppe *ppe);
++
++/* Either a read or a write may still be using the same SRAM staging
++ * window after an ACK timeout. Until the outstanding request is resolved,
++ * no normal read, write or diagnostic may reuse the command port.
++ */
++static void airoha_ppe_sram_failed(struct airoha_ppe *ppe, u32 hash,
++				   bool write, int err)
++{
++	lockdep_assert_held(&ppe_lock);
++	ppe->sram_cmd_pending |= BIT(hash >= PPE_SRAM_NUM_ENTRIES);
++	dev_err_ratelimited(ppe->eth->dev,
++			    "PPE slot %u SRAM %s failed (%d), disabling table lookups\n",
++			    hash, write ? "write" : "read", err);
++	airoha_ppe_quarantine_tables(ppe);
++}
++
+ static struct airoha_foe_entry *
+ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
+ {
+ 	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 
+ 	lockdep_assert_held(&ppe_lock);
++
++	if (ppe->lookup_quarantined || ppe->recovering || ppe->stopping ||
++	    ppe->invalidating || ppe->sram_cmd_pending)
++		return NULL;
+ 
+ 	if (hash < sram_num_entries) {
+ 		u32 *hwe = ppe->foe + hash * sizeof(struct airoha_foe_entry);
+ 		bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+ 		struct airoha_eth *eth = ppe->eth;
+ 		u32 val;
+-		int i;
++		int i, err;
+ 
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(ppe2),
+ 			     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
+ 			     PPE_SRAM_CTRL_REQ_MASK);
+-		if (read_poll_timeout_atomic(airoha_fe_rr, val,
+-					     val & PPE_SRAM_CTRL_ACK_MASK,
+-					     10, 100, false, eth,
+-					     REG_PPE_RAM_CTRL(ppe2)))
++		err = read_poll_timeout_atomic(airoha_fe_rr, val,
++					       val & PPE_SRAM_CTRL_ACK_MASK,
++					       10, 100, false, eth,
++					       REG_PPE_RAM_CTRL(ppe2));
++		if (err) {
++			airoha_ppe_sram_failed(ppe, hash, false, err);
+ 			return NULL;
++		}
+ 
+ 		for (i = 0; i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
+ 		     i++)
+@@ -785,7 +809,12 @@
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+ 	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
+ 	u32 *ptr = (u32 *)hwe, val;
+-	int i;
++	int i, err;
++
++	lockdep_assert_held(&ppe_lock);
++	/* In particular do not overwrite entry registers before this test. */
++	if (ppe->sram_cmd_pending)
++		return -EBUSY;
+ 
+ 	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
+ 		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
+@@ -795,10 +824,13 @@
+ 		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
+ 		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
+ 
+-	return read_poll_timeout_atomic(airoha_fe_rr, val,
+-					val & PPE_SRAM_CTRL_ACK_MASK,
+-					10, 100, false, ppe->eth,
+-					REG_PPE_RAM_CTRL(ppe2));
++	err = read_poll_timeout_atomic(airoha_fe_rr, val,
++				       val & PPE_SRAM_CTRL_ACK_MASK,
++				       10, 100, false, ppe->eth,
++				       REG_PPE_RAM_CTRL(ppe2));
++	if (err)
++		airoha_ppe_sram_failed(ppe, hash, true, err);
++	return err;
+ }
+ 
+ /* The table-enable registers are independent of the SRAM command port.
+@@ -826,8 +858,8 @@
+ 	return err;
+ }
+ 
+-/* Only used during detach, after table lookup disable and PPE_DEINIT.
+- * Do not sleep under ppe_lock. No new binds can start at this point.
++/* Used after disabling table lookups, for recovery, mode transitions
++ * and detach. Do not sleep under ppe_lock; no new binds may start.
+  */
+ static int airoha_ppe_wait_idle(struct airoha_ppe *ppe)
+ {
+@@ -856,13 +888,40 @@
+ 	airoha_ppe_disable_tables(ppe);
+ }
+ 
+-static void airoha_ppe_foe_write_failed(struct airoha_ppe *ppe, u32 hash,
+-					int err)
+-{
+-	dev_err_ratelimited(ppe->eth->dev,
+-			    "PPE slot %u write failed (%d), disabling table lookups\n",
+-			    hash, err);
+-	airoha_ppe_quarantine_tables(ppe);
++/* The FE SRAM and its command port are outside the NPU reset.
++ * Disable lookups and drain the FE, then prove previous request(s)
++ * completed without issuing any new command. Only afterwards may
++ * recovery clear the table and restore native/routed forwarding.
++ */
++static int airoha_ppe_sram_prepare_recovery(struct airoha_ppe *ppe)
++{
++	int i, err;
++	u32 val;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	err = airoha_ppe_disable_tables(ppe);
++	spin_unlock_bh(&ppe_lock);
++	if (err)
++		return err;
++	err = airoha_ppe_wait_idle(ppe);
++	if (err)
++		return err;
++
++	spin_lock_bh(&ppe_lock);
++	for (i = 0; i < ppe->eth->soc->num_ppe; i++) {
++		if (!(ppe->sram_cmd_pending & BIT(i)))
++			continue;
++		err = read_poll_timeout_atomic(airoha_fe_rr, val,
++					       val & PPE_SRAM_CTRL_ACK_MASK,
++					       10, 100, false, ppe->eth,
++					       REG_PPE_RAM_CTRL(i));
++		if (err)
++			break;
++		ppe->sram_cmd_pending &= ~BIT(i);
++	}
++	spin_unlock_bh(&ppe_lock);
++	return err;
+ }
+ 
+ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+@@ -891,11 +950,8 @@
+ 	WRITE_ONCE(hwe->ib1, e->ib1);
+ 
+ 	err = 0;
+-	if (hash < airoha_ppe_get_total_sram_num_entries(ppe)) {
++	if (hash < airoha_ppe_get_total_sram_num_entries(ppe))
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
+-		if (err)
+-			airoha_ppe_foe_write_failed(ppe, hash, err);
+-	}
+ unlock:
+ 	rcu_read_unlock();
+ 
+@@ -916,7 +972,6 @@
+ {
+ 	u32 hash = e->hash;
+ 	struct airoha_foe_entry *hwe;
+-	int err;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 
+@@ -932,11 +987,8 @@
+ 	hwe = ppe->foe + hash * sizeof(*hwe);
+ 	WRITE_ONCE(hwe->ib1, 0);
+ 	dma_wmb();
+-	if (hash < airoha_ppe_get_total_sram_num_entries(ppe)) {
+-		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
+-		if (err)
+-			airoha_ppe_foe_write_failed(ppe, hash, err);
+-	}
++	if (hash < airoha_ppe_get_total_sram_num_entries(ppe))
++		airoha_ppe_foe_commit_sram_entry(ppe, hash);
+ forget:
+ 	airoha_ppe_foe_forget_slot(ppe, e);
+ }
+@@ -1655,7 +1707,16 @@
+ 		return -ESTALE;
+ 
+ 	spin_lock_bh(&ppe_lock);
++	if (airoha_ppe_rule_stale(ppe, e) || ppe->invalidating ||
++	    ppe->recovering || ppe->stopping) {
++		spin_unlock_bh(&ppe_lock);
++		return -ESTALE;
++	}
+ 	airoha_ppe_foe_flow_entry_update(ppe, e);
++	if (airoha_ppe_rule_stale(ppe, e)) {
++		spin_unlock_bh(&ppe_lock);
++		return -ESTALE;
++	}
+ 	idle = airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
+@@ -1751,16 +1812,23 @@
+ 	struct airoha_eth *eth = ppe->eth;
+ 	struct airoha_npu *npu = ppe->npu;
+ 	int err, ppe_num_stats_entries;
++	bool needs_flush;
+ 
+ 	lockdep_assert_held(&flow_offload_mutex);
+ 
+-	if (ppe->recovering) {
++	/* Exclude diagnostics as well as packet-driven binds during startup,
++	 * including the first attempt after a diagnostic caused quarantine.
++	 */
++	spin_lock_bh(&ppe_lock);
++	ppe->invalidating = true;
++	needs_flush = ppe->recovering || ppe->lookup_quarantined ||
++		      ppe->sram_cmd_pending;
++	spin_unlock_bh(&ppe_lock);
++	if (needs_flush) {
+ 		u32 sram_size = airoha_ppe_get_total_sram_num_entries(ppe) *
+ 				sizeof(struct airoha_foe_entry);
+ 
+-		spin_lock_bh(&ppe_lock);
+-		err = airoha_ppe_disable_tables(ppe);
+-		spin_unlock_bh(&ppe_lock);
++		err = airoha_ppe_sram_prepare_recovery(ppe);
+ 		if (err)
+ 			goto error;
+ 
+@@ -1802,12 +1870,14 @@
+ 	spin_lock_bh(&ppe_lock);
+ 	WRITE_ONCE(ppe->lookup_quarantined, false);
+ 	WRITE_ONCE(ppe->recovering, false);
++	ppe->invalidating = false;
+ 	spin_unlock_bh(&ppe_lock);
+ 	return 0;
+ 
+ error:
+ 	spin_lock_bh(&ppe_lock);
+-	airoha_ppe_disable_tables(ppe);
++	airoha_ppe_quarantine_tables(ppe);
++	ppe->invalidating = false;
+ 	spin_unlock_bh(&ppe_lock);
+ 	return err;
+ }
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -101,7 +101,7 @@
+ 
+ 		hwe = airoha_ppe_foe_get_entry(ppe, i);
+ 		if (!hwe)
+-			continue;
++			return -EAGAIN; /* unavailable, not an empty table */
+ 
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 		if (!state)
