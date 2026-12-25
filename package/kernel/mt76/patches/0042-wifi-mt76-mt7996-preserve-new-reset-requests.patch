@@ -1,0 +1,193 @@
+Subject: [PATCH] wifi: mt76: mt7996: preserve reset requests arriving after full recovery
+
+Serialize firmware reset event publication and completion under the recovery lock. Track a generation for independent full/STOP requests and only consume the generation handled by this worker. Clear the handled state before rearming interrupts, never overwrite a later request. Preserve the existing suppression while the firmware is being torn down.
+
+---
+diff --git a/mt7996/debugfs.c b/mt7996/debugfs.c
+index 7b0c239..432150e 100644
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -90,8 +90,7 @@ mt7996_sys_recovery_set(struct file *file, const char __user *user_buf,
+ 	/* enable full chip reset */
+ 	case UNI_CMD_SER_SET_RECOVER_FULL:
+ 		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
+-		dev->recovery.state |= MT_MCU_CMD_WDT_MASK;
+-		mt7996_reset(dev);
++		mt7996_reset(dev, MT_MCU_CMD_WDT_MASK);
+ 		break;
+ 
+ 	/* WARNING: trigger firmware crash */
+diff --git a/mt7996/mac.c b/mt7996/mac.c
+index 004af08..3f7a63f 100644
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2943,7 +2943,9 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	struct mt7996_phy *phy;
+ 	int i;
+ 
++	spin_lock_bh(&dev->mt76.lock);
+ 	dev->recovery.hw_full_reset = true;
++	spin_unlock_bh(&dev->mt76.lock);
+ 
+ 	set_bit(MT76_RESTART, &dev->mphy.state);
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+@@ -2977,7 +2979,9 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 			mutex_unlock(&dev->mt76.mutex);
+ 			mt7996_for_each_phy(dev, phy)
+ 				cancel_delayed_work_sync(&phy->mt76->mac_work);
++			spin_lock_bh(&dev->mt76.lock);
+ 			dev->recovery.hw_full_reset = false;
++			spin_unlock_bh(&dev->mt76.lock);
+ 			return;
+ 		}
+ 	}
+@@ -3024,7 +3028,9 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+ 	memset(dev->epcs_slot, 0, sizeof(dev->epcs_slot));
+ 
+ 	mt7996_global_wcid_init(dev);
++	spin_lock_bh(&dev->mt76.lock);
+ 	dev->recovery.hw_full_reset = false;
++	spin_unlock_bh(&dev->mt76.lock);
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+@@ -3086,6 +3092,7 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+ 
+ 	set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 	dev->recovery.restart = true;
++	dev->recovery.generation++;
+ 	wake_up(&dev->mt76.mcu.wait);
+ 	queue_work(dev->mt76.wq, &dev->reset_work);
+ 	wake_up(&dev->reset_wait);
+@@ -3097,35 +3104,45 @@ void mt7996_mac_reset_work(struct work_struct *work)
+ 	struct ieee80211_hw *hw;
+ 	struct mt7996_dev *dev;
+ 	struct mt7996_phy *phy;
++	u32 generation, state;
++	bool restart;
+ 	int i, ret;
+ 
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
+ 
+-	/* The NPU replay request persists even if a radio reset already
+-	 * running on this work item clears its own restart flag.
+-	 */
+-	if (READ_ONCE(dev->recovery.restart) || mt76_npu_paused(&dev->mt76)) {
++	spin_lock_bh(&dev->mt76.lock);
++	generation = dev->recovery.generation;
++	state = dev->recovery.state;
++	restart = dev->recovery.restart || mt76_npu_paused(&dev->mt76);
++	spin_unlock_bh(&dev->mt76.lock);
++
++	if (restart) {
+ 		/* disable WA/WM WDT */
+ 		mt76_clear(dev, MT_WFDMA0_MCU_HOST_INT_ENA,
+ 			   MT_MCU_CMD_WDT_MASK);
+ 
+-		if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WA_WDT)
++		if (state & MT_MCU_CMD_WA_WDT)
+ 			dev->recovery.wa_reset_count++;
+ 		else
+ 			dev->recovery.wm_reset_count++;
+ 
+ 		mt7996_mac_full_reset(dev);
+ 
+-		/* enable mcu irq */
+-		mt7996_irq_enable(dev, MT_INT_MCU_CMD);
+-		mt7996_irq_disable(dev, 0);
+-
+-		/* enable WA/WM WDT */
+-		mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
+-
+-		dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
+-		dev->recovery.restart = false;
++		/* A new request may have arrived after the full reset finished.
++		 * Consume only the request handled by this invocation, and clear
++		 * its state before re-enabling interrupts. A queued newer recovery
++		 * owns its own interrupt and restart state.
++		 */
++		spin_lock_bh(&dev->mt76.lock);
++		if (generation == dev->recovery.generation) {
++			dev->recovery.state = MT_MCU_CMD_NORMAL_STATE;
++			dev->recovery.restart = false;
++			mt7996_irq_enable(dev, MT_INT_MCU_CMD);
++			mt7996_irq_disable(dev, 0);
++			mt76_set(dev, MT_WFDMA0_MCU_HOST_INT_ENA, MT_MCU_CMD_WDT_MASK);
++		}
++		spin_unlock_bh(&dev->mt76.lock);
+ 		return;
+ 	}
+ 
+@@ -3337,7 +3354,7 @@ skip_coredump:
+ 	queue_work(dev->mt76.wq, &dev->reset_work);
+ }
+ 
+-void mt7996_reset(struct mt7996_dev *dev)
++void mt7996_reset(struct mt7996_dev *dev, u32 state)
+ {
+ 	spin_lock_bh(&dev->mt76.lock);
+ 
+@@ -3347,8 +3364,13 @@ void mt7996_reset(struct mt7996_dev *dev)
+ 	if (dev->recovery.hw_full_reset)
+ 		goto out;
+ 
++	/* Publish the firmware state and queue its work under the same lock
++	 * used by the reset worker when consuming a request.
++	 */
++	WRITE_ONCE(dev->recovery.state, state);
+ 	/* wm/wa exception: do full recovery */
+-	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_WDT_MASK) {
++	if (state & MT_MCU_CMD_WDT_MASK) {
++		dev->recovery.generation++;
+ 		dev->recovery.restart = true;
+ 		dev_info(dev->mt76.dev,
+ 			 "%s indicated firmware crash, attempting recovery\n",
+@@ -3362,7 +3384,8 @@ void mt7996_reset(struct mt7996_dev *dev)
+ 		goto out;
+ 	}
+ 
+-	if (READ_ONCE(dev->recovery.state) & MT_MCU_CMD_STOP_DMA) {
++	if (state & MT_MCU_CMD_STOP_DMA) {
++		dev->recovery.generation++;
+ 		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+ 		wake_up(&dev->mt76.mcu.wait);
+ 	}
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index 5d4a48c..d05abe2 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -805,10 +805,8 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+ 		u32 val = mt76_rr(dev, MT_MCU_CMD);
+ 
+ 		mt76_wr(dev, MT_MCU_CMD, val);
+-		if (val & (MT_MCU_CMD_ERROR_MASK | MT_MCU_CMD_WDT_MASK)) {
+-			dev->recovery.state = val;
+-			mt7996_reset(dev);
+-		}
++		if (val & (MT_MCU_CMD_ERROR_MASK | MT_MCU_CMD_WDT_MASK))
++			mt7996_reset(dev, val);
+ 	}
+ }
+ 
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index 545dffb..d4ef76c 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -729,6 +729,7 @@ struct mt7996_dev {
+ 	wait_queue_head_t reset_wait;
+ 	struct {
+ 		u32 state;
++		u32 generation;
+ 		u32 wa_reset_count;
+ 		u32 wm_reset_count;
+ 		bool hw_full_reset;
+@@ -1099,7 +1100,7 @@ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx,
+ 			  int n_desc, int ring_base, struct mtk_wed_device *wed);
+ void mt7996_init_txpower(struct mt7996_phy *phy);
+ int mt7996_txbf_init(struct mt7996_dev *dev);
+-void mt7996_reset(struct mt7996_dev *dev);
++void mt7996_reset(struct mt7996_dev *dev, u32 state);
+ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev);
+ int mt7996_run(struct mt7996_phy *phy);
+ int mt7996_mcu_init(struct mt7996_dev *dev);
