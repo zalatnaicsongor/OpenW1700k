@@ -1,0 +1,106 @@
+Subject: [PATCH] hostapd: try overlapping 320 MHz center in current regdomain
+
+Wi-Fi configuration scripts prefer the non-overlapping 320-1 blocks,
+with no alternate center when that block extends beyond the available
+channels. A primary in an overlapping block can still be usable.
+
+Retain the configured center when usable. Only substitute a legal center
+covering the same primary, for EHT320-capable hardware and a complete
+set of 16 enabled, initiation-permitted, 320MHz-width-allowed channels.
+Don't move puncturing configuration, or bypass subsequent channel checks.
+
+--- a/src/ap/hw_features.c
++++ b/src/ap/hw_features.c
+@@ -1328,6 +1328,82 @@
+ }
+ 
+ 
++#ifdef CONFIG_IEEE80211BE
++/* A 320 MHz center describes 16 contiguous 20 MHz channels. Require
++ * every constituent channel to be permitted by the current hardware
++ * feature/regulatory snapshot before substituting an overlapping block.
++ */
++static bool hostapd_320mhz_center_usable(struct hostapd_iface *iface, int center)
++{
++	int i, primary = iface->conf->channel;
++
++	if (primary < center - 30 || primary > center + 30 ||
++	    (primary - (center - 30)) % 4)
++		return false;
++
++	for (i = center - 30; i <= center + 30; i += 4) {
++		struct hostapd_channel_data *chan;
++
++		chan = hw_get_channel_freq(iface->current_mode->mode,
++					   5950 + i * 5, NULL,
++					   iface->hw_features,
++					   iface->num_hw_features);
++		if (!chan || (chan->flag & (HOSTAPD_CHAN_DISABLED |
++					   HOSTAPD_CHAN_NO_IR)) ||
++		    !(chan->allowed_bw & HOSTAPD_CHAN_WIDTH_320) ||
++		    (i == primary && !chan_pri_allowed(chan)))
++			return false;
++	}
++
++	return true;
++}
++
++
++static void hostapd_320mhz_try_alternate_center(struct hostapd_iface *iface)
++{
++	struct hostapd_config *conf = iface->conf;
++	const struct eht_capabilities *eht;
++	int center, candidate;
++
++	if (!iface->current_mode || !is_6ghz_freq(iface->freq) ||
++	    !conf->ieee80211be || conf->op_class != 137 ||
++	    hostapd_get_oper_chwidth(conf) != CONF_OPER_CHWIDTH_320MHZ ||
++	    conf->punct_bitmap || !conf->channel ||
++	    iface->freq != 5950 + conf->channel * 5)
++		return;
++
++	eht = &iface->current_mode->eht_capab[IEEE80211_MODE_AP];
++	if (!eht->eht_supported ||
++	    !(eht->phy_cap[EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_IDX] &
++	      EHT_PHYCAP_320MHZ_IN_6GHZ_SUPPORT_MASK))
++		return;
++
++	center = hostapd_get_oper_centr_freq_seg0_idx(conf);
++	if (center < 31 || center > 191 || (center - 31) % 32 ||
++	    conf->channel < center - 30 || conf->channel > center + 30 ||
++	    (conf->channel - (center - 30)) % 4 ||
++	    hostapd_320mhz_center_usable(iface, center))
++		return;
++
++	/* Prefer the configured block if valid. Otherwise retain the same
++	 * primary channel, and never move a configured puncturing bitmap.
++	 */
++	for (candidate = 31; candidate <= 191; candidate += 32) {
++		if (candidate == center ||
++		    !hostapd_320mhz_center_usable(iface, candidate))
++			continue;
++
++		wpa_printf(MSG_INFO,
++			   "320 MHz: using alternate center channel %d instead of %d",
++			   candidate, center);
++		hostapd_set_oper_centr_freq_seg0_idx(conf, candidate);
++		hostapd_set_and_check_bw320_offset(conf, 0);
++		return;
++	}
++}
++#endif /* CONFIG_IEEE80211BE */
++
++
+ static enum hostapd_chan_status
+ hostapd_check_chans(struct hostapd_iface *iface)
+ {
+@@ -1336,6 +1412,9 @@
+ 
+ 		hostapd_determine_mode(iface);
+ 
++#ifdef CONFIG_IEEE80211BE
++		hostapd_320mhz_try_alternate_center(iface);
++#endif /* CONFIG_IEEE80211BE */
+ 		err = hostapd_is_usable_chans(iface);
+ 		if (err <= 0) {
+ 			if (!err)
