@@ -1,0 +1,153 @@
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/kernel.h>
++#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
+@@ -240,13 +241,49 @@
+ 	return 0;
+ }
+ 
++/* GET_WAIT_RXDESC_BASE can report success with an invalid payload (0x457).
++ * AN7581's MT7996 firmware returns 29-bit radio bus addresses, not CPU DMA
++ * addresses. Scope the stricter contract to the explicitly selected image
++ * pair; other NPU variants may use a different address representation.
++ */
++static int mt7996_npu_get_ring_base(struct mt7996_dev *dev,
++				   struct airoha_npu *npu, int ifindex,
++				   u32 *val)
++{
++	u32 addr;
++	int err;
++
++	err = mt76_npu_get_msg(npu, ifindex, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
++			       &addr, GFP_KERNEL);
++	if (err)
++		return err;
++
++	if (!addr || !IS_ALIGNED(addr, 4))
++		goto invalid;
++
++	if (is_mt7996(&dev->mt76) &&
++	    of_property_match_string(npu->dev->of_node, "firmware-name",
++				     "airoha/en7581_MT7996_npu_rv32.bin") == 0 &&
++	    of_property_match_string(npu->dev->of_node, "firmware-name",
++				     "airoha/en7581_MT7996_npu_data.bin") == 1 &&
++	    (!IS_ALIGNED(addr, 16) || (addr & ~GENMASK(28, 0))))
++		goto invalid;
++
++	*val = addr;
++	return 0;
++
++invalid:
++	dev_err(dev->mt76.dev, "invalid NPU ring base %#x (selector %d)\n",
++		addr, ifindex);
++	return -EIO;
++}
++
+ static int mt7992_npu_rxd_init(struct mt7996_dev *dev, struct airoha_npu *npu)
+ {
+ 	u32 val;
+ 	int err;
+ 
+-	err = mt76_npu_get_msg(npu, 0, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 0, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan rx ring0 addr\n");
+@@ -254,8 +291,7 @@
+ 	}
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_RRO_BAND0].regs->desc_base);
+ 
+-	err = mt76_npu_get_msg(npu, 1, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 1, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan rx ring1 addr\n");
+@@ -263,8 +299,7 @@
+ 	}
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_RRO_BAND1].regs->desc_base);
+ 
+-	err = mt76_npu_get_msg(npu, 9, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 9, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan rxdmad_c ring addr\n");
+@@ -280,8 +315,7 @@
+ 	u32 val;
+ 	int err;
+ 
+-	err = mt76_npu_get_msg(npu, 0, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 0, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan rx ring0 addr\n");
+@@ -289,8 +323,7 @@
+ 	}
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_RRO_BAND0].regs->desc_base);
+ 
+-	err = mt76_npu_get_msg(npu, 2, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 2, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan rx ring2 addr\n");
+@@ -299,8 +332,7 @@
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_RRO_BAND2].regs->desc_base);
+ 
+ 	/* msdu pg ring */
+-	err = mt76_npu_get_msg(npu, 10, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 10, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan msdu pg ring addr\n");
+@@ -308,8 +340,7 @@
+ 	}
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_MSDU_PAGE_BAND0].regs->desc_base);
+ 
+-	err = mt76_npu_get_msg(npu, 11, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 11, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan msdu pg ring addr\n");
+@@ -317,8 +348,7 @@
+ 	}
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_MSDU_PAGE_BAND1].regs->desc_base);
+ 
+-	err = mt76_npu_get_msg(npu, 12, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 12, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan msdu pg ring addr\n");
+@@ -327,8 +357,7 @@
+ 	writel(val, &dev->mt76.q_rx[MT_RXQ_MSDU_PAGE_BAND2].regs->desc_base);
+ 
+ 	/* ind_cmd ring */
+-	err = mt76_npu_get_msg(npu, 8, WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-			       &val, GFP_KERNEL);
++	err = mt7996_npu_get_ring_base(dev, npu, 8, &val);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev,
+ 			 "failed retrieving NPU wlan ind_cmd ring addr\n");
+@@ -354,9 +383,7 @@
+ 		int err, band = band_list[i], phy_id;
+ 		u32 val;
+ 
+-		err = mt76_npu_get_msg(npu, band + 5,
+-				       WLAN_FUNC_GET_WAIT_RXDESC_BASE,
+-				       &val, GFP_KERNEL);
++		err = mt7996_npu_get_ring_base(dev, npu, band + 5, &val);
+ 		if (err) {
+ 			dev_warn(dev->mt76.dev,
+ 				 "failed retrieving NPU wlan tx ring addr\n");
