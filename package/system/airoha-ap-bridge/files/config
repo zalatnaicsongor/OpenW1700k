@@ -1,0 +1,11 @@
+# No init script. Even enabled, a reboot never arms this experimental mode.
+# Configure the real bridge port names and endpoint MACs, NOT the AP's own MACs.
+config session 'main'
+	option enabled '0'
+	option bridge 'br-lan'
+	option wired_port ''
+	option wired_mac ''
+	option wifi_port ''
+	option wifi_mac ''
+	# ip, ipv6, or both. Authorizes ALL selected IP traffic between this pair.
+	option family 'ip'

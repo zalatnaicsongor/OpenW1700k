@@ -1,0 +1,207 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Manual, explicit MAC-pair permission; no automatic enable after boot/reload.
+set -eu
+export LC_ALL=C
+umask 077
+STATE=/var/run/airoha-ap-bridge
+INSPECT=/usr/libexec/airoha-ap-bridge/inspect.uc
+TC=/usr/libexec/tc-full
+SYS=/sys
+PROC=/proc
+HANDLE=17921
+err() { printf '%s\n' "$*" >&2; }
+fail() { err "$@"; exit 1; }
+ident() { case "$1" in ''|[!a-zA-Z0-9]*|*[!a-zA-Z0-9_.-]*) return 1;; esac; [ "${#1}" -le 15 ]; }
+mac() { printf '%s\n' "$1" | grep -Eq '^([0-9a-f][02468ace]):([0-9a-f]{2}:){4}[0-9a-f]{2}$' && [ "$1" != 00:00:00:00:00:00 ]; }
+validate() {
+	for i in "$BR" "$WD" "$WL"; do ident "$i" || fail 'Invalid or missing device name'; done
+	mac "$WM" && mac "$AM" && [ "$WM" != "$AM" ] || fail 'Need two distinct unicast endpoint MACs'
+	[ "$WD" != "$WL" ] && [ "$BR" != "$WD" ] && [ "$BR" != "$WL" ] || fail 'Ports and bridge must differ'
+	case "$FAM" in ip|ipv6|both) :;; *) fail 'family must be ip, ipv6 or both';; esac
+}
+cfg() { uci -q get "airoha_ap_bridge.main.$1"; }
+config() {
+	BR=$(cfg bridge) && WD=$(cfg wired_port) && WL=$(cfg wifi_port) &&
+	WM=$(cfg wired_mac | tr A-F a-f) && AM=$(cfg wifi_mac | tr A-F a-f) &&
+	FAM=$(cfg family) || fail 'Incomplete /etc/config/airoha_ap_bridge'
+	validate
+}
+driver() {
+	set -- "$SYS"/bus/platform/devices/*/ap_bridge_mode
+	[ "$#" = 1 ] && [ -f "$1" ] && [ -r "${1%/*}/ap_bridge_stats" ] ||
+		fail 'Need exactly one compatible Airoha PPE with native AP bridge support'
+	MODE=$1; STATS=${1%/*}/ap_bridge_stats
+}
+read_state() {
+	IFS=' ' read -r BR WD WM WL AM FAM COOKIE <"$STATE/session" || fail 'Unreadable session record'
+	validate
+	case "$COOKIE" in ''|*[!0-9a-f]*) fail 'Invalid session cookie';; esac
+	[ "${#COOKIE}" = 32 ] || fail 'Invalid session cookie length'
+}
+# Run first; inspect stdout only after command success. A failed producer must
+# never be treated as empty by a subsequent pipeline stage.
+probe() {
+	kind=$1; shift
+	"$@" >"$STATE/probe" || fail "Could not read: $1"
+	ucode "$INSPECT" "$kind" <"$STATE/probe"
+}
+zero() { [ "$(cat "$1")" = 0 ] || fail "Expected zero: $1"; }
+check_port() {
+	port=$1
+	[ "$(cat "$SYS/class/net/$port/brport/state")" = 3 ] || fail "$port is not forwarding"
+	for f in isolated hairpin_mode proxyarp proxyarp_wifi neigh_suppress locked mab; do
+		v="$SYS/class/net/$port/brport/$f"; [ ! -e "$v" ] || zero "$v"
+	done
+}
+check_filters() {
+	q=$(probe qdiscs "$TC" -j qdisc show dev "$1") || fail "Incompatible qdiscs on $1"
+	# A default root Qdisc cannot host matching/filter chains in this mode.
+	if [ "$q" = clsact ]; then
+		probe empty "$TC" -j filter show dev "$1" ingress || fail "Ingress filters on $1"
+		probe empty "$TC" -j filter show dev "$1" egress || fail "Egress filters on $1"
+	fi
+}
+check_wifi() {
+	iw dev "$1" info >"$STATE/probe" && grep -Eq '^[[:space:]]*type AP$' "$STATE/probe" ||
+		fail "$1 is not an infrastructure AP"
+	wireless=$(ubus call network.wireless status) || fail "Cannot inspect BSS on $1"
+	printf '%s\n' "$wireless" | ucode "$INSPECT" wifi "$1" || fail "Unsupported or unknown BSS on $1"
+	unset wireless
+}
+preflight() {
+	[ "$(cat "$MODE")" = off ] || fail 'PPE mode already in use; never replace another active session'
+	[ -d "$SYS/class/net/$BR/bridge" ] || fail 'Not a Linux bridge'
+	[ -e "$SYS/class/net/$BR/brif/$WD" ] && [ -e "$SYS/class/net/$BR/brif/$WL" ] ||
+		fail 'Both devices must be direct ports of the selected bridge'
+	[ -e "$SYS/class/net/$WL/phy80211" ] && [ ! -e "$SYS/class/net/$WD/phy80211" ] ||
+		fail 'Expected one Wi-Fi port and one wired port'
+	for f in vlan_filtering stp_state; do zero "$SYS/class/net/$BR/bridge/$f"; done
+	zero "$PROC/sys/net/ipv4/ip_forward"
+	[ ! -e "$PROC/sys/net/ipv6/conf/all/forwarding" ] || zero "$PROC/sys/net/ipv6/conf/all/forwarding"
+	[ ! -d "$SYS/module/br_netfilter" ] && [ ! -d "$SYS/module/ebtables" ] ||
+		fail 'Legacy bridge netfilter/ebtables is loaded'
+	for f in "$SYS/class/net/$BR/bridge"/nf_call_* "$PROC/sys/net/bridge"/bridge-nf-call-*; do [ ! -f "$f" ] || zero "$f"; done
+	for d in "$SYS/class/net"/*; do
+		n=${d##*/}
+		[ ! -d "$d/bridge" ] || [ "$n" = "$BR" ] || fail 'Multiple bridge domains'
+		# A VIF on an unrelated bridge or routed wireless network does not share
+		# this permission. Do not rely on the PPE to distinguish VIFs.
+		if [ -e "$d/phy80211" ]; then
+			[ -e "$SYS/class/net/$BR/brif/$n" ] || fail "Unrepresented wireless interface $n"
+			check_wifi "$n"
+		fi
+	done
+	for d in "$SYS/class/net/$BR/brif"/*; do
+		n=${d##*/}; check_port "$n"; check_filters "$n"
+	done
+	check_filters "$BR"
+	for opt in flow_offloading flow_offloading_hw; do
+		v=$(uci -q get "firewall.@defaults[0].$opt") || v=0
+		[ "$v" = 0 ] || fail "First disable routed $opt on this dedicated AP"
+	done
+	probe nft nft -j -t list ruleset || fail 'Incompatible nftables policy'
+	probe bpf bpftool -j net show || fail 'Incompatible or uninspectable BPF network hooks'
+	iw dev "$WL" station get "$AM" >"$STATE/probe" &&
+		grep -Eq '^[[:space:]]*authorized:[[:space:]]*yes[[:space:]]*$' "$STATE/probe" ||
+		fail 'Wi-Fi endpoint must be associated and authorized'
+	bridge -j fdb show br "$BR" >"$STATE/probe" || fail 'Cannot read bridge FDB'
+	ucode "$INSPECT" fdb "$BR" "$WD" "$WM" <"$STATE/probe" &&
+		ucode "$INSPECT" fdb "$BR" "$WL" "$AM" <"$STATE/probe" ||
+		fail 'Warm both endpoint FDB entries on the software bridge, then retry'
+}
+# One rule per device/protocol/priority. A random action cookie allows exact
+# recovery after interruption without blindly deleting other filters.
+# cls_api requires distinct priority for each protocol on the same chain.
+priority() { case "$1" in ip) echo 47001;; ipv6) echo 47002;; *) return 1;; esac; }
+rule_state() {
+	"$TC" -j filter show dev "$1" ingress >"$STATE/probe" || return 1
+	ucode "$INSPECT" rule "$(priority "$5")" "$HANDLE" "$5" "$1" "$2" "$4" "$3" "$COOKIE" <"$STATE/probe"
+}
+rules() {
+	case "$FAM" in both) protos='ip ipv6';; *) protos=$FAM;; esac
+	rc=0
+	for p in $protos; do
+		"$1" "$WD" "$WM" "$WL" "$AM" "$p" || rc=1
+		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
+		"$1" "$WL" "$AM" "$WD" "$WM" "$p" || rc=1
+		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
+	done
+	return "$rc"
+}
+ensure_clsact() {
+	case "$(probe qdiscs "$TC" -j qdisc show dev "$1")" in
+		clsact) :;;
+		none) "$TC" qdisc add dev "$1" clsact || return 1;;
+		*) return 1;;
+	esac
+}
+install_rule() {
+	"$TC" filter add dev "$1" ingress protocol "$5" pref "$(priority "$5")" handle "$HANDLE" flower \
+		skip_sw indev "$1" src_mac "$2" dst_mac "$4" action mirred egress redirect dev "$3" cookie "$COOKIE" || return 1
+	[ "$(rule_state "$@")" = in_hw ] || { err "No verified in_hw acknowledgement for $1 -> $3 $5"; return 1; }
+}
+remove_rule() {
+	[ -e "$SYS/class/net/$1" ] || return 0
+	# Device unregister destroys its filters; do not remove a replacement.
+	if ! "$TC" -j qdisc show dev "$1" >"$STATE/probe"; then return 1; fi
+	cls=0; ucode "$INSPECT" has-clsact <"$STATE/probe" || cls=$?
+	case "$cls" in 0) :;; 2) return 0;; *) return 1;; esac
+	r=$(rule_state "$@") || return 1
+	case "$r" in
+		owned|in_hw) "$TC" filter del dev "$1" ingress protocol "$5" pref "$(priority "$5")" handle "$HANDLE" flower || return 1;;
+		alien) err "Leaving unowned replacement on $1 ($5)";;
+		absent) :;;
+		*) return 1;;
+	esac
+}
+revoke() {
+	mode=$(cat "$MODE") || return 1
+	case "$mode" in
+		"$BR") printf '%s\n' off >"$MODE" && [ "$(cat "$MODE")" = off ] || return 1;;
+		off) :;;
+		*) err 'Mode now belongs to another bridge; not touching its settings';;
+	esac
+	rules remove_rule || return 1
+	rm -f "$STATE/session"
+}
+on_exit() {
+	original_status=$?
+	trap - EXIT HUP INT TERM
+	if [ "$rollback" = 1 ]; then revoke || err 'Rollback incomplete; run airoha-ap-bridge stop again'; fi
+	rm -f "$STATE/probe" "$STATE/next"
+	exit "$original_status"
+}
+start() {
+	[ ! -e "$STATE/session" ] || fail 'Existing or interrupted session; run status, then stop'
+	[ "$(cfg enabled)" = 1 ] || fail 'Disabled; configure explicit endpoints and set enabled=1 first'
+	config; preflight
+	COOKIE=$(tr -d '-' <"$PROC/sys/kernel/random/uuid")
+	printf '%s %s %s %s %s %s %s\n' "$BR" "$WD" "$WM" "$WL" "$AM" "$FAM" "$COOKIE" >"$STATE/next"
+	mv "$STATE/next" "$STATE/session"
+	rollback=1
+	ensure_clsact "$WD" && ensure_clsact "$WL" || fail 'Unable to attach clsact'
+	printf '%s\n' "$BR" >"$MODE" && [ "$(cat "$MODE")" = "$BR" ] || fail 'Driver rejected AP-only mode'
+	rules install_rule || fail 'Cannot register both directions in hardware; reverting'
+	[ "$(cat "$MODE")" = "$BR" ] || fail 'Driver disarmed the bridge during setup'
+	rollback=0
+	echo 'Registered both directions in hardware. A registered template is NOT proof of a payload hit.'
+	cat "$STATS"
+}
+status_rule() { r=$(rule_state "$@") && printf '%s -> %s %s: %s\n' "$1" "$3" "$5" "$r"; }
+
+case "${1:-}" in check|start|status|stop) cmd=$1;; *) fail 'usage: airoha-ap-bridge {check|start|status|stop}';; esac
+[ "$#" = 1 ] || fail 'Unexpected arguments'
+mkdir -p "$STATE"
+exec 9>"$STATE/lock"
+flock -n 9 || fail 'Another bridge operation is running'
+rollback=0
+trap on_exit EXIT
+trap 'exit 1' HUP INT TERM
+driver
+case "$cmd" in
+	check) config; preflight; echo 'Userspace checks passed. Driver, tc and packet delivery are not tested by check.';;
+	start) start;;
+	stop) if [ -e "$STATE/session" ]; then read_state; revoke || fail 'Could not confirm full revocation; keep mode off and retry stop'; echo 'Revoked session; unrelated qdiscs and policies left intact.'; else echo 'No owned session.'; fi;;
+	status) printf 'driver mode: '; cat "$MODE"; cat "$STATS"; if [ -e "$STATE/session" ]; then read_state; rules status_rule; else echo 'No owned session.'; fi;;
+esac
