@@ -1,0 +1,294 @@
+Subject: [PATCH] wifi: mt76: mt7996: recover stalled NPU TX tokens safely
+
+The SDK transfers skb ownership to hostadpt. Here the host keeps the DMA
+mapping until TXFREE. Never free a token based solely on age or read the
+skb control block while the producer may still be preparing it.
+
+Watch host NPU tokens including tracked packets. Give power-saving peers
+a fresh deadline. On a persistent stall request the existing coordinated
+full reset, at most once in two minutes. Keep mappings through DMA stop
+as on L1 recovery. Expose both classes of stall and TX blocking in debugfs.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -506,6 +506,9 @@
+ 
+ 	u8 qid;
+ 	u8 phy_idx;
++	u16 token_wcid;
++	u8 token_state;
++	unsigned long token_time;
+ };
+ 
+ struct mt76_rx_tid {
+@@ -2317,8 +2320,6 @@
+ 
+ struct mt76_txwi_cache *
+ mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
+-bool mt76_tx_token_reclaim(struct mt76_dev *dev, struct list_head *list,
+-			   unsigned long timeout);
+ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi);
+ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
+ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
+--- a/tx.c
++++ b/tx.c
+@@ -144,8 +144,6 @@
+ 
+ 	memset(cb, 0, sizeof(*cb));
+ 
+-	cb->jiffies = jiffies;
+-
+ 	if (!wcid)
+ 		return MT_PACKET_ID_NO_ACK;
+ 
+@@ -1242,59 +1240,6 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_release);
+ 
+-bool mt76_tx_token_reclaim(struct mt76_dev *dev, struct list_head *list,
+-			   unsigned long timeout)
+-{
+-	struct mt76_txwi_cache *t;
+-	bool wake = false;
+-	int id;
+-
+-	spin_lock_bh(&dev->token_lock);
+-
+-	idr_for_each_entry(&dev->token, t, id) {
+-		struct sk_buff *skb = t->skb;
+-		struct mt76_tx_cb *cb;
+-
+-		if (!skb)
+-			continue;
+-
+-		cb = mt76_tx_skb_cb(skb);
+-		if (cb->pktid >= MT_PACKET_ID_FIRST)
+-			continue;
+-
+-		if (!cb->jiffies ||
+-		    time_is_after_jiffies(cb->jiffies + timeout))
+-			continue;
+-
+-		idr_remove(&dev->token, id);
+-		dev->token_count--;
+-
+-		if (t->qid == MT_TXQ_PSD) {
+-			struct mt76_phy *mphy = mt76_dev_phy(dev, t->phy_idx);
+-			if (atomic_dec_and_test(&mphy->mgmt_tx_pending))
+-				wake_up(&dev->tx_wait);
+-		}
+-
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+-		if (mtk_wed_device_active(&dev->mmio.wed) &&
+-		    id >= dev->mmio.wed.wlan.token_start &&
+-		    --dev->wed_token_count == 0)
+-			wake_up(&dev->tx_wait);
+-#endif
+-
+-		list_add_tail(&t->list, list);
+-	}
+-
+-	if (dev->token_count < dev->token_size - MT76_TOKEN_FREE_THR &&
+-	    dev->phy.q_tx[0]->blocked)
+-		wake = true;
+-
+-	spin_unlock_bh(&dev->token_lock);
+-
+-	return wake;
+-}
+-EXPORT_SYMBOL_GPL(mt76_tx_token_reclaim);
+-
+ struct mt76_txwi_cache *
+ mt76_rx_token_release(struct mt76_dev *dev, int token)
+ {
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -22,7 +22,8 @@
+ 
+ #define MT7996_WATCHDOG_TIME		(HZ / 10)
+ #define MT7996_AIRTIME_MISSED_MAX	4
+-#define MT7996_TOKEN_SKB_TIMEOUT	(5 * HZ)
++#define MT7996_TOKEN_TIMEOUT		(30 * HZ)
++#define MT7996_TOKEN_COOLDOWN		(120 * HZ)
+ #define MT7996_RESET_TIMEOUT		(30 * HZ)
+ #define MT7996_TSF_READ_TRIES		3
+ #define MT7996_TSF_READ_SPAN_US		1000
+@@ -739,6 +740,10 @@
+ 
+ 	atomic_t tx_nokey_drops;
+ 
++	/* Protected by token_lock. */
++	unsigned long token_retry;
++	u32 token_stalls[2];
++
+ 	/* protects coredump data */
+ 	struct mutex dump_mutex;
+ #ifdef CONFIG_DEV_COREDUMP
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1200,6 +1200,12 @@
+ 	spin_unlock_bh(&mdev->token_lock);
+ }
+ 
++enum {
++	MT7996_TOKEN_PREPARING,
++	MT7996_TOKEN_UNTRACKED,
++	MT7996_TOKEN_TRACKED,
++};
++
+ int mt7996_tx_prepare_skb(struct mt76_dev *mdev, void *txwi_ptr,
+ 			  enum mt76_txq_id qid, struct mt76_wcid *wcid,
+ 			  struct ieee80211_sta *sta,
+@@ -1315,6 +1321,9 @@
+ 
+ 	t = (struct mt76_txwi_cache *)(txwi + mdev->drv->txwi_size);
+ 	t->skb = tx_info->skb;
++	t->token_state = MT7996_TOKEN_PREPARING;
++	t->token_wcid = tx_wcid->idx;
++	t->token_time = jiffies;
+ 
+ 	id = mt76_token_consume(mdev, &t);
+ 	if (id < 0)
+@@ -1422,6 +1431,9 @@
+ 	tx_info->buf[1].skip_unmap = true;
+ 	tx_info->nbuf = MT_CT_DMA_BUF_NUM;
+ 
++	/* The watchdog must never consult a partially prepared skb. */
++	smp_store_release(&t->token_state, pid >= MT_PACKET_ID_FIRST ?
++			  MT7996_TOKEN_TRACKED : MT7996_TOKEN_UNTRACKED);
+ 	return 0;
+ 
+ error_release_token:
+@@ -2602,12 +2614,12 @@
+ 			napi_disable(&mdev->napi[i]);
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+-	/* token reinit */
++	/* Keep host mappings until both NPU and WFDMA have stopped. */
++	mt7996_dma_reset(dev, true);
++
+ 	mt7996_tx_token_put(dev);
+ 	idr_init(&dev->mt76.token);
+ 
+-	mt7996_dma_reset(dev, true);
+-
+ 	/*
+ 	 * MCU replies need host RX NAPI during firmware reload. NPU RX
+ 	 * pollers rearm the NPU interrupts, so enable them after ring setup.
+@@ -3546,30 +3558,69 @@
+ static void
+ mt7996_mac_token_check(struct mt7996_dev *dev)
+ {
+-	struct mt76_txwi_cache *t, *tmp;
+-	LIST_HEAD(txwi_list);
+-	LIST_HEAD(free_list);
+-	struct sk_buff *skb, *skb_tmp;
+-	bool wake;
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt76_txwi_cache *t;
++	unsigned long now = jiffies;
++	unsigned int stale[2] = {};
++	int id;
+ 
+-	wake = mt76_tx_token_reclaim(&dev->mt76, &txwi_list,
+-				     MT7996_TOKEN_SKB_TIMEOUT);
+-	if (wake)
+-		mt7996_tx_token_wake(&dev->mt76);
+-	if (list_empty(&txwi_list))
++	mt7996_tx_token_wake(mdev);
++	if (!mt76_npu_device_active(mdev) || mt76_npu_paused(mdev))
+ 		return;
+ 
+-	list_for_each_entry_safe(t, tmp, &txwi_list, list) {
+-		list_del_init(&t->list);
+-		mt7996_txwi_free(dev, t, NULL, NULL, &free_list);
++	/* TXS does not transfer DMA ownership. Only TXFREE or a quiesced
++	 * reset can retire a token, regardless of its packet ID.
++	 */
++	rcu_read_lock();
++	spin_lock_bh(&mdev->token_lock);
++	idr_for_each_entry(&mdev->token, t, id) {
++		u8 state = smp_load_acquire(&t->token_state);
++		struct mt76_wcid *wcid;
++
++		if (state == MT7996_TOKEN_PREPARING)
++			continue;
++
++		/* Give firmware a fresh timeout after a peer wakes up. */
++		wcid = mt76_wcid_ptr(dev, t->token_wcid);
++		if (wcid && test_bit(MT_WCID_FLAG_PS, &wcid->flags)) {
++			t->token_time = now;
++			continue;
++		}
++
++		if (time_after_eq(now, t->token_time + MT7996_TOKEN_TIMEOUT))
++			stale[state == MT7996_TOKEN_TRACKED]++;
+ 	}
+ 
+-	mt76_worker_schedule(&dev->mt76.tx_worker);
++	if (dev->token_retry && time_before(now, dev->token_retry)) {
++		spin_unlock_bh(&mdev->token_lock);
++		rcu_read_unlock();
++		return;
++	}
+ 
+-	list_for_each_entry_safe(skb, skb_tmp, &free_list, list) {
+-		skb_list_del_init(skb);
+-		consume_skb(skb);
++	if (stale[0] || stale[1]) {
++		dev->token_retry = now + MT7996_TOKEN_COOLDOWN;
++		dev->token_stalls[0] += stale[0];
++		dev->token_stalls[1] += stale[1];
++	} else {
++		dev->token_retry = 0;
++	}
++	spin_unlock_bh(&mdev->token_lock);
++	rcu_read_unlock();
++
++	if (!stale[0] && !stale[1])
++		return;
++
++	spin_lock_bh(&mdev->lock);
++	if (dev->recovery.hw_init_done && !dev->recovery.restart &&
++	    !READ_ONCE(dev->recovery.hw_full_reset) &&
++	    !test_bit(MT76_MCU_RESET, &mdev->phy.state) &&
++	    !test_bit(MT76_RESET, &mdev->phy.state)) {
++		dev_warn(mdev->dev,
++			 "NPU TXFREE timeout (%u untracked, %u tracked), restarting radio\n",
++			 stale[0], stale[1]);
++		mt7996_mac_full_reset_queue(dev);
+ 	}
++	spin_unlock_bh(&mdev->lock);
+ }
+ 
+ void mt7996_mac_work(struct work_struct *work)
+@@ -3598,6 +3649,7 @@
+ 			if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed))
+ 				mt7996_mcu_get_all_sta_info(phy,
+ 							    UNI_ALL_STA_TXRX_MSDU_COUNT);
++			mt7996_mac_token_check(phy->dev);
+ 		}
+ 	}
+ 
+@@ -3605,7 +3657,6 @@
+ 
+ 	mt76_beacon_mon_check(mphy);
+ 	mt76_tx_status_check(mphy->dev, false);
+-	mt7996_mac_token_check(phy->dev);
+ 
+ 	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
+ 				     MT7996_WATCHDOG_TIME);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1276,6 +1276,10 @@
+ 	seq_printf(s, "  token_count:     %u / %u (SW in-flight / pool size)\n",
+ 		   mdev->token_count, mdev->token_size);
+ 	seq_printf(s, "  token_start:     %u\n", mdev->token_start);
++	seq_printf(s, "  tx_blocked:      %u\n",
++		   mdev->phy.q_tx[0] && mdev->phy.q_tx[0]->blocked);
++	seq_printf(s, "  stalled_tokens:  %u untracked, %u tracked\n",
++		   dev->token_stalls[0], dev->token_stalls[1]);
+ 	seq_printf(s, "  wed_token_count: %u\n", mdev->wed_token_count);
+ 	spin_unlock_bh(&mdev->token_lock);
+ 
