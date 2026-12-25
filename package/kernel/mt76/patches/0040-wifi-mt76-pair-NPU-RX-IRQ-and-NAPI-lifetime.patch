@@ -1,6 +1,6 @@
 Subject: [PATCH] wifi: mt76: install NPU RX IRQ after NAPI and release before teardown
 
-Shared interrupts can run immediately on request_irq. Register and enable NAPI before registering the handler; unwind it on failure. Explicitly release the shared IRQ and shut down the refill timer before deleting NAPI, including the first queue if the second fails to register.
+Shared interrupts can run immediately on request_irq. Register and enable NAPI before registering the handler; unwind it on failure and clear the generic cleanup sentinel. Explicitly release the shared IRQ and shut down the refill timer before deleting NAPI, including the first queue if the second fails to register.
 
 ---
 diff --git a/dma.c b/dma.c
@@ -49,7 +49,7 @@ index e2af868..e90e12d 100644
  {
  }
 diff --git a/npu.c b/npu.c
-index 4a36f18..3252ca8 100644
+index 4a36f18..7731da0 100644
 --- a/npu.c
 +++ b/npu.c
 @@ -478,8 +478,8 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
@@ -63,7 +63,7 @@ index 4a36f18..3252ca8 100644
  		goto out;
  	}
  
-@@ -503,13 +503,18 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+@@ -503,13 +503,20 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
  		goto out;
  	}
  
@@ -77,6 +77,8 @@ index 4a36f18..3252ca8 100644
 +		napi_disable(&dev->napi[qid]);
 +		timer_shutdown_sync(&q->rx_retry);
 +		netif_napi_del(&dev->napi[qid]);
++		/* The generic cleanup tests napi.dev to find live instances. */
++		dev->napi[qid].dev = NULL;
  		goto out;
 -
 -	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
@@ -86,7 +88,7 @@ index 4a36f18..3252ca8 100644
  out:
  	mutex_unlock(&dev->mutex);
  
-@@ -517,6 +522,20 @@ out:
+@@ -517,6 +524,20 @@ out:
  }
  EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
  
