@@ -1,0 +1,249 @@
+Subject: [PATCH] wifi: mt76: mt7996: wait for WFDMA before recycling NPU rings
+
+Follow the MT7990 and MT7991 SDK PDMA stop sequence. Include the
+additional RX FIFOs in the shared idle check on the MT7996 NPU path.
+Keep mappings live on timeout and escalate L1 failures to full reset.
+Balance NAPI without scheduling DMA work on a failed attempt and let
+the NPU recovery path handle exhausted radio-initiated retries.
+
+---
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -376,7 +376,28 @@
+ 	mt7996_irq_disable(dev, 0);
+ }
+ 
+-static void mt7996_dma_enable(struct mt7996_dev *dev, bool reset)
++/* Both host interfaces feed the same HIF_BUSY indication. Include all
++ * three RX FIFOs and both TX FIFOs on each, as in mt7990/mt7991 PDMA.
++ */
++static int mt7996_dma_wait_idle(struct mt7996_dev *dev)
++{
++	u32 val;
++	int ret;
++
++	mt76_set(dev, MT_WFDMA0_BUSY_ENA, GENMASK(4, 0));
++	if (dev->hif2)
++		mt76_set(dev, MT_WFDMA0_PCIE1_BUSY_ENA, GENMASK(4, 0));
++
++	ret = read_poll_timeout(mt76_rr, val,
++				!(val & MT_WFDMA_EXT_CSR_HIF_MISC_BUSY),
++				1000, 100000, false, dev, MT_WFDMA_EXT_CSR_HIF_MISC);
++	if (ret)
++		dev_err(dev->mt76.dev, "WFDMA idle timeout (HIF_MISC %#x)\n", val);
++
++	return ret;
++}
++
++static int mt7996_dma_enable(struct mt7996_dev *dev, bool reset)
+ {
+ 	u32 hif1_ofs = 0;
+ 
+@@ -402,20 +423,27 @@
+ 	/* configure perfetch settings */
+ 	mt7996_dma_prefetch(dev);
+ 
+-	/* hif wait WFDMA idle */
+-	mt76_set(dev, MT_WFDMA0_BUSY_ENA,
+-		 MT_WFDMA0_BUSY_ENA_TX_FIFO0 |
+-		 MT_WFDMA0_BUSY_ENA_TX_FIFO1 |
+-		 MT_WFDMA0_BUSY_ENA_RX_FIFO);
++	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76)) {
++		int ret = mt7996_dma_wait_idle(dev);
+ 
+-	if (dev->hif2)
+-		mt76_set(dev, MT_WFDMA0_BUSY_ENA + hif1_ofs,
+-			 MT_WFDMA0_PCIE1_BUSY_ENA_TX_FIFO0 |
+-			 MT_WFDMA0_PCIE1_BUSY_ENA_TX_FIFO1 |
+-			 MT_WFDMA0_PCIE1_BUSY_ENA_RX_FIFO);
++		if (ret)
++			return ret;
++	} else {
++		/* hif wait WFDMA idle */
++		mt76_set(dev, MT_WFDMA0_BUSY_ENA,
++			 MT_WFDMA0_BUSY_ENA_TX_FIFO0 |
++			 MT_WFDMA0_BUSY_ENA_TX_FIFO1 |
++			 MT_WFDMA0_BUSY_ENA_RX_FIFO);
++
++		if (dev->hif2)
++			mt76_set(dev, MT_WFDMA0_BUSY_ENA + hif1_ofs,
++				 MT_WFDMA0_PCIE1_BUSY_ENA_TX_FIFO0 |
++				 MT_WFDMA0_PCIE1_BUSY_ENA_TX_FIFO1 |
++				 MT_WFDMA0_PCIE1_BUSY_ENA_RX_FIFO);
+ 
+-	mt76_poll(dev, MT_WFDMA_EXT_CSR_HIF_MISC,
+-		  MT_WFDMA_EXT_CSR_HIF_MISC_BUSY, 0, 1000);
++		mt76_poll(dev, MT_WFDMA_EXT_CSR_HIF_MISC,
++			  MT_WFDMA_EXT_CSR_HIF_MISC_BUSY, 0, 1000);
++	}
+ 
+ 	/* GLO_CFG_EXT0 */
+ 	mt76_set(dev, WF_WFDMA0_GLO_CFG_EXT0,
+@@ -521,6 +549,8 @@
+ 	}
+ 
+ 	mt7996_dma_start(dev, reset, true);
++
++	return 0;
+ }
+ 
+ int mt7996_dma_rro_init(struct mt7996_dev *dev)
+@@ -956,6 +986,8 @@
+ 	napi_enable(&dev->mt76.tx_napi);
+ 
+ 	ret = mt7996_npu_rx_queues_init(dev);
++	if (!ret)
++		ret = mt7996_dma_enable(dev, false);
+ 	if (ret) {
+ 		mt7996_dma_rx_napi_disable(dev);
+ 		mt7996_npu_hw_shutdown(dev);
+@@ -963,8 +995,6 @@
+ 		return ret;
+ 	}
+ 
+-	mt7996_dma_enable(dev, false);
+-
+ 	return 0;
+ }
+ 
+@@ -987,7 +1017,7 @@
+ 		dev_warn(dev->mt76.dev, "WED interrupt agent still busy\n");
+ }
+ 
+-void mt7996_dma_reset(struct mt7996_dev *dev, bool force)
++int mt7996_dma_reset(struct mt7996_dev *dev, bool force)
+ {
+ 	struct mt76_phy *phy2 = dev->mt76.phys[MT_BAND1];
+ 	struct mt76_phy *phy3 = dev->mt76.phys[MT_BAND2];
+@@ -1005,7 +1035,18 @@
+ 			   MT_WFDMA0_GLO_CFG_TX_DMA_EN |
+ 			   MT_WFDMA0_GLO_CFG_RX_DMA_EN);
+ 
+-	usleep_range(1000, 2000);
++	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76)) {
++		int ret = mt7996_dma_wait_idle(dev);
++
++		if (ret) {
++			/* Leave all mappings pinned for the next reset attempt. */
++			if (force)
++				mt7996_wfsys_reset(dev);
++			return ret;
++		}
++	} else {
++		usleep_range(1000, 2000);
++	}
+ 
+ 	for (i = 0; i < __MT_TXQ_MAX; i++) {
+ 		mt76_queue_tx_cleanup(dev, dev->mphy.q_tx[i], true);
+@@ -1080,7 +1121,7 @@
+ 		mt76_queue_rx_reset(dev, i);
+ 	}
+ 
+-	mt7996_dma_enable(dev, !force);
++	return mt7996_dma_enable(dev, !force);
+ }
+ 
+ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev)
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1067,7 +1067,7 @@
+ s8 mt7996_eeprom_get_power_delta(struct mt7996_dev *dev, int band);
+ bool mt7996_eeprom_has_background_radar(struct mt7996_dev *dev);
+ int mt7996_dma_init(struct mt7996_dev *dev);
+-void mt7996_dma_reset(struct mt7996_dev *dev, bool force);
++int mt7996_dma_reset(struct mt7996_dev *dev, bool force);
+ void mt7996_dma_prefetch(struct mt7996_dev *dev);
+ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev);
+ 
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2566,6 +2566,25 @@
+ 	}
+ }
+ 
++/* Balance napi_disable() for the next reset attempt without polling
++ * rings whose DMA ownership is still uncertain. MT76_RESET gates TX.
++ */
++static void mt7996_mac_dma_timeout(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	int i;
++
++	mt76_wr(dev, MT_PCIE_MAC_INT_ENABLE, 0);
++	if (dev->hif2)
++		mt76_wr(dev, MT_PCIE1_MAC_INT_ENABLE, 0);
++
++	mt76_for_each_q_rx(mdev, i)
++		if (mt7996_mac_has_rx_napi(dev, i))
++			napi_enable(&mdev->napi[i]);
++	napi_enable(&mdev->tx_napi);
++	mt76_worker_enable(&mdev->tx_worker);
++}
++
+ static int
+ mt7996_mac_restart(struct mt7996_dev *dev)
+ {
+@@ -2615,7 +2634,11 @@
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+ 	/* Keep host mappings until both NPU and WFDMA have stopped. */
+-	mt7996_dma_reset(dev, true);
++	ret = mt7996_dma_reset(dev, true);
++	if (ret) {
++		mt7996_mac_dma_timeout(dev);
++		return ret;
++	}
+ 
+ 	mt7996_tx_token_put(dev);
+ 	idr_init(&dev->mt76.token);
+@@ -3030,10 +3053,13 @@
+ }
+ 
+ static void
+-mt7996_mac_reset_l1_abort(struct mt7996_dev *dev)
++mt7996_mac_reset_l1_abort(struct mt7996_dev *dev, bool dma_timeout)
+ {
+ 	mt76_npu_disable_irqs(&dev->mt76);
+-	mt7996_mac_reset_napi_enable(dev, false);
++	if (dma_timeout)
++		mt7996_mac_dma_timeout(dev);
++	else
++		mt7996_mac_reset_napi_enable(dev, false);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	wiphy_unlock(mt76_hw(dev)->wiphy);
+ 
+@@ -3137,7 +3163,11 @@
+ 	if (!mt7996_wait_reset_state(dev, MT_MCU_CMD_RESET_DONE))
+ 		goto abort;
+ 
+-	mt7996_dma_reset(dev, false);
++	ret = mt7996_dma_reset(dev, false);
++	if (ret) {
++		mt7996_mac_reset_l1_abort(dev, true);
++		return;
++	}
+ 
+ 	mt7996_tx_token_put(dev);
+ 	idr_init(&dev->mt76.token);
+@@ -3224,7 +3254,7 @@
+ 	return;
+ 
+ abort:
+-	mt7996_mac_reset_l1_abort(dev);
++	mt7996_mac_reset_l1_abort(dev, false);
+ }
+ 
+ /* firmware coredump */
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -765,6 +765,10 @@
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 	struct airoha_npu *npu = mt76_dereference(mdev->mmio.npu, mdev);
+ 
++	/* Radio-initiated resets can exhaust retries without an NPU WDT. */
++	if (npu && is_mt7996(mdev) && !mt76_npu_paused(mdev))
++		mt7996_npu_pause(dev);
++
+ 	if (npu && mt76_npu_paused(mdev) && airoha_npu_is_online(npu))
+ 		airoha_npu_retry_recovery(npu);
+ }
