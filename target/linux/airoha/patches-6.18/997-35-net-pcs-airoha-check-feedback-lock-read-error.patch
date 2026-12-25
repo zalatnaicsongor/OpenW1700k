@@ -1,0 +1,33 @@
+Subject: [PATCH] net: pcs: airoha: propagate RX feedback-lock status read errors
+
+The manual calibration path performs a bounded retry when the feedback
+lock is not detected, but ignores the status register read result. On
+read failure the uninitialised local value can falsely indicate success.
+Propagate the error rather than use invalid lock status.
+
+---
+diff --git a/drivers/net/pcs/airoha/pcs-an7581.c b/drivers/net/pcs/airoha/pcs-an7581.c
+index 40f56f6..5d0d7ee 100644
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -1707,7 +1707,7 @@ static int an7581_pcs_phya_bringup(struct airoha_pcs_priv *priv,
+ 				   int index, phy_interface_t interface)
+ {
+ 	struct regmap *pcs_pma = priv->pcs_pma[index];
+-	int calibration_try = 0;
++	int calibration_try = 0, ret;
+ 	u32 val;
+ 
+ 	an7581_pcs_tx_bringup(priv, index, interface);
+@@ -1773,7 +1773,10 @@ retry_calibration:
+ 	 * AIROHA_PCS_MAX_CALIBRATION_TRY times before failing to handle really
+ 	 * strange cases.
+ 	 */
+-	regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FREQDET, &val);
++	ret = regmap_read(pcs_pma, AIROHA_PCS_PMA_RX_FREQDET, &val);
++	if (ret)
++		return ret;
++
+ 	if (!(val & AIROHA_PCS_PMA_FBCK_LOCK)) {
+ 		if (++calibration_try >= AIROHA_PCS_MAX_CALIBRATION_TRY) {
+ 			dev_err(priv->dev, "No FBCK Lock from FreqDet module after %d calibration tries. PCS won't work.\n",
