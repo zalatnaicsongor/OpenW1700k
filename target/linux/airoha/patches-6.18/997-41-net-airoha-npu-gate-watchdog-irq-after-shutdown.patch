@@ -1,0 +1,21 @@
+Subject: [PATCH] net: airoha: npu: gate shared watchdog IRQ after shutdown
+
+A shared IRQ may arrive after synchronize_irq during supplier teardown. Once STOPPING has been set, avoid reading registers while the cluster is held in reset. The running handler is synchronized before asserting reset.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 91d1005..00a4527 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -633,6 +633,11 @@ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+ 	unsigned long state;
+ 	u32 val;
+ 
++	/* Other shared-line users can still fire while this NPU is held
++	 * in reset. Do not access its registers after shutdown begins.
++	 */
++	if (atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING)
++		return IRQ_NONE;
+ 	if (regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) ||
+ 	    !(val & WDT_INTR_MASK))
+ 		return IRQ_NONE;
