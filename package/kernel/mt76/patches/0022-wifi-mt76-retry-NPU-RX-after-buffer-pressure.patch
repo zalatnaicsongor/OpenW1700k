@@ -1,0 +1,174 @@
+Subject: [PATCH] wifi: mt76: retry NPU RX after allocation failures
+
+A short refill can exhaust a ring. Failure to allocate the skb for
+a completed descriptor can also leave it waiting after IRQ ack.
+Use a bounded retry timer to schedule the owning NAPI even when no
+further interrupt arrives. Require full initial posting and drain
+timers after disabling NAPI for reset or removal. Count both causes.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -277,6 +277,12 @@
+ 	dma_addr_t desc_dma;
+ 	struct sk_buff *rx_head;
+ 	struct page_pool *page_pool;
++#ifdef CONFIG_MT76_NPU
++	struct timer_list rx_retry;
++	unsigned long rx_retry_delay;
++	u32 rx_refill_failures;
++	u32 rx_skb_failures;
++#endif
+ };
+ 
+ /* cmd flag of a command that changes no firmware state; the core strips it
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1308,6 +1308,11 @@
+ 		seq_printf(s, "  npu_rx%d  | %6d | %6d | %6d | %6d |\n",
+ 			   i - MT_RXQ_NPU0, q->ndesc, q->queued,
+ 			   q->head, q->tail);
++#ifdef CONFIG_MT76_NPU
++		seq_printf(s, "  RX retries: %u short fills, %u skb failures\n",
++			   READ_ONCE(q->rx_refill_failures),
++			   READ_ONCE(q->rx_skb_failures));
++#endif
+ 	}
+ 
+ 	seq_printf(s, "\n=== TX Queues (per-band) ===\n");
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -1089,7 +1089,7 @@
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->mt76.napi); i++) {
+ 		if (dev->mt76.napi[i].dev)
+-			napi_disable(&dev->mt76.napi[i]);
++			mt7996_rx_napi_disable(&dev->mt76, i);
+ 	}
+ }
+ 
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2611,7 +2611,7 @@
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(mdev, i)
+ 		if (mt7996_mac_has_rx_napi(dev, i))
+-			napi_disable(&mdev->napi[i]);
++			mt7996_rx_napi_disable(mdev, i);
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+ 	/* Keep host mappings until both NPU and WFDMA have stopped. */
+@@ -3120,7 +3120,7 @@
+ 	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	mt76_for_each_q_rx(&dev->mt76, i)
+ 		if (mt7996_mac_has_rx_napi(dev, i))
+-			napi_disable(&dev->mt76.napi[i]);
++			mt7996_rx_napi_disable(&dev->mt76, i);
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
+ 	if (READ_ONCE(dev->recovery.restart))
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1070,6 +1070,21 @@
+ void mt7996_dma_reset(struct mt7996_dev *dev, bool force);
+ void mt7996_dma_prefetch(struct mt7996_dev *dev);
+ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev);
++
++static inline void mt7996_rx_napi_disable(struct mt76_dev *mdev, int i)
++{
++	napi_disable(&mdev->napi[i]);
++#ifdef CONFIG_MT76_NPU
++	/* Only the poller arms this timer. Drain it before teardown or
++	 * resetting the queue. Successful recovery schedules a fresh poll.
++	 */
++	if (mt76_queue_is_npu_rx(&mdev->q_rx[i])) {
++		timer_delete_sync(&mdev->q_rx[i].rx_retry);
++		mdev->q_rx[i].rx_retry_delay = 0;
++	}
++#endif
++}
++
+ void mt7996_dma_cleanup(struct mt7996_dev *dev);
+ void mt7996_dma_start(struct mt7996_dev *dev, bool reset, bool wed_reset);
+ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx,
+--- a/npu.c
++++ b/npu.c
+@@ -277,13 +277,25 @@
+ 	return true;
+ }
+ 
++static void mt76_npu_rx_retry(struct timer_list *t)
++{
++	struct mt76_queue *q = timer_container_of(q, t, rx_retry);
++	struct mt76_dev *dev = q->dev;
++
++	napi_schedule(&dev->napi[q - dev->q_rx]);
++}
++
+ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
++	struct mt76_queue *q = &dev->q_rx[qid];
+ 	struct airoha_npu *npu;
+ 	unsigned long flags;
+-	int done = 0;
++	int done = 0, ret = 0;
++
++	if (!budget)
++		return 0;
+ 
+ 	rcu_read_lock();
+ 
+@@ -292,11 +304,27 @@
+ 		goto out;
+ 
+ 	while (done < budget) {
+-		if (mt76_npu_rx_process_entry(napi))
++		ret = mt76_npu_rx_process_entry(napi);
++		if (ret)
+ 			break;
+ 		done++;
+ 	}
+-	mt76_npu_fill_rx_queue(dev, &dev->q_rx[qid]);
++	mt76_npu_fill_rx_queue(dev, q);
++
++	/* The completed tail can still need an skb after its interrupt
++	 * was acknowledged. A depleted ring cannot signal a new packet.
++	 */
++	if (ret == -ENOMEM || q->queued < q->ndesc - 1) {
++		if (ret == -ENOMEM)
++			q->rx_skb_failures++;
++		if (q->queued < q->ndesc - 1)
++			q->rx_refill_failures++;
++		q->rx_retry_delay = clamp_t(unsigned long, 2 * q->rx_retry_delay,
++					    1, msecs_to_jiffies(100));
++		timer_reduce(&q->rx_retry, jiffies + q->rx_retry_delay);
++	} else {
++		q->rx_retry_delay = 0;
++	}
+ out:
+ 	if (done < budget && napi_complete_done(napi, done)) {
+ 		spin_lock_irqsave(&dev->mmio.irq_lock, flags);
+@@ -412,6 +440,13 @@
+ 	if (err)
+ 		goto out;
+ 
++	/* No NAPI retry is available until the queue is running. */
++	if (mt76_npu_fill_rx_queue(dev, q) != q->ndesc - 1) {
++		err = -ENOMEM;
++		goto out;
++	}
++
++	timer_setup(&q->rx_retry, mt76_npu_rx_retry, 0);
+ 	name = devm_kasprintf(dev->dev, GFP_KERNEL, "mt76-npu.%d", index);
+ 	if (!name) {
+ 		err = -ENOMEM;
+@@ -424,7 +459,6 @@
+ 		goto out;
+ 
+ 	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
+-	mt76_npu_fill_rx_queue(dev, q);
+ 	napi_enable(&dev->napi[qid]);
+ out:
+ 	mutex_unlock(&dev->mutex);

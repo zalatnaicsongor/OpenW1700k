@@ -1,0 +1,114 @@
+Subject: [PATCH] net: airoha: retry short QDMA receive refills via NAPI
+
+The SDK keeps descriptors posted under pressure by recycling the
+previous buffer. Linux hands the page to the stack before refill.
+Schedule a per-ring NAPI retry with bounded backoff instead, so that
+returning memory can restart an empty ring without a new RX interrupt.
+Reject an empty initial fill and retry a partial one at NAPI start.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -889,7 +889,7 @@
+ 	int qid = q - &q->qdma->q_rx[0], done = 0;
+ 	struct airoha_eth *eth = q->qdma->eth;
+ 
+-	while (done < budget) {
++	while (q->queued && done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+ 		u32 hash, reason, msg1, desc_ctrl;
+@@ -1002,6 +1002,13 @@
+ 	return done;
+ }
+ 
++static void airoha_qdma_rx_retry(struct timer_list *t)
++{
++	struct airoha_queue *q = timer_container_of(q, t, rx_retry);
++
++	napi_schedule(&q->napi);
++}
++
+ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+@@ -1011,6 +1018,17 @@
+ 		cur = airoha_qdma_rx_process(q, budget - done);
+ 		done += cur;
+ 	} while (cur && done < budget);
++
++	/* An empty ring cannot generate another RX_DONE. Keep the page
++	 * pool and descriptor writes in NAPI even on the retry path.
++	 */
++	if (q->queued < q->ndesc - 1) {
++		q->rx_retry_delay = clamp_t(unsigned long, 2 * q->rx_retry_delay,
++					    1, msecs_to_jiffies(100));
++		timer_reduce(&q->rx_retry, jiffies + q->rx_retry_delay);
++	} else {
++		q->rx_retry_delay = 0;
++	}
+ 
+ 	if (done < budget && napi_complete(napi)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+@@ -1072,6 +1090,7 @@
+ 
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+ 	q->ndesc = ndesc;
++	timer_setup(&q->rx_retry, airoha_qdma_rx_retry, 0);
+ 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
+ 
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+@@ -1091,7 +1110,8 @@
+ 		airoha_qdma_set(qdma, REG_RX_SCATTER_CFG(qid),
+ 				RX_RING_SG_EN_MASK);
+ 
+-	airoha_qdma_fill_rx_queue(q);
++	if (!airoha_qdma_fill_rx_queue(q))
++		return -ENOMEM;
+ 
+ 	return 0;
+ }
+@@ -1834,6 +1854,7 @@
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+ 
++		timer_shutdown_sync(&qdma->q_rx[i].rx_retry);
+ 		netif_napi_del(&qdma->q_rx[i].napi);
+ 		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
+ 		if (qdma->q_rx[i].page_pool) {
+@@ -1920,6 +1941,8 @@
+ 			continue;
+ 
+ 		napi_enable(&qdma->q_rx[i].napi);
++		if (qdma->q_rx[i].queued < qdma->q_rx[i].ndesc - 1)
++			napi_schedule(&qdma->q_rx[i].napi);
+ 	}
+ }
+ 
+@@ -1935,6 +1958,7 @@
+ 			continue;
+ 
+ 		napi_disable(&qdma->q_rx[i].napi);
++		timer_delete_sync(&qdma->q_rx[i].rx_retry);
+ 	}
+ }
+ 
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -14,6 +14,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/timer.h>
+ #include <net/dsa.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+@@ -223,6 +224,8 @@
+ 	bool flushing;
+ 
+ 	struct napi_struct napi;
++	struct timer_list rx_retry;
++	unsigned long rx_retry_delay;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
+ 
