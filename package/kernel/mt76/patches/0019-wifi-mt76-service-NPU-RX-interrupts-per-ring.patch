@@ -1,0 +1,153 @@
+Subject: [PATCH] wifi: mt76: service NPU RX interrupts per ring
+
+Claim an IRQ only when the corresponding RX ring has pending work.
+Mask that ring before acknowledging it and scheduling its NAPI.
+
+Serialize IRQ handling, NAPI rearm and IRQ quiesce. After reenabling
+a ring, check its own status again so a completion that arrived while
+the IRQ was masked can reschedule NAPI. If the handler has already
+scheduled another poll, let that poll rearm the ring.
+---
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index 2e1d9e3..5d4a48c 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -739,18 +739,9 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
+ static void mt7996_rx_poll_complete(struct mt76_dev *mdev,
+ 				    enum mt76_rxq_id q)
+ {
+-	if (q == MT_RXQ_NPU0 || q == MT_RXQ_NPU1) {
+-		struct airoha_npu *npu;
+-
+-		npu = rcu_dereference(mdev->mmio.npu);
+-		if (npu && !mt76_npu_paused(mdev))
+-			airoha_npu_wlan_enable_irq(npu, q - MT_RXQ_NPU0);
+-	} else {
+-		struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev,
+-						      mt76);
++	struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev, mt76);
+ 
+-		mt7996_irq_enable(dev, MT_INT_RX(q));
+-	}
++	mt7996_irq_enable(dev, MT_INT_RX(q));
+ }
+ 
+ /* TODO: support 2/4/6/8 MSI-X vectors */
+diff --git a/npu.c b/npu.c
+index b4dcc56..884f3d9 100644
+--- a/npu.c
++++ b/npu.c
+@@ -257,11 +257,32 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_check_ppe);
+ 
++static bool mt76_npu_rx_irq(struct mt76_dev *dev, struct airoha_npu *npu,
++			    int qid)
++{
++	int index = qid - MT_RXQ_NPU0;
++	u32 status;
++
++	lockdep_assert_held(&dev->mmio.irq_lock);
++
++	status = airoha_npu_wlan_get_irq_status(npu, index);
++	if (!status)
++		return false;
++
++	airoha_npu_wlan_disable_irq(npu, index);
++	airoha_npu_wlan_set_irq_status(npu, status);
++	if (!mt76_npu_paused(dev))
++		napi_schedule(&dev->napi[qid]);
++
++	return true;
++}
++
+ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
+ 	struct airoha_npu *npu;
++	unsigned long flags;
+ 	int done = 0;
+ 
+ 	rcu_read_lock();
+@@ -277,8 +298,16 @@ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ 	}
+ 	mt76_npu_fill_rx_queue(dev, &dev->q_rx[qid]);
+ out:
+-	if (done < budget && napi_complete(napi))
+-		dev->drv->rx_poll_complete(dev, qid);
++	if (done < budget && napi_complete_done(napi, done)) {
++		spin_lock_irqsave(&dev->mmio.irq_lock, flags);
++		if (npu && airoha_npu_is_online(npu) && !mt76_npu_paused(dev) &&
++		    !test_bit(NAPI_STATE_SCHED, &napi->state)) {
++			airoha_npu_wlan_enable_irq(npu, qid - MT_RXQ_NPU0);
++			/* Drain a completion that arrived while the IRQ was masked. */
++			mt76_npu_rx_irq(dev, npu, qid);
++		}
++		spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
++	}
+ 
+ 	rcu_read_unlock();
+ 
+@@ -290,26 +319,21 @@ static irqreturn_t mt76_npu_irq_handler(int irq, void *q_instance)
+ 	struct mt76_queue *q = q_instance;
+ 	struct mt76_dev *dev = q->dev;
+ 	int qid = q - &dev->q_rx[0];
+-	int index = qid - MT_RXQ_NPU0;
++	irqreturn_t ret = IRQ_NONE;
+ 	struct airoha_npu *npu;
+-	u32 status;
++	unsigned long flags;
+ 
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu || !airoha_npu_is_online(npu))
+-		goto out;
+-
+-	status = airoha_npu_wlan_get_irq_status(npu, index);
+-	airoha_npu_wlan_set_irq_status(npu, status);
++	spin_lock_irqsave(&dev->mmio.irq_lock, flags);
++	if (npu && airoha_npu_is_online(npu) && mt76_npu_rx_irq(dev, npu, qid))
++		ret = IRQ_HANDLED;
++	spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
+ 
+-	airoha_npu_wlan_disable_irq(npu, index);
+-	if (!mt76_npu_paused(dev))
+-		napi_schedule(&dev->napi[qid]);
+-out:
+ 	rcu_read_unlock();
+ 
+-	return IRQ_HANDLED;
++	return ret;
+ }
+ 
+ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -525,6 +549,7 @@ EXPORT_SYMBOL_GPL(mt76_npu_send_txrx_addr);
+ void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ {
+ 	struct airoha_npu *npu;
++	unsigned long flags;
+ 	int i;
+ 
+ 	rcu_read_lock();
+@@ -533,14 +558,17 @@ void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ 	if (!npu)
+ 		goto unlock;
+ 
++	spin_lock_irqsave(&dev->mmio.irq_lock, flags);
+ 	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++) {
+ 		int qid = i - MT_RXQ_NPU0;
+ 		u32 status;
+ 
+-		status = airoha_npu_wlan_get_irq_status(npu, qid);
+-		airoha_npu_wlan_set_irq_status(npu, status);
+ 		airoha_npu_wlan_disable_irq(npu, qid);
++		status = airoha_npu_wlan_get_irq_status(npu, qid);
++		if (status)
++			airoha_npu_wlan_set_irq_status(npu, status);
+ 	}
++	spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
+ unlock:
+ 	rcu_read_unlock();
+ }

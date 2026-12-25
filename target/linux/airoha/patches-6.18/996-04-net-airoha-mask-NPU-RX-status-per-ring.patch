@@ -1,0 +1,24 @@
+Subject: [PATCH] net: airoha: mask NPU WLAN RX interrupt status per ring
+
+Both WLAN RX rings share a write-one-to-clear status register. Return
+only the bit for the requested ring so acknowledging one ring leaves
+the other ring and unrelated causes pending, as in the vendor driver.
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 88909f7..80b76e8 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -887,8 +887,11 @@ static u32 airoha_npu_wlan_irq_status_get(struct airoha_npu *npu, int q)
+ {
+ 	u32 val;
+ 
+-	regmap_read(npu->regmap, REG_IRQ_STATUS, &val);
+-	return val;
++	if (regmap_read(npu->regmap, REG_IRQ_STATUS, &val))
++		return 0;
++
++	/* Only the owning ring may clear its bit in the shared W1C register. */
++	return val & NPU_IRQ_RX_MASK(q);
+ }
+ 
+ static void airoha_npu_wlan_irq_enable(struct airoha_npu *npu, int q)
