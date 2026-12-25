@@ -1,0 +1,30 @@
+Subject: [PATCH] wifi: mt76: sync only received NPU RX segment bytes
+
+For host-processed NPU RX, mt76_npu_rx_check() has already acquired the
+completion and validated the length against this posted fragment before
+the CPU accesses its data. Request a partial streaming DMA sync over
+the same initial range used for __skb_put()/skb_add_rx_frag(), rather
+than the full capacity for every packet. Keep the existing full sync
+for invalid descriptors and for queue teardown. Buffer allocation,
+normal per-frame receive processing and TX are unchanged.
+
+The DMA API permits partial sync_single calls. Actual cache work depends
+on DMA coherence and mapping; this change does not install a PPE flow.
+
+---
+--- a/npu.c
++++ b/npu.c
+@@ -339,8 +339,12 @@
+ 	for (i = 0; i < max(count, 1); i++) {
+ 		struct mt76_queue_entry *e = &q->entry[q->tail];
+ 
++		/* Only bytes mt76_npu_rx_check() validated can enter the skb.
++		 * Sync each completed fragment, not its unused DMA capacity.
++		 * When discarding an invalid descriptor its length is unknown.
++		 */
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+-					e->dma_len[0],
++					count < 0 ? e->dma_len[0] : lens[i],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 
+ 		if (count < 0) {
