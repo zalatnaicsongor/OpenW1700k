@@ -1,0 +1,64 @@
+Subject: [PATCH] wifi: mt76: account NPU host TX before DONE
+
+The NPU consumes host descriptors as soon as DONE is visible, without
+waiting for a queue kick. Keep the existing DMA publication barrier but
+initialize the host queue entry and increment queued before publishing
+DONE. Otherwise firmware may report progress while cleanup observes the
+old empty-queue accounting or not-yet-published entry state. Cleanup's
+separate cleanup_lock does not serialize all of those observations with
+the producer. Keep the original descriptor slot for the final store.
+
+This changes publication order only; existing token, txwi and payload
+mapping ownership, queue capacity, return index and completion locking
+are unchanged. It neither asserts that every previous completion failed
+nor establishes the independent WA/TXFREE timing contract.
+---
+--- a/npu.c
++++ b/npu.c
+@@ -587,28 +587,31 @@
+ 	u16 txwi_len = min_t(u16, phy->dev->drv->txwi_size, NPU_TXWI_LEN);
+ 	struct airoha_npu_tx_dma_desc *desc = (void *)q->desc;
+ 	u32 ctrl;
+-	int ret;
++	int ret = q->head;
+ 
+ 	/* TODO: Take into account unlinear skbs */
+-	memcpy(desc[q->head].txwi, txwi_ptr, txwi_len);
+-	desc[q->head].addr = buf->addr;
++	memcpy(desc[ret].txwi, txwi_ptr, txwi_len);
++	desc[ret].addr = buf->addr;
+ 	ctrl = FIELD_PREP(NPU_TX_DMA_DESC_VEND_LEN_MASK, txwi_len) |
+ 	       FIELD_PREP(NPU_TX_DMA_DESC_LEN_MASK, skb->len) |
+ 	       NPU_TX_DMA_DESC_DONE_MASK;
+ 
+-	/* The NPU polls DONE even before we kick the ring. */
++	q->entry[ret].skip_buf0 = true;
++	q->entry[ret].skip_buf1 = true;
++	q->entry[ret].txwi = NULL;
++	q->entry[ret].skb = NULL;
++	q->entry[ret].wcid = 0xffff;
++
++	q->head = (ret + 1) % q->ndesc;
++	q->queued++;
++
++	/* The NPU polls DONE before the doorbell. Publish only after the
++	 * descriptor and host queue entry/accounting are ready. Completion
++	 * can inspect its DMA index with cleanup_lock while the producer
++	 * still holds q->lock.
++	 */
+ 	dma_wmb();
+-	WRITE_ONCE(desc[q->head].ctrl, ctrl);
+-
+-	ret = q->head;
+-	q->entry[q->head].skip_buf0 = true;
+-	q->entry[q->head].skip_buf1 = true;
+-	q->entry[q->head].txwi = NULL;
+-	q->entry[q->head].skb = NULL;
+-	q->entry[q->head].wcid = 0xffff;
+-
+-	q->head = (q->head + 1) % q->ndesc;
+-	q->queued++;
++	WRITE_ONCE(desc[ret].ctrl, ctrl);
+ 
+ 	return ret;
+ }
