@@ -1,0 +1,139 @@
+Subject: [PATCH] wifi: mt76: abort NPU bring-up on radio RRO errors
+
+The SDK configures the radio RX path, bypass mode, TXFREE destination
+and HIF format together. A partial setup can leave completion delivery
+inconsistent with the NPU after restart. Stop at the first RRO failure
+or HIF command submission error and use the existing probe unwind or
+full reset retry. Keep non-NPU transport behavior unchanged.
+
+---
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -711,11 +711,28 @@
+ 	mt76_rmw_field(dev, reg, MT_LED_GPIO_SEL_MASK, 4);
+ }
+ 
+-void mt7996_mac_init(struct mt7996_dev *dev)
++static int mt7996_mac_set_rro(struct mt7996_dev *dev, u16 tag, u16 val)
++{
++	int ret = mt7996_mcu_set_rro(dev, tag, val);
++
++	/* The NPU and the radio must agree on RX and TXFREE routing.
++	 * Preserve best-effort configuration on other transports.
++	 */
++	if (ret && mt76_npu_device_active(&dev->mt76)) {
++		dev_err(dev->mt76.dev, "RRO tag %u value %u failed: %d\n",
++			tag, val, ret);
++		return ret;
++	}
++
++	return 0;
++}
++
++int mt7996_mac_init(struct mt7996_dev *dev)
+ {
+ #define HIF_TXD_V2_1	0x21
+ 	struct mt7996_phy *phy;
+-	int i, rx_path_type;
++	u16 rx_path_type = 0, bypass = 3, txfree = 1;
++	int i, ret;
+ 
+ 	mt76_clear(dev, MT_MDP_DCR2, MT_MDP_DCR2_RX_TRANS_SHORT);
+ 
+@@ -725,29 +742,37 @@
+ 			rx_path_type = is_mt7996(&dev->mt76) ? 6 : 8;
+ 		else
+ 			rx_path_type = is_mt7996(&dev->mt76) ? 2 : 7;
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_PLATFORM_TYPE,
+-				   rx_path_type);
+-	} else {
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_PLATFORM_TYPE, 0);
+ 	}
++	ret = mt7996_mac_set_rro(dev, UNI_RRO_SET_PLATFORM_TYPE, rx_path_type);
++	if (ret)
++		return ret;
+ 
+ 	if (mt7996_has_hwrro(dev)) {
+ 		u16 timeout;
+ 
+ 		timeout = mt76_rr(dev, MT_HW_REV) == MT_HW_REV1 ? 512 : 128;
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_FLUSH_TIMEOUT, timeout);
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_BYPASS_MODE,
+-				   is_mt7996(&dev->mt76) ? 1 : 2);
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_TXFREE_PATH,
+-				   !is_mt7996(&dev->mt76));
+-	} else {
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_BYPASS_MODE, 3);
+-		mt7996_mcu_set_rro(dev, UNI_RRO_SET_TXFREE_PATH, 1);
++		ret = mt7996_mac_set_rro(dev, UNI_RRO_SET_FLUSH_TIMEOUT, timeout);
++		if (ret)
++			return ret;
++
++		bypass = is_mt7996(&dev->mt76) ? 1 : 2;
++		txfree = !is_mt7996(&dev->mt76);
+ 	}
+ 
+-	mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
+-			  MCU_WA_PARAM_HW_PATH_HIF_VER,
+-			  HIF_TXD_V2_1, 0);
++	ret = mt7996_mac_set_rro(dev, UNI_RRO_SET_BYPASS_MODE, bypass);
++	if (ret)
++		return ret;
++
++	ret = mt7996_mac_set_rro(dev, UNI_RRO_SET_TXFREE_PATH, txfree);
++	if (ret)
++		return ret;
++
++	ret = mt7996_mcu_wa_cmd(dev, MCU_WA_PARAM_CMD(SET),
++				 MCU_WA_PARAM_HW_PATH_HIF_VER, HIF_TXD_V2_1, 0);
++	if (ret && mt76_npu_device_active(&dev->mt76)) {
++		dev_err(dev->mt76.dev, "Failed to submit HIF version: %d\n", ret);
++		return ret;
++	}
+ 
+ 	for (i = MT_BAND0; i <= MT_BAND2; i++)
+ 		mt7996_mac_init_band(dev, i);
+@@ -756,6 +781,8 @@
+ 		mt7996_vow_init(phy);
+ 
+ 	mt7996_mac_init_basic_rates(dev);
++
++	return 0;
+ }
+ 
+ int mt7996_txbf_init(struct mt7996_dev *dev)
+@@ -2034,7 +2061,9 @@
+ 	if (ret)
+ 		goto stop_hw;
+ 
+-	mt7996_mac_init(dev);
++	ret = mt7996_mac_init(dev);
++	if (ret)
++		goto stop_hw;
+ 
+ 	ret = mt7996_txbf_init(dev);
+ 	if (ret)
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2702,7 +2702,9 @@
+ 	if (ret)
+ 		goto out;
+ 
+-	mt7996_mac_init(dev);
++	ret = mt7996_mac_init(dev);
++	if (ret)
++		goto out;
+ 	mt7996_init_led_mux(dev);
+ 	mt7996_for_each_phy(dev, phy)
+ 		mt7996_init_txpower(phy);
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1354,7 +1354,7 @@
+ 	return is_mt7996(&dev->mt76) || is_mt7992(&dev->mt76);
+ }
+ 
+-void mt7996_mac_init(struct mt7996_dev *dev);
++int mt7996_mac_init(struct mt7996_dev *dev);
+ void mt7996_init_led_mux(struct mt7996_dev *dev);
+ void mt7996_mac_reset_counters(struct mt7996_phy *phy);
+ void mt7996_mac_cca_stats_reset(struct mt7996_phy *phy);
