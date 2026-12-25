@@ -1,0 +1,27 @@
+Subject: [PATCH] wifi: mt76: mt7996: make dual-band NPU bypass load-time only
+
+The active link scan updates the per-device 5 GHz bypass state and
+retires existing PPE rules only on station/link lifecycle events. The
+generic writable module parameter cannot perform either operation. A
+runtime N-to-Y change while both high bands are already authorized can
+therefore leave new and existing 5 GHz PPE paths enabled until an
+unrelated station event. Make the existing load-time policy read-only
+through sysfs, preserving its default and modprobe override.
+
+This does not change ordinary TX transport, radio setup, native ring
+selection or the active-link event handling.
+---
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -18,9 +18,9 @@
+ module_param(wed_enable, bool, 0644);
+ 
+ bool npu_bypass_5g_with_6g = true;
+-module_param(npu_bypass_5g_with_6g, bool, 0644);
++module_param(npu_bypass_5g_with_6g, bool, 0444);
+ MODULE_PARM_DESC(npu_bypass_5g_with_6g,
+-		 "Bypass NPU for 5 GHz when a 6 GHz station is active (default: enabled)");
++		 "Load-time 5 GHz PPE bypass policy while 6 GHz is active (default: enabled)");
+ 
+ #define INVALID_REG_ADDR	0xffffffff
+ 

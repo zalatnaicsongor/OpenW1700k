@@ -29,10 +29,14 @@ queue; `mt76_npu_check_ppe()` separately attempts a PPE bind on a matching
 unbind reason. No NPU attach, initialization, ring, or RRO code is altered
 by this bridge policy.
 
-The existing MT7996 safeguard in patch 0007
+The existing MT7996 safeguard (patches 0007 and 0031)
 (`npu_bypass_5g_with_6g`, enabled by default) blocks the WDMA forwarding-path
-query for 5 GHz under concurrent 5+6 GHz association. It remains unchanged;
-this is not a new guarantee of independent 5 and 6 GHz NPU cut-through.
+query for 5 GHz when connected, authorized links exist on both 5 and 6 GHz.
+Patch 0056 keeps this a module-load policy: sysfs is read-only because a
+runtime parameter write cannot recompute cached per-device link state or
+retire existing PPE flows. The original module-load override remains valid
+for controlled, physically recoverable testing; it is not a guarantee of
+independent 5 and 6 GHz NPU cut-through.
 Likewise, actual Wi-Fi NPU availability still depends on firmware,
 initialization, radio state and other driver safeguards.
 
