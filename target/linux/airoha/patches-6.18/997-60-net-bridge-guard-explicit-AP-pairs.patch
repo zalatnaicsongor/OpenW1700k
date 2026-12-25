@@ -1,0 +1,556 @@
+Subject: [PATCH] bridge: guard explicitly provisioned Airoha AP MAC pairs
+
+Expose RCU checks for the dedicated single flat AP use case and a synchronous
+pre-change notifier. Prevent rule admission during notification and mutation,
+including lockless FDB moves and registration of packet-policy hooks.
+A flowtable connection never authorizes a MAC-pair forwarding permission.
+
+The notifier consumer is responsible for serializing the final admission and
+invalidation under one lock, validating its own port capabilities and peer
+lifetime, and retiring matching programmed entries before returning. TC/XDP
+policy must stay exclusive to the deployment for its duration.
+
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index 4cee470..ccf8155 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -95,6 +95,41 @@ enum bridge_flags_bit {
+ 
+ #define BR_DEFAULT_AGEING_TIME	(300 * HZ)
+ 
++/* Pre-change notification for hardware forwarding of explicitly selected L2
++ * peers. Atomic context: do not sleep or acquire bridge/RTNL locks. addr is
++ * NULL for a path-wide change and otherwise points to ETH_ALEN bytes. The
++ * producer owns both pointers for the duration of this call only.
++ */
++struct br_ap_change {
++	struct net_device *br;
++	const unsigned char *addr;
++};
++
++#if IS_REACHABLE(CONFIG_BRIDGE)
++int br_ap_register_notifier(struct notifier_block *nb);
++void br_ap_unregister_notifier(struct notifier_block *nb);
++bool br_ap_bridge_eligible_rcu(const struct net_device *br);
++bool br_ap_pair_eligible_rcu(const struct net_device *br,
++			     const struct net_device *in, const struct net_device *out,
++			     const unsigned char *src, const unsigned char *dst);
++#else
++static inline int br_ap_register_notifier(struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++static inline void br_ap_unregister_notifier(struct notifier_block *nb) {}
++static inline bool br_ap_bridge_eligible_rcu(const struct net_device *br)
++{
++	return false;
++}
++static inline bool br_ap_pair_eligible_rcu(const struct net_device *br,
++			     const struct net_device *in, const struct net_device *out,
++			     const unsigned char *src, const unsigned char *dst)
++{
++	return false;
++}
++#endif
++
+ struct net_bridge;
+ void brioctl_set(int (*hook)(struct net *net, unsigned int cmd,
+ 			     void __user *uarg));
+diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
+index be85d8f..3f55853 100644
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -68,6 +68,7 @@ static inline void nf_inet_addr_mask(const union nf_inet_addr *a1,
+ }
+ 
+ struct nf_br_utils {
++	void (*ap_change)(struct net *net, bool begin);
+ 	bool (*fdb_valid_dst)(const struct net_device *dev,
+ 			      const unsigned char *addr, u16 vid);
+ };
+diff --git a/net/bridge/br.c b/net/bridge/br.c
+index 7265360..ef12faa 100644
+--- a/net/bridge/br.c
++++ b/net/bridge/br.c
+@@ -389,6 +389,10 @@ void br_boolopt_multi_get(const struct net_bridge *br,
+ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on)
+ {
+ 	bool cur = !!br_opt_get(br, opt);
++	bool path_change = opt == BROPT_VLAN_ENABLED || opt == BROPT_MST_ENABLED ||
++		opt == BROPT_MRP_ENABLED || opt == BROPT_CFM_ENABLED ||
++		opt == BROPT_NF_CALL_IPTABLES || opt == BROPT_NF_CALL_IP6TABLES ||
++		opt == BROPT_NF_CALL_ARPTABLES;
+ 
+ 	br_debug(br, "toggle option: %d state: %d -> %d\n",
+ 		 opt, cur, on);
+@@ -396,10 +400,14 @@ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on)
+ 	if (cur == on)
+ 		return;
+ 
++	if (path_change)
++		br_ap_change_begin(br, NULL);
+ 	if (on)
+ 		set_bit(opt, &br->options);
+ 	else
+ 		clear_bit(opt, &br->options);
++	if (path_change)
++		br_ap_change_end(br);
+ }
+ 
+ static void __net_exit br_net_exit_rtnl(struct net *net,
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+index fe85c8f..0687cc5 100644
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -49,6 +49,7 @@ void br_fdb_fini(void)
+ 
+ int br_fdb_hash_init(struct net_bridge *br)
+ {
++	atomic_set(&br->ap_path_changes, 0);
+ 	return rhashtable_init(&br->fdb_hash_tbl, &br_fdb_rht_params);
+ }
+ 
+@@ -267,6 +268,142 @@ struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
+ 	return fdb_find_rcu(&br->fdb_hash_tbl, addr, vid);
+ }
+ 
++/* Lockless checks for an explicitly opted-in, flat AP deployment. These do
++ * not authorize traffic: the hardware consumer must also have a whole-pair
++ * rule, validate its own devices/peer, and recheck under the very same lock
++ * that retires bindings in its pre-change notifier. No objects are retained.
++ */
++static ATOMIC_NOTIFIER_HEAD(br_ap_chain);
++static atomic_t br_ap_filter_changes = ATOMIC_INIT(0);
++
++int br_ap_register_notifier(struct notifier_block *nb)
++{
++	return atomic_notifier_chain_register(&br_ap_chain, nb);
++}
++EXPORT_SYMBOL_GPL(br_ap_register_notifier);
++
++void br_ap_unregister_notifier(struct notifier_block *nb)
++{
++	atomic_notifier_chain_unregister(&br_ap_chain, nb);
++}
++EXPORT_SYMBOL_GPL(br_ap_unregister_notifier);
++
++static void br_ap_notify(struct net_device *br, const unsigned char *addr)
++{
++	struct br_ap_change change = { .br = br, .addr = addr };
++
++	atomic_notifier_call_chain(&br_ap_chain, 0, &change);
++}
++
++void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr)
++{
++	atomic_inc(&br->ap_path_changes);
++	smp_mb__after_atomic();
++	br_ap_notify(br->dev, addr);
++}
++
++void br_ap_change_end(struct net_bridge *br)
++{
++	smp_mb__before_atomic();
++	atomic_dec(&br->ap_path_changes);
++}
++
++/* Called under RCU across the publication of a new packet-policy hook.
++ * Global gate avoids iterating a mutable bridge list to balance increments.
++ */
++void br_ap_filter_change(struct net *net, bool begin)
++{
++	struct net_device *dev;
++
++	if (!begin) {
++		smp_mb__before_atomic();
++		atomic_dec(&br_ap_filter_changes);
++		return;
++	}
++	atomic_inc(&br_ap_filter_changes);
++	smp_mb__after_atomic();
++	for_each_netdev_rcu(net, dev)
++		if (netif_is_bridge_master(dev))
++			br_ap_notify(dev, NULL);
++}
++
++bool br_ap_bridge_eligible_rcu(const struct net_device *dev)
++{
++	struct net_device *other;
++	struct net_bridge *br;
++	struct net *net;
++
++	if (!IS_ENABLED(CONFIG_NF_FLOW_TABLE) || !dev ||
++	    !netif_is_bridge_master(dev) || !netif_running(dev) ||
++	    !net_eq(dev_net(dev), &init_net))
++		return false;
++	br = netdev_priv(dev);
++	net = dev_net(dev);
++	if (atomic_read_acquire(&br->ap_path_changes) ||
++	    atomic_read_acquire(&br_ap_filter_changes) ||
++	    READ_ONCE(br->stp_enabled) != BR_NO_STP ||
++	    br_opt_get(br, BROPT_VLAN_ENABLED) || br_opt_get(br, BROPT_MST_ENABLED) ||
++	    br_opt_get(br, BROPT_MRP_ENABLED) || br_opt_get(br, BROPT_CFM_ENABLED) ||
++	    br_opt_get(br, BROPT_NF_CALL_IPTABLES) ||
++	    br_opt_get(br, BROPT_NF_CALL_IP6TABLES) ||
++	    br_opt_get(br, BROPT_NF_CALL_ARPTABLES))
++		return false;
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	for (unsigned int i = 0; i < ARRAY_SIZE(net->nf.hooks_bridge); i++)
++		if (rcu_access_pointer(net->nf.hooks_bridge[i]))
++			return false;
++#endif
++	for_each_netdev_rcu(net, other) {
++		if ((other != dev && netif_is_bridge_master(other)) || is_vlan_dev(other))
++			return false;
++#ifdef CONFIG_NETFILTER_INGRESS
++		if (rcu_access_pointer(other->nf_hooks_ingress))
++			return false;
++#endif
++#ifdef CONFIG_NETFILTER_EGRESS
++		if (rcu_access_pointer(other->nf_hooks_egress))
++			return false;
++#endif
++	}
++	return true;
++}
++EXPORT_SYMBOL_GPL(br_ap_bridge_eligible_rcu);
++
++static bool br_ap_endpoint_rcu(struct net_bridge *br, const struct net_device *dev,
++			       const unsigned char *addr)
++{
++	const unsigned long incompatible = BR_HAIRPIN_MODE | BR_PROXYARP |
++		BR_PROXYARP_WIFI | BR_VLAN_TUNNEL | BR_NEIGH_SUPPRESS | BR_ISOLATED |
++		BR_MRP_AWARE | BR_PORT_LOCKED | BR_PORT_MAB | BR_NEIGH_VLAN_SUPPRESS;
++	const struct net_bridge_fdb_entry *f;
++	struct net_bridge_port *p;
++
++	p = br_port_get_check_rcu(dev);
++	if (!p || p->br != br || !netif_running(dev) || !netif_carrier_ok(dev) ||
++	    READ_ONCE(p->state) != BR_STATE_FORWARDING ||
++	    (READ_ONCE(p->flags) & (incompatible | BR_LEARNING)) != BR_LEARNING ||
++	    rcu_access_pointer(p->backup_port) || READ_ONCE(p->backup_redirected_cnt))
++		return false;
++	f = br_fdb_find_rcu(br, addr, 0);
++	return f && READ_ONCE(f->dst) == p && !test_bit(BR_FDB_LOCAL, &f->flags) &&
++	       !test_bit(BR_FDB_LOCKED, &f->flags) && !has_expired(br, f);
++}
++
++bool br_ap_pair_eligible_rcu(const struct net_device *dev,
++			     const struct net_device *in, const struct net_device *out,
++			     const unsigned char *src, const unsigned char *dst)
++{
++	struct net_bridge *br;
++
++	if (!br_ap_bridge_eligible_rcu(dev) || !in || !out || in == out ||
++	    !src || !dst || !is_valid_ether_addr(src) || !is_valid_ether_addr(dst) ||
++	    ether_addr_equal(src, dst) || !!in->ieee80211_ptr == !!out->ieee80211_ptr)
++		return false;
++	br = netdev_priv(dev);
++	return br_ap_endpoint_rcu(br, in, src) && br_ap_endpoint_rcu(br, out, dst);
++}
++EXPORT_SYMBOL_GPL(br_ap_pair_eligible_rcu);
++
+ /* When a static FDB entry is added, the mac address from the entry is
+  * added to the bridge private HW address list and all required ports
+  * are then updated with the new information.
+@@ -315,6 +452,7 @@ static void fdb_del_hw_addr(struct net_bridge *br, const unsigned char *addr)
+ static void fdb_delete(struct net_bridge *br, struct net_bridge_fdb_entry *f,
+ 		       bool swdev_notify)
+ {
++	br_ap_change_begin(br, f->key.addr.addr);
+ 	trace_fdb_delete(br, f);
+ 
+ 	if (test_bit(BR_FDB_STATIC, &f->flags))
+@@ -327,6 +465,7 @@ static void fdb_delete(struct net_bridge *br, struct net_bridge_fdb_entry *f,
+ 		atomic_dec(&br->fdb_n_learned);
+ 	fdb_notify(br, f, RTM_DELNEIGH, swdev_notify);
+ 	kfree_rcu(f, rcu);
++	br_ap_change_end(br);
+ }
+ 
+ /* Delete a local entry if no other port had the same address.
+@@ -1027,6 +1166,7 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 			/* fastpath: update of existing entry */
+ 			if (unlikely(source != READ_ONCE(fdb->dst) &&
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
++				br_ap_change_begin(br, addr);
+ 				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
+ 				WRITE_ONCE(fdb->dst, source);
+ 				fdb_modified = true;
+@@ -1040,6 +1180,7 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 				 */
+ 				if (unlikely(test_bit(BR_FDB_LOCKED, &fdb->flags)))
+ 					clear_bit(BR_FDB_LOCKED, &fdb->flags);
++				br_ap_change_end(br);
+ 			}
+ 
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
+@@ -1208,20 +1349,19 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 	}
+ 
+ 	fdb = br_fdb_find(br, addr, vid);
++	if ((!fdb && !(flags & NLM_F_CREATE)) || (fdb && flags & NLM_F_EXCL))
++		return fdb ? -EEXIST : -ENOENT;
++	br_ap_change_begin(br, addr);
+ 	if (fdb == NULL) {
+-		if (!(flags & NLM_F_CREATE))
+-			return -ENOENT;
+-
+ 		fdb = fdb_create(br, source, addr, vid,
+ 				 BIT(BR_FDB_ADDED_BY_USER));
+-		if (!fdb)
++		if (!fdb) {
++			br_ap_change_end(br);
+ 			return -ENOMEM;
++		}
+ 
+ 		modified = true;
+ 	} else {
+-		if (flags & NLM_F_EXCL)
+-			return -EEXIST;
+-
+ 		if (READ_ONCE(fdb->dst) != source) {
+ 			WRITE_ONCE(fdb->dst, source);
+ 			modified = true;
+@@ -1268,6 +1408,7 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 		fdb_notify(br, fdb, RTM_NEWNEIGH, true);
+ 	}
+ 
++	br_ap_change_end(br);
+ 	return 0;
+ }
+ 
+@@ -1538,7 +1679,7 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 			      bool swdev_notify)
+ {
+ 	struct net_bridge_fdb_entry *fdb;
+-	bool modified = false;
++	bool modified = false, moved, path_change;
+ 	int err = 0;
+ 
+ 	trace_br_fdb_external_learn_add(br, p, addr, vid);
+@@ -1575,9 +1716,16 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 			goto err_unlock;
+ 		}
+ 
++		moved = READ_ONCE(fdb->dst) != p;
++		path_change = moved ||
++			locked != test_bit(BR_FDB_LOCKED, &fdb->flags) ||
++			(!p && !test_bit(BR_FDB_LOCAL, &fdb->flags));
++
++		if (path_change)
++			br_ap_change_begin(br, addr);
+ 		WRITE_ONCE(fdb->updated, jiffies);
+ 
+-		if (READ_ONCE(fdb->dst) != p) {
++		if (moved) {
+ 			WRITE_ONCE(fdb->dst, p);
+ 			modified = true;
+ 		}
+@@ -1606,6 +1754,8 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 
+ 		if (modified)
+ 			fdb_notify(br, fdb, RTM_NEWNEIGH, swdev_notify);
++		if (path_change)
++			br_ap_change_end(br);
+ 	}
+ 
+ err_unlock:
+diff --git a/net/bridge/br_if.c b/net/bridge/br_if.c
+index 63d9e28..e6f3a3e 100644
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -199,6 +199,7 @@ int nbp_backup_change(struct net_bridge_port *p,
+ 	if (old_backup == backup_p)
+ 		return 0;
+ 
++	br_ap_change_begin(p->br, NULL);
+ 	/* if the backup link is already set, clear it */
+ 	if (old_backup)
+ 		old_backup->backup_redirected_cnt--;
+@@ -206,6 +207,7 @@ int nbp_backup_change(struct net_bridge_port *p,
+ 	if (backup_p)
+ 		backup_p->backup_redirected_cnt++;
+ 	rcu_assign_pointer(p->backup_port, backup_p);
++	br_ap_change_end(p->br);
+ 
+ 	return 0;
+ }
+diff --git a/net/bridge/br_mrp.c b/net/bridge/br_mrp.c
+index 3613095..730db4e 100644
+--- a/net/bridge/br_mrp.c
++++ b/net/bridge/br_mrp.c
+@@ -511,6 +511,7 @@ int br_mrp_add(struct net_bridge *br, struct br_mrp_instance *instance)
+ 	if (!mrp)
+ 		return -ENOMEM;
+ 
++	br_ap_change_begin(br, NULL);
+ 	mrp->ring_id = instance->ring_id;
+ 	mrp->prio = instance->prio;
+ 
+@@ -539,11 +540,12 @@ int br_mrp_add(struct net_bridge *br, struct br_mrp_instance *instance)
+ 	if (err)
+ 		goto delete_mrp;
+ 
++	br_ap_change_end(br);
+ 	return 0;
+ 
+ delete_mrp:
+ 	br_mrp_del_impl(br, mrp);
+-
++	br_ap_change_end(br);
+ 	return err;
+ }
+ 
+diff --git a/net/bridge/br_netlink.c b/net/bridge/br_netlink.c
+index c81e709..ef68428 100644
+--- a/net/bridge/br_netlink.c
++++ b/net/bridge/br_netlink.c
+@@ -943,7 +943,7 @@ static void br_set_port_flag(struct net_bridge_port *p, struct nlattr *tb[],
+ }
+ 
+ /* Process bridge protocol info on port */
+-static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
++static int __br_setport(struct net_bridge_port *p, struct nlattr *tb[],
+ 		      struct netlink_ext_ack *extack)
+ {
+ 	unsigned long old_flags, changed_mask;
+@@ -1091,6 +1091,17 @@ static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
+ 	return 0;
+ }
+ 
++static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
++		      struct netlink_ext_ack *extack)
++{
++	int err;
++
++	br_ap_change_begin(p->br, NULL);
++	err = __br_setport(p, tb, extack);
++	br_ap_change_end(p->br);
++	return err;
++}
++
+ /* Change state and parameters on port. */
+ int br_setlink(struct net_device *dev, struct nlmsghdr *nlh, u16 flags,
+ 	       struct netlink_ext_ack *extack)
+diff --git a/net/bridge/br_nf_utils.c b/net/bridge/br_nf_utils.c
+index 7de4cc6..2f877ae 100644
+--- a/net/bridge/br_nf_utils.c
++++ b/net/bridge/br_nf_utils.c
+@@ -24,6 +24,7 @@ static bool nf_br_fdb_valid_dst(const struct net_device *dev,
+ }
+ 
+ static const struct nf_br_utils nf_br_utils = {
++	.ap_change	= br_ap_filter_change,
+ 	.fdb_valid_dst	= nf_br_fdb_valid_dst,
+ };
+ 
+@@ -35,4 +36,5 @@ void br_nf_utils_init(void)
+ void br_nf_utils_fini(void)
+ {
+ 	RCU_INIT_POINTER(nf_br_utils_hook, NULL);
++	synchronize_rcu();
+ }
+diff --git a/net/bridge/br_private.h b/net/bridge/br_private.h
+index 9ad0ee7..e24b6b3 100644
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -496,6 +496,7 @@ enum net_bridge_opts {
+ };
+ 
+ struct net_bridge {
++	atomic_t			ap_path_changes;
+ 	spinlock_t			lock;
+ 	spinlock_t			hash_lock;
+ 	struct net_device		*dev;
+@@ -774,6 +775,9 @@ int br_boolopt_multi_toggle(struct net_bridge *br,
+ void br_boolopt_multi_get(const struct net_bridge *br,
+ 			  struct br_boolopt_multi *bm);
+ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on);
++void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr);
++void br_ap_change_end(struct net_bridge *br);
++void br_ap_filter_change(struct net *net, bool begin);
+ 
+ #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
+ static inline void br_tc_skb_miss_set(struct sk_buff *skb, bool miss)
+diff --git a/net/bridge/br_stp.c b/net/bridge/br_stp.c
+index be872a1..ac2c6bb 100644
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -42,7 +42,11 @@ void br_set_state(struct net_bridge_port *p, unsigned int state)
+ 	if (test_bit(BR_MRP_AWARE_BIT, &p->flags))
+ 		return;
+ 
+-	p->state = state;
++	if (READ_ONCE(p->state) != state) {
++		br_ap_change_begin(p->br, NULL);
++		WRITE_ONCE(p->state, state);
++		br_ap_change_end(p->br);
++	}
+ 	if (br_opt_get(p->br, BROPT_MST_ENABLED)) {
+ 		err = br_mst_set_state(p, 0, state, NULL);
+ 		if (err)
+diff --git a/net/bridge/br_stp_if.c b/net/bridge/br_stp_if.c
+index c20a41b..885794e 100644
+--- a/net/bridge/br_stp_if.c
++++ b/net/bridge/br_stp_if.c
+@@ -208,8 +208,11 @@ int br_stp_set_enabled(struct net_bridge *br, unsigned long val,
+ 	}
+ 
+ 	if (val) {
+-		if (br->stp_enabled == BR_NO_STP)
++		if (br->stp_enabled == BR_NO_STP) {
++			br_ap_change_begin(br, NULL);
+ 			br_stp_start(br);
++			br_ap_change_end(br);
++		}
+ 	} else {
+ 		if (br->stp_enabled != BR_NO_STP)
+ 			br_stp_stop(br);
+diff --git a/net/bridge/br_sysfs_if.c b/net/bridge/br_sysfs_if.c
+index 41cc822..1cc002a 100644
+--- a/net/bridge/br_sysfs_if.c
++++ b/net/bridge/br_sysfs_if.c
+@@ -69,14 +69,17 @@ static int store_flag(struct net_bridge_port *p, unsigned long v,
+ 		flags &= ~mask;
+ 
+ 	if (flags != p->flags) {
++		br_ap_change_begin(p->br, NULL);
+ 		err = br_switchdev_set_port_flag(p, flags, mask, &extack);
+ 		if (err) {
++			br_ap_change_end(p->br);
+ 			netdev_err(p->dev, "%s\n", extack._msg);
+ 			return err;
+ 		}
+ 
+ 		p->flags = flags;
+ 		br_port_flags_change(p, mask);
++		br_ap_change_end(p->br);
+ 	}
+ 	return 0;
+ }
+diff --git a/net/netfilter/core.c b/net/netfilter/core.c
+index bdee564..2175426 100644
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -441,9 +441,20 @@ static int __nf_register_net_hook(struct net *net, int pf,
+ 	new_hooks = nf_hook_entries_grow(p, reg);
+ 
+ 	if (!IS_ERR(new_hooks)) {
++		const struct nf_br_utils *br = NULL;
++
+ 		hooks_validate(new_hooks);
++		rcu_read_lock();
++		if (pf == NFPROTO_BRIDGE || pf == NFPROTO_NETDEV ||
++		    (pf == NFPROTO_INET && reg->hooknum == NF_INET_INGRESS))
++			br = rcu_dereference(nf_br_utils_hook);
++		if (br)
++			br->ap_change(net, true);
+ 		rcu_assign_pointer(*pp, new_hooks);
+ 		bump_hook_base_seq(net);
++		if (br)
++			br->ap_change(net, false);
++		rcu_read_unlock();
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
