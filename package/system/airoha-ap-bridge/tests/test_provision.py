@@ -42,7 +42,7 @@ if cmd=="tc-full":
 elif cmd=="uci":
  key=a[-1].split(".")[-1]
  if key in ['flow_offloading','flow_offloading_hw']: print(s.get(key,'0'))
- else: print(dict(enabled=s.get("enabled","1"),bridge=br,wired_port=wd,wired_mac=wm,wifi_port=wl,wifi_mac=am,family=s.get("family","both"))[key])
+ else: print(dict(enabled=s.get("enabled","1"),bridge=br,wired_port=wd,wired_mac=wm,wifi_port=wl,wifi_mac=am,family=s.get("family","both"),direction=s.get("direction","both"))[key])
 elif cmd=="ubus": out({"radio1":{"interfaces":[{"ifname":wl,"config":{"mode":"ap","encryption":"sae","isolate":s.get("isolate",False)}}]}})
 elif cmd=="nft":
  if s.get("nftfail"): die(2)
@@ -87,10 +87,16 @@ class Provision(unittest.TestCase):
   p=subprocess.run([os.environ.get("AAB_TEST_SHELL","sh"),str(self.script),cmd],env=self.env,text=True,capture_output=True)
   self.assertEqual(p.returncode==0,ok,(cmd,p.stdout,p.stderr));return p.stdout
  def test_both_families_register_and_revoke(self):
-  self.run_cli('check');self.assertIn("Registered both",self.run_cli('start'))
+  self.run_cli('check');self.assertIn("Registered the requested",self.run_cli('start'))
   self.assertEqual(self.mode.read_text().strip(),BR);self.assertEqual(self.run_cli('status').count('in_hw'),4)
   self.run_cli('stop');self.assertEqual(self.mode.read_text().strip(),'off')
   self.assertFalse(any(self.sim()['flt'].values()));self.run_cli('stop')
+ def test_one_way_wpa_session_does_not_install_wlan_filter(self):
+  self.setsim(direction="lan-to-wifi",family="both",faildev=WL)
+  self.run_cli('start');f=self.sim()['flt']
+  self.assertNotIn(WL+":ingress",f);self.assertEqual(len([x for x in f[WD+":ingress"] if "options" in x]),2)
+  self.assertNotIn(WL,self.sim()['q']);self.run_cli('stop')
+  self.assertFalse(any(self.sim()['flt'].values()))
  def test_partial_second_direction_rollback(self):
   self.setsim(failpair=[WL,"ipv6"]);self.run_cli('start',False)
   self.assertFalse(any(self.sim()['flt'].values()));self.assertEqual(self.mode.read_text().strip(),'off')

@@ -9,7 +9,7 @@ nftables/conntrack acceleration. It does not configure or flash the router.
 
 An IPv4 and/or IPv6 Ethernet frame from A's MAC to B's MAC on the specified
 ingress port may be redirected directly to the other port. You authorize
-the *entire MAC pair and EtherType*, not one connection, port or application.
+the *entire selected MAC direction and EtherType*, not one connection, port or application.
 DSCP/priority preservation is not promised. This mode is for a trusted,
 untagged, non-routing AP only. It is not appropriate for guests, untrusted or
 spoofable endpoints, client isolation, traffic shaping, VPN gateways, policy
@@ -35,7 +35,12 @@ nft flowtable, masquerade pass-through, or software TC redirect as a workaround.
    even when it isn't acting as the household router.
 3. Edit `/etc/config/airoha_ap_bridge`, section `main`:
    `bridge`, `wired_port`, `wired_mac`, `wifi_port`, `wifi_mac`, and `family`
-   (`ip` = IPv4 only, default; `ipv6`; or `both`). Run:
+   (`ip` = IPv4 only, default; `ipv6`; or `both`). Leave `direction` at
+   `lan-to-wifi` for WPA2/SAE, including MLO. The mt76 receive path needs the
+   host packet-number/replay check, so protected Wi-Fi **uplink stays on the
+   CPU**. Do not remove Wi-Fi security. The optional `direction 'both'`
+   registers reverse permission as well; on protected Wi-Fi it cannot turn that
+   direction into a safe hardware bind. Run:
    ```sh
    airoha-ap-bridge check
    uci set airoha_ap_bridge.main.enabled='1'
@@ -45,7 +50,7 @@ nft flowtable, masquerade pass-through, or software TC redirect as a workaround.
    ```
    The flag authorizes manual start; it does not start anything on reboot.
    A failed preflight prints the reason. If either interface does not support
-   hardware-only flower, the transaction is revoked. Do not retry a DSA port
+   hardware-only flower on a requested ingress, the transaction is revoked. Do not retry a DSA port
    via its CPU/conduit interface or remove `skip_sw`. Not every physical port
    that bridges in software is necessarily TC/PPE-capable.
 
@@ -57,7 +62,10 @@ nft flowtable, masquerade pass-through, or software TC redirect as a workaround.
   packets were accelerated. The dynamic source/destination learning and exact
   MAC/EtherType checks can legitimately leave traffic on the CPU.
 - `status` displays the driver's cheap aggregate sysfs statistics and the
-  actual per-direction `tc` results. A rising bind count is evidence of a
+  actual per-direction `tc` results. `owned_lan_to_wifi` and
+  `owned_wifi_to_lan` count currently owned hardware slots, not packets;
+  `wifi_rx_unattested` counts native hints declined for lack of receive
+  attestation. On WPA2/SAE, uplink remains on the CPU. A rising bind count is evidence of a
   bind, not a byte/packet counter. Test *both directions*, separately, with
   direct wired and Wi-Fi stations. Compare payload, source/destination MACs
   and TTL/hop limit against software baseline; also compare actual hit/traffic
