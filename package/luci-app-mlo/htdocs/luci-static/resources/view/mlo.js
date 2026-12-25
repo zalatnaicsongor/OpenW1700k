@@ -65,6 +65,25 @@ function radioLabel(radio) {
 	return bits.join(' | ');
 }
 
+// Prefer the higher-band pair on tri-band devices. Keep a deterministic
+// fallback for other layouts and don't preselect disabled radios.
+function quickAddRadios(radios) {
+	let enabled = radios.filter(r => String(r.disabled) != '1');
+	let selected = [];
+
+	for (let band of [ '5g', '6g', '2g' ]) {
+		let radio = enabled.find(r => r.band == band);
+		if (radio)
+			selected.push(radio);
+	}
+
+	for (let radio of enabled)
+		if (!selected.includes(radio))
+			selected.push(radio);
+
+	return selected.slice(0, 2).map(r => r['.name']);
+}
+
 function radioMap(radios) {
 	let out = {};
 
@@ -231,7 +250,6 @@ function collectSummary(runtime, radios) {
 		mloIfaces: 0,
 		enabledIfaces: 0,
 		invalidMlo: 0,
-		activeMlo: 0,
 		customIfname: 0,
 		warnings: []
 	};
@@ -239,7 +257,6 @@ function collectSummary(runtime, radios) {
 	for (let section of sections) {
 		let devices = uniqueValues(section.device);
 		let isMlo = section.mlo == '1';
-		let runtimeInfo = runtime.sections[section['.name']];
 
 		if (section.disabled != '1')
 			summary.enabledIfaces++;
@@ -255,8 +272,6 @@ function collectSummary(runtime, radios) {
 		if (section.ifname)
 			summary.customIfname++;
 
-		if (runtimeInfo && (runtimeInfo.mldDetected || runtimeInfo.ifnames.length))
-			summary.activeMlo++;
 	}
 
 	if (radios.length < 2)
@@ -293,7 +308,7 @@ function renderSummaryBox(runtime, summary, addApMlo, addStaMlo, refreshStatus) 
 		? E('ul', { 'style': 'margin:.75em 0 0 1.2em;' },
 			summary.warnings.map(w => E('li', { 'style': 'margin:.25em 0;' }, w)))
 		: E('div', { 'style': 'margin-top:.75em;color:#2f6f3e;' },
-			_('Runtime detection looks healthy. Auto-generated MLD names appear as <code>ap-mldX</code> or <code>sta-mldX</code>.'));
+			_('Runtime interface names are reported; they do not prove that multiple links have been negotiated with a peer.'));
 
 		return E('div', {
 			'class': 'cbi-section',
@@ -306,7 +321,7 @@ function renderSummaryBox(runtime, summary, addApMlo, addStaMlo, refreshStatus) 
 			renderMetric(_('Configured radios'), String(runtime.radios.length)),
 			renderMetric(_('Wireless interfaces'), String(summary.totalIfaces)),
 			renderMetric(_('MLO-enabled'), String(summary.mloIfaces)),
-			renderMetric(_('Active MLD ifnames'), runtime.activeMldIfnames.length ? runtime.activeMldIfnames.join(', ') : _('none'))
+			renderMetric(_('Reported MLD ifnames'), runtime.activeMldIfnames.length ? runtime.activeMldIfnames.join(', ') : _('none'))
 		]),
 		E('div', {
 			'style': 'display:flex;gap:.5em;flex-wrap:wrap;margin-bottom:.5em;'
@@ -404,10 +419,10 @@ function renderRuntimeCell(section_id, runtime) {
 	}, [
 		E('div', { 'style': 'margin-bottom:.2em;' }, compactChildren([
 			renderBadge(state.up ? _('Active') : _('Present'), state.up ? '#2f6f3e' : '#6c757d'),
-			state.mldDetected ? renderBadge(_('MLD runtime'), '#2d6cdf') : null
+			state.mldDetected ? renderBadge(_('MLD interface hint'), '#2d6cdf') : null
 		])),
 		renderMetaLine(_('ifname'), state.ifnames.length ? state.ifnames.join(', ') : E('em', _('unknown'))),
-		renderMetaLine(_('Runtime radios'), state.radios.join(', ')),
+		renderMetaLine(_('Reported radios'), state.radios.join(', ')),
 		renderMetaLine(_('Stations'), String(state.stations))
 	]);
 }
@@ -451,12 +466,12 @@ return view.extend({
 		};
 
 		quickAdd = function(mode) {
-			let selectedRadios = radios.slice(0, 2).map(r => r['.name']);
+			let selectedRadios = quickAddRadios(radios);
 			let sid;
 			let defaultNetworks = [];
 
 			if (selectedRadios.length < 2) {
-				ui.addNotification(null, E('p', _('At least two configured radios are required before an MLO interface can be created.')));
+				ui.addNotification(null, E('p', _('At least two enabled radios are required before an MLO interface can be created.')));
 				return Promise.resolve();
 			}
 
