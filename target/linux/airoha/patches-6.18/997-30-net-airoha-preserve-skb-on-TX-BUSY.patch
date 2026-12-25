@@ -1,0 +1,121 @@
+Subject: [PATCH] net: airoha: do not mutate skb before NETDEV_TX_BUSY
+
+airoha_get_dsa_tag() strips the MTK tag or rewrites its TPID in the skb,
+and TSO overwrites the TCP checksum field with the MSS. Both currently
+happen before the TX queue capacity check. If the driver returns BUSY,
+the retry sees an already modified skb.
+
+Check the capacity under the queue lock before doing either operation.
+The number of skb fragments does not change when moving the DSA header
+or making the head writable. Propagate a failed DSA skb_cow_head()
+through the existing consuming drop path instead of sending a packet
+with a missing hardware tag.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 3cf8868..beaba1a 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -2659,7 +2659,7 @@ static u16 airoha_dev_select_queue(struct net_device *netdev,
+ 	return queue < netdev->num_tx_queues ? queue : 0;
+ }
+ 
+-static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
++static int airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+ {
+ #if IS_ENABLED(CONFIG_NET_DSA)
+ 	struct ethhdr *ehdr;
+@@ -2673,7 +2673,7 @@ static u32 airoha_get_dsa_tag(struct sk_buff *skb, struct net_device *dev)
+ 		return 0;
+ 
+ 	if (skb_cow_head(skb, 0))
+-		return 0;
++		return -ENOMEM;
+ 
+ 	ehdr = (struct ethhdr *)skb->data;
+ 	tag = be16_to_cpu(ehdr->h_proto);
+@@ -2741,46 +2741,20 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 				   struct net_device *netdev)
+ {
+ 	struct airoha_gdm_dev *dev = netdev_priv(netdev);
+-	u32 nr_frags, tag, msg0, msg1, len;
++	u32 nr_frags, msg0, msg1, len;
+ 	struct airoha_queue_entry *e;
+ 	struct airoha_qdma *qdma;
+ 	struct netdev_queue *txq;
+ 	struct airoha_queue *q;
+ 	LIST_HEAD(tx_list);
+ 	dma_addr_t addr;
+-	int i = 0, qid;
++	int i = 0, qid, tag;
+ 	u16 index;
+ 	u8 fport;
+ 
+ 	rcu_read_lock();
+ 	qdma = rcu_dereference(dev->qdma);
+ 	qid = airoha_qdma_get_txq(qdma, skb_get_queue_mapping(skb));
+-	tag = airoha_get_dsa_tag(skb, netdev);
+-
+-	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
+-			  qid / AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
+-			  qid % AIROHA_NUM_QOS_QUEUES) |
+-	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
+-	if (skb->ip_summed == CHECKSUM_PARTIAL)
+-		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
+-			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
+-			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
+-
+-	/* TSO: fill MSS info in tcp checksum field */
+-	if (skb_is_gso(skb)) {
+-		if (skb_cow_head(skb, 0))
+-			goto error;
+-
+-		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
+-						 SKB_GSO_TCPV6)) {
+-			__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
+-
+-			tcp_hdr(skb)->check = (__force __sum16)csum;
+-			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
+-		}
+-	}
+-
+ 	fport = airoha_get_fe_port(dev);
+ 	msg1 = FIELD_PREP(QDMA_ETH_TXMSG_NBOQ_MASK, dev->nbq) |
+ 	       FIELD_PREP(QDMA_ETH_TXMSG_FPORT_MASK, fport) |
+@@ -2808,6 +2782,35 @@ static netdev_tx_t airoha_dev_xmit(struct sk_buff *skb,
+ 		return NETDEV_TX_BUSY;
+ 	}
+ 
++	/* NETDEV_TX_BUSY must leave the skb unchanged for the retry. */
++	tag = airoha_get_dsa_tag(skb, netdev);
++	if (tag < 0)
++		goto error_unlock;
++
++	msg0 = FIELD_PREP(QDMA_ETH_TXMSG_CHAN_MASK,
++			  qid / AIROHA_NUM_QOS_QUEUES) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_QUEUE_MASK,
++			  qid % AIROHA_NUM_QOS_QUEUES) |
++	       FIELD_PREP(QDMA_ETH_TXMSG_SP_TAG_MASK, tag);
++	if (skb->ip_summed == CHECKSUM_PARTIAL)
++		msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TCO_MASK, 1) |
++			FIELD_PREP(QDMA_ETH_TXMSG_UCO_MASK, 1) |
++			FIELD_PREP(QDMA_ETH_TXMSG_ICO_MASK, 1);
++
++	/* TSO: fill MSS info in tcp checksum field */
++	if (skb_is_gso(skb)) {
++		if (skb_cow_head(skb, 0))
++			goto error_unlock;
++
++		if (skb_shinfo(skb)->gso_type & (SKB_GSO_TCPV4 |
++						 SKB_GSO_TCPV6)) {
++			__be16 csum = cpu_to_be16(skb_shinfo(skb)->gso_size);
++
++			tcp_hdr(skb)->check = (__force __sum16)csum;
++			msg0 |= FIELD_PREP(QDMA_ETH_TXMSG_TSO_MASK, 1);
++		}
++	}
++
+ 	e = list_first_entry(&q->tx_list, struct airoha_queue_entry,
+ 			     list);
+ 	len = skb_headlen(skb);
