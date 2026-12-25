@@ -4,6 +4,15 @@
 
 . /lib/functions.sh
 
+ppe_snapshot_file() { /usr/libexec/airoha-ppe-snapshot get 2>/dev/null || echo /dev/null; }
+ppe_snapshot_age() {
+	if [ -f "$1" ]; then
+		/usr/libexec/airoha-ppe-snapshot age 2>/dev/null || echo -1
+	else
+		echo -1
+	fi
+}
+
 get_status() {
 	# === NPU Status ===
 	local npu_fw="/lib/firmware/airoha/en7581_MT7996_npu_rv32.bin"
@@ -32,8 +41,10 @@ get_status() {
 
 	local npu_cores=$(grep -c "airoha-npu-wdt" /proc/interrupts 2>/dev/null || echo 0)
 
-	local offload_bound=$(cat /sys/kernel/debug/ppe/bind 2>/dev/null | grep -c "^[0-9a-fA-F]")
-	local offload_total=$(cat /sys/kernel/debug/ppe/entries 2>/dev/null | grep -c "^[0-9a-fA-F]")
+	local snapshot=$(ppe_snapshot_file)
+	local snapshot_age=$(ppe_snapshot_age "$snapshot")
+	local offload_bound=$(awk '/^[0-9a-fA-F]+ BND / {n++} END {print n+0}' "$snapshot")
+	local offload_total=$(awk '/^[0-9a-fA-F]+ / {n++} END {print n+0}' "$snapshot")
 
 	local mem_info=$(dmesg | grep "reserved mem.*npu" | head -4)
 	local regions="[]"
@@ -101,14 +112,15 @@ get_status() {
 		cpu_count=$(ls -d /sys/devices/system/cpu/cpu[0-9]* 2>/dev/null | wc -l)
 	fi
 
-	printf '{"npu_version":"%s","npu_loaded":%s,"npu_device":"%s","npu_clock":%d,"npu_cores":%d,"offload_bound":%d,"offload_total":%d,"memory_regions":%s,"cpu_cur_freq":%d,"cpu_hw_freq":%d,"cpu_governor":"%s","cpu_avail_governors":"%s","cpu_min_freq":%d,"cpu_max_freq":%d,"cpu_avail_freqs":"%s","cpu_count":%d,"pll_freq_mhz":%d}' \
-		"${npu_ver:-Unknown}" "$npu_loaded" "${npu_device:-}" "${npu_clock:-0}" "${npu_cores:-0}" "${offload_bound:-0}" "${offload_total:-0}" "$regions" \
+	printf '{"npu_version":"%s","npu_loaded":%s,"npu_device":"%s","npu_clock":%d,"npu_cores":%d,"offload_bound":%d,"offload_total":%d,"ppe_snapshot_age":%d,"memory_regions":%s,"cpu_cur_freq":%d,"cpu_hw_freq":%d,"cpu_governor":"%s","cpu_avail_governors":"%s","cpu_min_freq":%d,"cpu_max_freq":%d,"cpu_avail_freqs":"%s","cpu_count":%d,"pll_freq_mhz":%d}' \
+		"${npu_ver:-Unknown}" "$npu_loaded" "${npu_device:-}" "${npu_clock:-0}" "${npu_cores:-0}" "${offload_bound:-0}" "${offload_total:-0}" "${snapshot_age:--1}" "$regions" \
 		"${cpu_cur_freq:-0}" "${cpu_hw_freq:-0}" "${cpu_governor:-unknown}" "${cpu_avail_governors:-}" "${cpu_min_freq:-0}" "${cpu_max_freq:-0}" "${cpu_avail_freqs:-}" "${cpu_count:-0}" "${pll_freq:-0}"
 }
 
 get_ppe_entries() {
-	local bind_file="/sys/kernel/debug/ppe/bind"
-	local entries_file="/sys/kernel/debug/ppe/entries"
+	local entries_file=$(ppe_snapshot_file)
+	local bind_file="$entries_file"
+	local snapshot_age=$(ppe_snapshot_age "$entries_file")
 
 	# Parse a PPE file into JSON entries array (awk function reused for both files)
 	parse_ppe() {
@@ -142,23 +154,7 @@ get_ppe_entries() {
 	local bnd_json unb_json
 
 	if [ -f "$bind_file" ]; then
-		local _bnd_parsed=$(parse_ppe "$bind_file" "" 25)
-
-		# The bind file may be a plain-text count ("946\n" or "946" no newline)
-		# OR a line-per-entry table. Try both and take the larger value.
-		# Only override parse_ppe's total when we have something bigger.
-		local _cnt_direct=$(tr -d '[:space:]' < "$bind_file" 2>/dev/null)
-		case "$_cnt_direct" in ''|*[!0-9]*) _cnt_direct=0 ;; esac
-		local _cnt_wc=$(wc -l < "$bind_file" 2>/dev/null | tr -d '[:space:]')
-		case "$_cnt_wc" in ''|*[!0-9]*) _cnt_wc=0 ;; esac
-		local _bnd_total=$(( _cnt_direct > _cnt_wc ? _cnt_direct : _cnt_wc ))
-
-		if [ "$_bnd_total" -gt 0 ] 2>/dev/null; then
-			bnd_json=$(printf '%s' "$_bnd_parsed" | sed 's/^{"total":[0-9]*/{"total":'"$_bnd_total"'/')
-		else
-			# Both external methods gave 0 — trust parse_ppe's own count
-			bnd_json="$_bnd_parsed"
-		fi
+		bnd_json=$(parse_ppe "$bind_file" "BND" 25)
 	else
 		bnd_json='{"total":0,"ipv4":0,"ipv6":0,"entries":[]}'
 	fi
@@ -342,7 +338,7 @@ ${mmac}"
 	fi
 	bnd_json=$(printf '%s' "$bnd_json" | sed 's/}$/,"client_bnd":'"$client_bnd"'}/')
 
-	printf '{"bnd":%s,"unb":%s}' "$bnd_json" "$unb_json"
+	printf '{"bnd":%s,"unb":%s,"snapshot_age":%d}' "$bnd_json" "$unb_json" "${snapshot_age:--1}"
 }
 
 get_token_info() {
@@ -997,8 +993,11 @@ ${d}" ;;
 	a0=$(_airsum "$dump0"); a1=$(_airsum "$dump1"); a2=$(_airsum "$dump2")
 	# Per-band BND count (gates auto-calibration to non-offloaded bands). Reuse client
 	# MACs from the dumps + the bind table (same match as getPpeEntries).
-	local bn0=0 bn1=0 bn2=0
-	if [ -f /sys/kernel/debug/ppe/bind ]; then
+	# A missing/stale snapshot cannot establish a non-offloaded band.
+	local bn0=1 bn1=1 bn2=1
+	local ppe_snapshot=$(ppe_snapshot_file)
+	local ppe_age=$(ppe_snapshot_age "$ppe_snapshot")
+	if [ -f "$ppe_snapshot" ] && [ "$ppe_age" -ge 0 ] && [ "$ppe_age" -lt 5 ]; then
 		local pm0 pm1 pm2 _bn
 		pm0=$(printf '%s\n' "$dump0" | awk '/^Station/{print $2}' | tr '\n' '|' | sed 's/|$//')
 		pm1=$(printf '%s\n' "$dump1" | awk '/^Station/{print $2}' | tr '\n' '|' | sed 's/|$//')
@@ -1006,7 +1005,7 @@ ${d}" ;;
 		_bn=$(awk -v m0="$pm0" -v m1="$pm1" -v m2="$pm2" '
 			function has(macs, eth,   n,arr,i,low){ if(macs=="")return 0; low=tolower(eth); n=split(macs,arr,"|"); for(i=1;i<=n;i++) if(arr[i]!=""&&index(low,tolower(arr[i]))>0)return 1; return 0 }
 			/^[0-9a-fA-F]+ BND /{ eth=""; match($0,/eth=[^ \t]+/); if(RSTART>0)eth=substr($0,RSTART+4,RLENGTH-4); if(has(m0,eth))c0++; if(has(m1,eth))c1++; if(has(m2,eth))c2++ }
-			END{printf "%d %d %d", c0+0,c1+0,c2+0}' /sys/kernel/debug/ppe/bind 2>/dev/null)
+			END{printf "%d %d %d", c0+0,c1+0,c2+0}' "$ppe_snapshot" 2>/dev/null || echo '1 1 1')
 		bn0=$(echo "$_bn"|awk '{print $1}'); bn1=$(echo "$_bn"|awk '{print $2}'); bn2=$(echo "$_bn"|awk '{print $3}')
 	fi
 	local _air
@@ -1147,17 +1146,10 @@ get_npu_bypass() {
 	local hw_offload
 	hw_offload=$(uci get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
 
-	# Read PPE bound entry count directly from debugfs
-	local offload_bound=0
-	local ppe_bind="/sys/kernel/debug/ppe/bind"
-	if [ -r "$ppe_bind" ]; then
-		offload_bound=$(wc -l < "$ppe_bind" 2>/dev/null || echo 0)
-		# Subtract 1 if file has a header line (starts with non-numeric)
-		local first
-		first=$(head -1 "$ppe_bind" 2>/dev/null)
-		case "$first" in [0-9]*) ;; *) offload_bound=$(( offload_bound - 1 )) ;; esac
-		[ "$offload_bound" -lt 0 ] && offload_bound=0
-	fi
+	# Reuse the shared snapshot, not another full hardware scan.
+	local ppe_snapshot=$(ppe_snapshot_file)
+	local ppe_age=$(ppe_snapshot_age "$ppe_snapshot")
+	local offload_bound=$(awk '/^[0-9a-fA-F]+ BND / {n++} END {print n+0}' "$ppe_snapshot")
 
 	# CPU % is sampled by npu-jitter-daemon over a steady ~2s background window
 	# and published in the jitter json, so it reflects real system load and is
@@ -1195,16 +1187,20 @@ get_npu_bypass() {
 	# Determine NPU path status using PPE bound entries as ground truth
 	local npu_active="false"
 	local path="cpu"
-	if [ "$hw_offload" = "1" ] && [ "$offload_bound" -gt 0 ]; then
+	if [ "$hw_offload" = "1" ] && [ "$ppe_age" -ge 0 ] && [ "$ppe_age" -lt 60 ] && [ "$offload_bound" -gt 0 ]; then
 		npu_active="true"
 		path="npu"
 	elif [ "$hw_offload" = "1" ]; then
-		path="npu_idle"
+		if [ "$ppe_age" -ge 0 ] && [ "$ppe_age" -lt 60 ]; then
+			path="npu_idle"
+		else
+			path="unknown"
+		fi
 	fi
 
-	printf '{"hw_offload_enabled":%s,"cpu_pct":%d,"wan_mbps":%d,"offload_bound":%d,"npu_active":%s,"path":"%s"}' \
+	printf '{"hw_offload_enabled":%s,"cpu_pct":%d,"wan_mbps":%d,"offload_bound":%d,"ppe_snapshot_age":%d,"npu_active":%s,"path":"%s"}' \
 		"$([ "$hw_offload" = "1" ] && echo true || echo false)" \
-		"${cpu_pct:-0}" "${wan_mbps:-0}" "${offload_bound:-0}" "$npu_active" "$path"
+		"${cpu_pct:-0}" "${wan_mbps:-0}" "${offload_bound:-0}" "${ppe_age:--1}" "$npu_active" "$path"
 }
 
 get_conflict_alerts() {

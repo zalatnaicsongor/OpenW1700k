@@ -102,7 +102,7 @@ ssh root@router 'chmod +x /usr/libexec/rpcd/luci.airoha_npu && /etc/init.d/rpcd 
 | NPU status | `/sys/bus/platform/drivers/airoha-npu/`, `dmesg` | Yes |
 | CPU frequency | `/sys/devices/system/cpu/cpufreq/policy0/` | Yes |
 | Overclock PLL | `devmem` registers (0x1fa202b4, 0x1fa202b8) | devmem |
-| PPE entries | `/sys/kernel/debug/ppe/{entries,bind}` | Yes |
+| PPE entries | Shared snapshot of `/sys/kernel/debug/ppe/entries` | Yes |
 | WiFi token pool | `/sys/kernel/debug/ieee80211/phy0/mt76/token_info` | Optional |
 | WiFi station stats | `iw dev <iface> station dump` | Optional |
 | Frame Engine (GDM/CDM/PSE) | `devmem` registers (0x1fb50xxx-0x1fb53xxx) | devmem |
@@ -163,3 +163,7 @@ Apache-2.0
 ## Author
 
 Ryan Chen — Created for W1700K router (Airoha AN7581 + MT7996 BE19000)
+
+### PPE snapshot freshness
+
+PPE flow counts and rows are sampled at most once every 60 seconds by a shared snapshot cache. The page labels the age or unavailability; other counters continue to update normally. No dashboard poll reads the separate hardware bind table.

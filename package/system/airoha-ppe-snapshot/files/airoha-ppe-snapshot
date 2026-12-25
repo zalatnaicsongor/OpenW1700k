@@ -1,0 +1,92 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-only
+# Both dashboards share one root-only snapshot of all PPE entries.
+# Debugfs bind is another full table scan, not a cheap bound counter.
+
+CACHE=/tmp/airoha-ppe-snapshot
+PPE_ENTRIES=/sys/kernel/debug/ppe/entries
+TTL=60
+
+umask 077
+
+ensure_cache() {
+	mkdir -m 700 "$CACHE" 2>/dev/null || :
+	[ -d "$CACHE" ] && [ ! -L "$CACHE" ] &&
+		[ "$(stat -c '%u:%a' "$CACHE" 2>/dev/null)" = "0:700" ]
+}
+
+uptime_seconds() {
+	awk '{ print int($1); exit }' /proc/uptime
+}
+
+snapshot_age() {
+	local stamp now
+	if ! [ -f "$CACHE/entries" ]; then
+		echo -1
+		return
+	fi
+	read -r prefix stamp < "$CACHE/entries"
+	case "$stamp" in ''|*[!0-9]*) echo -1; return ;; esac
+	now=$(uptime_seconds)
+	case "$now" in ''|*[!0-9]*) echo -1; return ;; esac
+	if [ "$prefix" != "#snapshot" ] || [ "$now" -lt "$stamp" ]; then
+		echo -1
+	else
+		echo $((now - stamp))
+	fi
+}
+
+refresh_snapshot() (
+	local age now last tmp
+	# Do not make other RPCs wait for a potentially slow hardware dump.
+	flock -n 9 || exit 0
+	age=$(snapshot_age)
+	[ "$age" -ge 0 ] && [ "$age" -lt "$TTL" ] && exit 0
+
+	now=$(uptime_seconds)
+	case "$now" in ''|*[!0-9]*) exit 1 ;; esac
+	last=$(cat "$CACHE/last-attempt" 2>/dev/null) || last=
+	case "$last" in ''|*[!0-9]*) last= ;; esac
+	if [ -n "$last" ] && [ "$now" -ge "$last" ] &&
+	   [ $((now - last)) -lt "$TTL" ]; then
+		exit 0
+	fi
+	# Rate-limit attempts as well as successful refreshes.
+	printf '%s\n' "$now" > "$CACHE/last-attempt" || exit 1
+	[ -r "$PPE_ENTRIES" ] || exit 1
+	command -v timeout >/dev/null 2>&1 || exit 1
+
+	tmp=$(mktemp "$CACHE/.entries.XXXXXX") || exit 1
+	trap 'rm -f -- "$tmp"' EXIT
+	# Never publish a partial read. Limit output size and the userspace
+	# reader's lifetime (an uninterruptible kernel read may take longer).
+	if (
+		ulimit -f 65536 || exit 1
+		printf '#snapshot %s\n' "$now"
+		timeout -s TERM -k 2 10 cat "$PPE_ENTRIES"
+	) > "$tmp" 2>/dev/null; then
+		mv -f -- "$tmp" "$CACHE/entries"
+	fi
+) 9>"$CACHE/lock"
+
+case "$1" in
+	get)
+		if ensure_cache; then
+			age=$(snapshot_age)
+			if [ "$age" -lt 0 ] || [ "$age" -ge "$TTL" ]; then
+				refresh_snapshot || :
+			fi
+			if [ -f "$CACHE/entries" ]; then
+				printf '%s\n' "$CACHE/entries"
+				exit 0
+			fi
+		fi
+		echo /dev/null
+		;;
+	age)
+		if ensure_cache; then snapshot_age; else echo -1; fi
+		;;
+	*)
+		exit 1
+		;;
+esac

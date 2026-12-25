@@ -257,11 +257,11 @@ function renderFeDiagram(fe, ti, st) {
 		E('div', { 'style': 'display:flex;gap:16px;font-size:12px' }, [
 			E('span', {}, [
 				E('span', { 'class': 'soc-muted' }, 'Bound '),
-				E('span', { 'class': 'soc-text', 'style': 'font-weight:bold', 'id': 'fe-ppe-bound' }, (st.offload_bound||0).toString())
+				E('span', { 'class': 'soc-text', 'style': 'font-weight:bold', 'id': 'fe-ppe-bound' }, (st.ppe_snapshot_age >= 0 ? (st.offload_bound||0).toString() : '—'))
 			]),
 			E('span', {}, [
 				E('span', { 'class': 'soc-muted' }, 'Total '),
-				E('span', { 'class': 'soc-text', 'id': 'fe-ppe-total' }, (st.offload_total||0).toString())
+				E('span', { 'class': 'soc-text', 'id': 'fe-ppe-total' }, (st.ppe_snapshot_age >= 0 ? (st.offload_total||0).toString() : '—'))
 			])
 		])
 	]);
@@ -398,6 +398,15 @@ function renderPpeRows(entries) {
 	});
 }
 
+function ppeSnapshotLabel(ppe) {
+	var age = ppe && ppe.snapshot_age;
+	if (typeof age !== 'number' || age < 0)
+		return _('PPE snapshot unavailable; flow counts are not live.');
+	if (age >= 60)
+		return _('PPE snapshot stale (%s seconds old); refresh delayed.').format(age);
+	return _('PPE snapshot age: %s seconds (hardware read at most once per minute).').format(age);
+}
+
 /* ── Main View ── */
 return view.extend({
 	load: function() {
@@ -447,6 +456,7 @@ return view.extend({
 			// PPE Flow Table
 			E('div',{'class':'cbi-section'},[
 				E('h3',{},_('PPE Flow Offload Entries')),
+				E('p',{'id':'ppe-snapshot-label','class':'soc-muted'},ppeSnapshotLabel(ppe)),
 				E('table',{'class':'table','id':'ppe-entries-table'},[
 					E('tr',{'class':'tr cbi-section-table-titles'},[
 						E('th',{'class':'th'},_('Index')), E('th',{'class':'th'},_('State')), E('th',{'class':'th'},_('Type')),
@@ -473,6 +483,7 @@ return view.extend({
 
 				var fc=document.getElementById('fe-container'); if(fc){fc.innerHTML='';fc.appendChild(renderFeDiagram(fe, ti, st));}
 
+				var snapLabel=document.getElementById('ppe-snapshot-label'); if(snapLabel) snapLabel.textContent=ppeSnapshotLabel(ppe);
 				var tb=document.getElementById('ppe-entries-table');
 				if(tb){while(tb.rows.length>1)tb.deleteRow(1);renderPpeRows(entries).forEach(function(r){tb.appendChild(r);});}
 			},this));
