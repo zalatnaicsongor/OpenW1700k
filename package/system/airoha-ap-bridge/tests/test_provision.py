@@ -16,7 +16,7 @@ d=Path(os.environ['FAKE']); s=json.loads((d/'sim').read_text())
 cmd=Path(sys.argv[0]).name; a=sys.argv[1:]
 def out(x): print(json.dumps(x))
 def die(x): sys.exit(x)
-br,wd,wm,wl,am='br-lan','eth1','02:22:33:44:55:66','phy1-ap0','0a:11:22:33:44:55'
+br,wd,wm,wl,am='br-lan',s.get("wd","eth1"),'02:22:33:44:55:66','phy1-ap0','0a:11:22:33:44:55'
 n=a[a.index("dev")+1] if "dev" in a else ""
 if cmd=="tc-full":
  if a[:3]==["-j","qdisc","show"]: out(s["q"].get(n,[{"kind":"noqueue"}]))
@@ -49,10 +49,11 @@ elif cmd=="nft":
  out({"nftables":s.get("nft",[{"metainfo":{}},{"table":{"family":"inet","name":"fw4"}}])})
 elif cmd=="bpftool": out([{"xdp":s.get("xdp",[]),"tc":s.get("tcx",[]),"flow_dissector":[],"netfilter":[]}])
 elif cmd=="iw":
- if a[-1]=="info": print("Interface "+wl+"\n\ttype AP")
+ if a[-1]=="info": print("Interface "+wl+"\n\ttype "+s.get("iftype","AP")+("\n\t4addr: on" if s.get("four") else ""))
  else: print("Station "+am+"\n\tauthorized: "+("no" if s.get("disassoc") else "yes"))
 elif cmd=="bridge":
- out(s.get("fdb",[{"mac":wm,"ifname":wd,"master":br,"state":"","flags":[]},{"mac":am,"ifname":wl,"master":br,"state":"","flags":[]}]))
+ if a == ["-j", "-d", "vlan", "show"]: out(s["vlans"])
+ else: out(s.get("fdb",[{"mac":wm,"ifname":wd,"master":br,"state":"","flags":[]},{"mac":am,"ifname":wl,"master":br,"state":"","flags":[]}]))
 else: die(2)
 (d/'sim').write_text(json.dumps(s))
 '''
@@ -84,7 +85,7 @@ class Provision(unittest.TestCase):
   p=self.d/'sim';s=self.sim() if p.exists() else {};s.update(kwargs);p.write_text(json.dumps(s))
  def sim(self):return json.loads((self.d/'sim').read_text())
  def run_cli(self,cmd,ok=True):
-  p=subprocess.run([os.environ.get("AAB_TEST_SHELL","sh"),str(self.script),cmd],env=self.env,text=True,capture_output=True)
+  p=subprocess.run([os.environ.get("AAB_TEST_SHELL","sh"),str(self.script),*cmd.split()],env=self.env,text=True,capture_output=True)
   self.assertEqual(p.returncode==0,ok,(cmd,p.stdout,p.stderr));return p.stdout
  def test_both_families_register_and_revoke(self):
   self.run_cli('check');self.assertIn("Registered the requested",self.run_cli('start'))
@@ -129,4 +130,45 @@ class Provision(unittest.TestCase):
   self.file(self.d/f"sys/class/net/{BR}/bridge/vlan_filtering",1);self.run_cli('start',False)
  def test_mode_already_owned(self):
   self.file(self.mode,BR);self.run_cli('start',False);self.assertFalse((self.d/'state/session').exists())
+ def vlan_fixture(self):
+  d=self.d; n=d/'sys/class/net'; (n/BR/'brif'/WD).unlink()
+  (n/WD).rename(n/'lan2'); (n/BR/'brif/lan2').symlink_to(n/'lan2')
+  self.file(n/BR/'bridge/vlan_filtering',1); self.file(n/BR/'bridge/vlan_protocol','0x8100')
+  a={'ifname':'lan2','vlans':[{'vlan':10,'vlanEnd':20,'state':'forwarding'}]}
+  b={'ifname':WL,'vlans':[{'vlan':12,'flags':['PVID','Egress Untagged'],'state':'forwarding','neigh_suppress':False}]}
+  f=[{'mac':m,'master':BR,'ifname':n,'vlan':12,'state':'','flags':['master']} for m,n in [(WM,'lan2'),(AM,WL)]]
+  self.setsim(wd='lan2', vlans=[a,b],fdb=f)
+  return a,b,f
+ def test_vlan_snapshot_does_not_arm(self):
+  a,b,f=self.vlan_fixture()
+  # Same MAC on another VID is a different FDB key, not another candidate.
+  self.setsim(fdb=f+[dict(f[0],vlan=13,ifname='lan4')])
+  text=self.run_cli('check-vlan 12'); self.assertIn('No hardware rule installed.',text)
+  self.assertFalse(self.sim()['flt']);self.assertFalse(self.sim()['q'])
+  self.assertEqual(self.mode.read_text().strip(),'off');self.assertFalse((self.d/'state/session').exists())
+  # Neither this command nor a successful snapshot changes ordinary start.
+  self.run_cli('start',False)
+ def test_vlan_snapshot_refuses_ambiguous_endpoints(self):
+  a,b,f=self.vlan_fixture()
+  for override in [
+    {'wd':'br-lan.12'}, {'wd':'lan2.12'}, {'iftype':'AP/VLAN'}, {'four':True},
+    {'disassoc':True}, {'isolate':True}, {'fdb':[dict(f[0],vlan=11),f[1]]},
+    {'fdb':[f[0],dict(f[1],ifname='lan3')]}, {'fdb':f+[dict(f[0],ifname='lan4')]},
+    {'fdb':[dict(f[0],state='stale'),f[1]]}, {'fdb':[dict(f[0],flags=['extern_learn']),f[1]]},
+    {'vlans':[a]}, {'vlans':[dict(a,vlans=[dict(a['vlans'][0],flags=['PVID'])]),b]},
+    {'vlans':[dict(a,vlans=[dict(a['vlans'][0],flags=['Egress Untagged'])]),b]},
+    {'vlans':[a,dict(b,vlans=[dict(b['vlans'][0],flags=['PVID'])])]},
+    {'vlans':[a,dict(b,vlans=b['vlans']+[{'vlan':13}])]},
+    {'vlans':[a,dict(b,vlans=[dict(b['vlans'][0],state='blocking')])]},
+    {'vlans':[a,dict(b,vlans=[dict(b['vlans'][0],neigh_suppress=True)])]},
+    {'vlans':[dict(a,vlans=[dict(a['vlans'][0],vlanEnd='20')]),b]}]:
+   with self.subTest(override=override):
+    (self.d/'sim').unlink();self.setsim(wd='lan2',q={},flt={},vlans=[a,b],fdb=f);self.setsim(**override)
+    self.run_cli('check-vlan 12',False);self.assertEqual(self.mode.read_text().strip(),'off')
+ def test_vlan_snapshot_rejects_noncanonical_vid_and_qinq(self):
+  self.vlan_fixture()
+  for v in ['0','00','01','4095','60000','-1','1.1','2/2','1 2']:
+   self.run_cli('check-vlan '+v,False)
+  self.file(self.d/f'sys/class/net/{BR}/bridge/vlan_protocol','0x88a8')
+  self.run_cli('check-vlan 12',False)
 if __name__=="__main__":unittest.main(verbosity=2)

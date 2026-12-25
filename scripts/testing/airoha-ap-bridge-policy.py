@@ -21,6 +21,16 @@ PRELUDE = r"""
 #include <stdio.h>
 #include <string.h>
 #define CONFIG_NF_FLOW_TABLE 1
+#define CONFIG_CFG80211 0 /* target uses wireless backports, not in-tree cfg80211 */
+#define ETH_P_8021Q 0x8100
+#define VLAN_VID_MASK 0x0fff
+#define BRIDGE_VLAN_INFO_UNTAGGED 4
+#define BR_VLFLAG_NEIGH_SUPPRESS_ENABLED 16
+#define BR_VLFLAG_NEIGH_FORWARD_GRAT_ENABLED 64
+#define static_branch_unlikely(p) (!!*(p))
+#define htons(x) ((unsigned short)__builtin_bswap16(x))
+typedef unsigned short u16;
+static bool br_ap_vlan_watch;
 #define CONFIG_NETFILTER_FAMILY_BRIDGE 1
 #define CONFIG_NETFILTER_INGRESS 1
 #define CONFIG_NETFILTER_EGRESS 1
@@ -35,8 +45,8 @@ PRELUDE = r"""
 #define BR_STATE_FORWARDING 3
 enum { BROPT_VLAN_ENABLED, BROPT_MST_ENABLED, BROPT_MRP_ENABLED,
        BROPT_CFM_ENABLED, BROPT_NF_CALL_IPTABLES, BROPT_NF_CALL_IP6TABLES,
-       BROPT_NF_CALL_ARPTABLES };
-enum { BR_FDB_LOCAL, BR_FDB_LOCKED, BR_FDB_STATIC, BR_FDB_ADDED_BY_EXT_LEARN };
+       BROPT_NF_CALL_ARPTABLES, BROPT_FDB_LOCAL_VLAN_0 };
+enum { BR_FDB_LOCAL, BR_FDB_LOCKED, BR_FDB_STATIC, BR_FDB_ADDED_BY_EXT_LEARN, BR_FDB_ADDED_BY_USER, BR_FDB_STICKY, BR_FDB_DYNAMIC_LEARNED };
 enum { BR_HAIRPIN_MODE=1, BR_PROXYARP=2, BR_PROXYARP_WIFI=4, BR_VLAN_TUNNEL=8,
        BR_NEIGH_SUPPRESS=16, BR_ISOLATED=32, BR_MRP_AWARE=64, BR_PORT_LOCKED=128,
        BR_PORT_MAB=256, BR_NEIGH_VLAN_SUPPRESS=512, BR_LEARNING=1024 };
@@ -48,7 +58,17 @@ typedef int atomic_t;
 #define smp_mb__before_atomic() ((void)0)
 #define smp_mb__after_atomic() ((void)0)
 struct net_bridge;
-struct net_bridge_port { struct net_bridge *br; unsigned long flags; int state;
+struct net_bridge_vlan { u16 vid, flags, priv_flags; int state; bool master, usable;
+                         struct { void *tunnel_dst; } tinfo; };
+struct net_bridge_vlan_group { struct net_bridge_vlan v; u16 pvid, num_vlans; int pvid_state; };
+#define nbp_vlan_group_rcu(p) ((p)->vg)
+#define br_vlan_is_master(v) ((v)->master)
+#define br_vlan_should_use(v) ((v)->usable)
+#define br_vlan_get_state(v) ((v)->state)
+#define br_vlan_get_pvid_state(g) ((g)->pvid_state)
+#define br_get_pvid(g) ((g)->pvid)
+#define br_vlan_find(g,n) ((g)->v.vid==(n)?&(g)->v:NULL)
+struct net_bridge_port { struct net_bridge_vlan_group *vg; struct net_bridge *br; unsigned long flags; int state;
                          void *backup_port; unsigned backup_redirected_cnt; };
 struct net_device { struct net *net; struct net_device *next; struct net_bridge *br;
                     struct net_bridge_port *port; bool master, running, carrier, vlan;
@@ -56,13 +76,14 @@ struct net_device { struct net *net; struct net_device *next; struct net_bridge 
 struct net { struct { void *hooks_bridge[7]; } nf; struct net_device *head; };
 struct net_bridge_fdb_entry { struct net_bridge_port *dst; unsigned long flags, updated; };
 struct net_bridge { struct net_device *dev; atomic_t ap_path_changes; unsigned stp_enabled;
-                    unsigned long options; bool topology_change; unsigned long forward_delay, ageing_time; };
+                    u16 vlan_proto; unsigned long options; bool topology_change; unsigned long forward_delay, ageing_time; };
 static struct net init_net, other_net;
 static struct net_bridge bridge;
 static struct net_device master, eth, wlan, extra;
 static struct net_bridge_port wired, radio;
 static const unsigned char a[6]={2,0,0,0,0,1}, b[6]={2,0,0,0,0,2};
 static struct net_bridge_fdb_entry fa, fb;
+static unsigned short fdb_vid_a,fdb_vid_b;
 static unsigned long jiffies=100;
 #define netif_is_bridge_master(d) ((d)->master)
 #define netif_running(d) ((d)->running)
@@ -81,7 +102,8 @@ static bool is_valid_ether_addr(const unsigned char *p) {
 }
 static struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
         const unsigned char *mac, unsigned vid) {
-    assert(br==&bridge && !vid); return ether_addr_equal(mac,a)?&fa:ether_addr_equal(mac,b)?&fb:NULL;
+    assert(br==&bridge); return ether_addr_equal(mac,a)&&vid==fdb_vid_a?&fa:
+                           ether_addr_equal(mac,b)&&vid==fdb_vid_b?&fb:NULL;
 }
 static atomic_t br_ap_filter_changes;
 static int expect_notify, notifies;
@@ -143,6 +165,49 @@ int main(void) {
     br_ap_filter_change(&init_net,false); assert(!PAIR());
     init_net.nf.hooks_bridge[0]=NULL; assert(PAIR());
     printf("bridged AP policy: both directions, %u isolated negative cases, three nested pre-change callbacks: PASS\n",denied);
+    /* Start a fresh VLAN-aware model. 802.1Q VID 12 enters the direct trunk,
+       which never treats *untagged* traffic as belonging to this VID. */
+    bridge.options=BIT(BROPT_VLAN_ENABLED); bridge.vlan_proto=htons(ETH_P_8021Q);
+    fdb_vid_a=fdb_vid_b=12; fa.flags=fb.flags=BIT(BR_FDB_DYNAMIC_LEARNED);
+    struct net_bridge_vlan_group trunk={.v={.vid=12,.state=3,.usable=true},.pvid=1,.num_vlans=8};
+    struct net_bridge_vlan_group access={.v={.vid=12,.flags=BRIDGE_VLAN_INFO_UNTAGGED,.state=3,.usable=true},
+                                         .pvid=12,.num_vlans=1,.pvid_state=3};
+    wired.vg=&trunk; radio.vg=&access;
+    assert(!br_ap_pair_eligible_rcu(&master,&eth,&wlan,a,b));
+#undef PAIR
+#define VPAIR(n) br_ap_pair_eligible_vlan_rcu(&master,&eth,&wlan,a,b,n)
+#define PAIR() VPAIR(12)
+    assert(!PAIR());  /* No subscribed native VLAN consumer. */
+    br_ap_vlan_watch=true;
+#if CONFIG_BRIDGE_VLAN_FILTERING && CONFIG_CFG80211_HEADERS
+    denied=0;assert(PAIR());
+    assert(!VPAIR(0)&&!VPAIR(4095)&&!VPAIR(13));
+    assert(!br_ap_pair_eligible_vlan_rcu(&master,&wlan,&eth,b,a,12));
+    REJECT_WHILE(fdb_vid_a,0);REJECT_WHILE(fdb_vid_b,13);
+    REJECT_WHILE(wired.vg,NULL);REJECT_WHILE(radio.vg,NULL);REJECT_WHILE(radio.br,NULL);
+    REJECT_WHILE(wired.state,2);REJECT_WHILE(access.v.state,1);REJECT_WHILE(trunk.v.state,0);
+    REJECT_WHILE(access.v.flags,0);REJECT_WHILE(trunk.v.flags,BRIDGE_VLAN_INFO_UNTAGGED);
+    REJECT_WHILE(access.pvid,1);REJECT_WHILE(trunk.pvid,12);REJECT_WHILE(access.num_vlans,2);
+    REJECT_WHILE(access.pvid_state,1);REJECT_WHILE(access.v.tinfo.tunnel_dst,&radio);
+    REJECT_WHILE(trunk.v.priv_flags,BR_VLFLAG_NEIGH_SUPPRESS_ENABLED);
+    REJECT_WHILE(access.v.priv_flags,BR_VLFLAG_NEIGH_FORWARD_GRAT_ENABLED);
+    REJECT_WHILE(access.v.master,true);REJECT_WHILE(trunk.v.usable,false);
+    REJECT_WHILE(eth.vlan,true);REJECT_WHILE(extra.vlan,true);REJECT_WHILE(extra.master,true);
+    REJECT_WHILE(bridge.vlan_proto,htons(0x88a8));REJECT_WHILE(bridge.options,0);
+    REJECT_WHILE(bridge.options,BIT(BROPT_VLAN_ENABLED)|BIT(BROPT_FDB_LOCAL_VLAN_0));
+    REJECT_WHILE(bridge.stp_enabled,1);REJECT_WHILE(bridge.ap_path_changes,1);
+    REJECT_WHILE(br_ap_filter_changes,1);REJECT_WHILE(radio.flags,BR_LEARNING|BR_ISOLATED);
+    REJECT_WHILE(fb.dst,&wired);REJECT_WHILE(fa.updated,70);REJECT_WHILE(fa.flags,0);
+    for(unsigned i=BR_FDB_LOCAL;i<BR_FDB_DYNAMIC_LEARNED;++i)
+        REJECT_WHILE(fa.flags,BIT(BR_FDB_DYNAMIC_LEARNED)|BIT(i));
+    expected_mac=NULL; br_ap_change_begin(&bridge,NULL);assert(!PAIR());
+    expected_mac=a; br_ap_change_begin(&bridge,a);assert(!PAIR());
+    br_ap_change_end(&bridge);assert(!PAIR());br_ap_change_end(&bridge);assert(PAIR());
+    printf("tagged bridge policy: direct trunk/access, %u negative mutations plus invalid VID, direction and notifier gates: PASS\n", denied);
+#else
+    assert(!PAIR());
+    puts("missing bridge VLAN filtering or cfg80211 headers: no VLAN admission: PASS");
+#endif
     return 0;
 }
 """
@@ -164,17 +229,23 @@ def main():
         "void br_ap_change_begin(", "void br_ap_change_end(", "void br_ap_filter_change(",
         # Keep the exported symbol external in the real kernel, but give it
         # internal linkage in our single test TU through the prior declaration.
-        "bool br_ap_bridge_eligible_rcu(", "static bool br_ap_endpoint_rcu(",
+        "static bool br_ap_domain_rcu(", "bool br_ap_bridge_eligible_rcu(", "static bool br_ap_endpoint_rcu(",
         "bool br_ap_pair_eligible_rcu(",
     ]
     with tempfile.TemporaryDirectory() as folder:
         src, exe = Path(folder) / "policy.c", Path(folder) / "policy-test"
-        src.write_text(PRELUDE + "".join(function(fdb, head) for head in helpers) + CASES)
+        tagged = fdb[fdb.index("#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)",
+                               fdb.index("EXPORT_SYMBOL_GPL(br_ap_pair_eligible_rcu)")):
+                     fdb.index("EXPORT_SYMBOL_GPL(br_ap_pair_eligible_vlan_rcu)")]
+        src.write_text(PRELUDE + "".join(function(fdb, head) for head in helpers) + tagged + CASES)
         cc = shlex.split(os.environ.get("CC", "cc"))
         flags = ["-fsanitize=address,undefined"] if args.sanitize else []
-        subprocess.run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror", *flags,
-                            str(src), "-o", str(exe)], check=True)
-        subprocess.run([str(exe)], check=True)
+        for vlan, headers in ((1,1), (0,1), (1,0)):
+            subprocess.run(cc + ["-std=gnu11", "-Wall", "-Wextra", "-Werror",
+                                 "-Wno-unused-parameter", *flags,
+                                 f"-DCONFIG_BRIDGE_VLAN_FILTERING={vlan}", f"-DCONFIG_CFG80211_HEADERS={headers}",
+                                 str(src), "-o", str(exe)], check=True)
+            subprocess.run([str(exe)], check=True)
 
 
 if __name__ == "__main__":

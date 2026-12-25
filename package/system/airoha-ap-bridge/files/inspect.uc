@@ -65,6 +65,50 @@ case 'wifi': {
 	must(found, 'Wi-Fi device not found in netifd runtime configuration');
 	break;
 }
+case 'vlan-ports': {
+	let [rawvid, wired, wifi] = args;
+	let vid = +rawvid;
+	must(array(data) && wired != wifi && vid > 0 && vid < 4095, 'invalid bridge VLAN request');
+	for (let port in [wired, wifi]) {
+		let devs = filter(data, d => d.ifname == port);
+		must(length(devs) == 1 && array(devs[0].vlans), 'missing or duplicated port: ' + port);
+		let rows = devs[0].vlans, hit = null;
+		for (let row in rows) {
+			let lo = row.vlan, hi = row.vlanEnd ?? lo;
+			must(type(lo) == 'int' && type(hi) == 'int' && lo > 0 && hi < 4095 && lo <= hi,
+			     'malformed VLAN/range');
+			if (vid < lo || vid > hi) continue;
+			must(!hit && row.state === 'forwarding', 'duplicate or non-forwarding VLAN membership');
+			let flags = row.flags ?? [];
+			must(array(flags), 'bad VLAN flags');
+			if (port == wired)
+				must(!length(flags), 'trunk must be tagged on selected VID (not PVID)');
+			else
+				must(length(rows) == 1 && lo == hi && length(flags) == 2 &&
+				     index(flags, 'PVID') >= 0 && index(flags, 'Egress Untagged') >= 0,
+				     'BSS needs one exact PVID, egress untagged');
+			for (let key in ['neigh_suppress', 'neigh_forward_grat'])
+				must(row[key] === false || row[key] === 'off' || row[key] == null,
+				     'incompatible neighbour policy on selected VID');
+			hit = row;
+		}
+		must(hit, 'missing VLAN on ' + port);
+	}
+	break;
+}
+case 'vlan-fdb': {
+	let [rawvid, br, wired, wm, wifi, am] = args;
+	must(array(data), 'invalid FDB response');
+	for (let pair in [[wired, wm], [wifi, am]]) {
+		let [port, mac] = pair;
+		let rows = filter(data, f => f.master === br && lc(f.mac ?? '') === mac && f.vlan === +rawvid);
+		must(length(rows) == 1 && rows[0].ifname === port && rows[0].state === '' &&
+		     array(rows[0].flags), 'endpoint not uniquely learned on VID at ' + port);
+		for (let flag in rows[0].flags)
+			must(flag === 'master' || flag === 'offload', 'unsupported FDB flag: ' + flag);
+	}
+	break;
+}
 case 'fdb': {
 	let [br, port, mac] = args;
 	let entries = filter(data ?? [], f => lc(f.mac ?? '') == mac && f.master == br);
