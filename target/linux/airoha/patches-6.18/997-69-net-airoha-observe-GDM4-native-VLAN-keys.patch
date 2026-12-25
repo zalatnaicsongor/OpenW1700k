@@ -1,0 +1,291 @@
+Subject: [PATCH] net: airoha: correlate GDM4 RX with already sampled native VLAN keys
+
+Default-off, root-only observations at the normal rate-hint path. Correlate
+the QDMA ingress source and the actual frame, including hardware VLAN
+metadata, with the already acknowledged native SRAM snapshot. Count and
+exclude DRAM, non-native and unreadable cases. No enable/bind action,
+additional hardware transactions, payload capture or raw MAC logging.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -7,6 +7,7 @@
+ #ifndef AIROHA_ETH_H
+ #define AIROHA_ETH_H
+ 
++#include <linux/siphash.h>
+ #include <linux/debugfs.h>
+ #include <linux/etherdevice.h>
+ #include <linux/iopoll.h>
+@@ -666,7 +667,23 @@
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
+ 
++struct airoha_vlan_sample {
++	u64 seq, pair;
++	u32 hsk;
++	u16 slot, tpid[2], tci[2], inner, in_vlan;
++	u8 sport, depth, metadata, mac_eq;
++};
++
++struct airoha_vlan_probe {
++	struct airoha_vlan_sample row[8];
++	siphash_key_t key;
++	u64 seq, hints, native, other, dram, short_hdr;
++	unsigned long next_sample;
++	bool enabled;
++};
++
+ struct airoha_ppe {
++	struct airoha_vlan_probe vlan_probe;
+ 	struct airoha_ppe_dev dev;
+ 	struct airoha_eth *eth;
+ 
+@@ -823,6 +840,8 @@
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, const u8 *peer);
++void airoha_ppe_check_gdm_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			      u16 hash, u8 sport);
+ int airoha_ppe_setup_tc_block_dev(struct airoha_ppe_dev *dev, void *type_data,
+ 				  struct net_device *in);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1015,8 +1015,8 @@
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     NULL);
++			airoha_ppe_check_gdm_skb(&eth->ppe->dev, q->skb, hash,
++				FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1));
+ 
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -8,6 +8,7 @@
+ #include <linux/if_bridge.h>
+ #include <linux/of.h>
+ #include <linux/ip.h>
++#include <linux/random.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+ #include <linux/platform_device.h>
+@@ -1057,6 +1058,7 @@
+ 
+ #define AIROHA_L2_DUAL_WINDOW	msecs_to_jiffies(10000)
+ 
++#include "airoha_ppe_vlan_probe.h"
+ #include "airoha_ppe_ap_bind.h"
+ 
+ static bool airoha_ppe_foe_l2_claim(struct airoha_ppe *ppe,
+@@ -1118,7 +1120,7 @@
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, const u8 *peer)
++					u32 hash, const u8 *peer, int sport)
+ {
+ 	struct airoha_flow_table_entry *e, *match = NULL;
+ 	struct airoha_foe_bridge br = {};
+@@ -1138,6 +1140,9 @@
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+ 	if (state != AIROHA_FOE_STATE_UNBIND)
+ 		goto unlock;
++
++	if (unlikely(ppe->vlan_probe.enabled))
++		airoha_vlan_probe_sample(ppe, skb, hwe, hash, sport);
+ 
+ 	e = ppe->owners[hash];
+ 	if (e) {
+@@ -2027,8 +2032,8 @@
+ 	return NOTIFY_DONE;
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, const u8 *peer)
++static void airoha_ppe_check_hint(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++				  u16 hash, const u8 *peer, int sport)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+@@ -2044,7 +2049,19 @@
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, peer);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, peer, sport);
++}
++
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			  u16 hash, const u8 *peer)
++{
++	airoha_ppe_check_hint(dev, skb, hash, peer, -1);
++}
++
++void airoha_ppe_check_gdm_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			      u16 hash, u8 sport)
++{
++	airoha_ppe_check_hint(dev, skb, hash, NULL, sport);
+ }
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
+@@ -266,6 +266,7 @@
+ static struct attribute *airoha_ap_attrs[] = {
+ 	&dev_attr_ap_bridge_mode.attr,
+ 	&dev_attr_ap_bridge_stats.attr,
++	&dev_attr_ap_vlan_probe.attr,
+ 	NULL
+ };
+ static const struct attribute_group airoha_ap_group = {
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_ppe_vlan_probe.h
+@@ -0,0 +1,145 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Passive correlation, never a forwarding decision. The QDMA source port and
++ * the learned HSK UNI ID belong to different numbering domains.
++ */
++static bool airoha_vlan_probe_wire(const struct sk_buff *skb,
++				   struct airoha_vlan_sample *s)
++{
++	const struct ethhdr *eh;
++	const unsigned char *p;
++	__be16 proto;
++
++	if (!skb_mac_header_was_set(skb) ||
++	    (unsigned int)skb->mac_header + ETH_HLEN > skb_tail_pointer(skb) - skb->head)
++		return false;
++	eh = eth_hdr(skb);
++	p = (const unsigned char *)(eh + 1);
++	proto = eh->h_proto;
++	if (skb_vlan_tag_present(skb)) {
++		s->metadata = 1;
++		s->tpid[0] = ntohs(skb->vlan_proto);
++		s->tci[0] = skb_vlan_tag_get(skb);
++		s->depth = 1;
++	}
++	while (eth_type_vlan(proto) && s->depth < ARRAY_SIZE(s->tci)) {
++		if (p + VLAN_HLEN > skb_tail_pointer(skb))
++			return false;
++		s->tpid[s->depth] = ntohs(proto);
++		s->tci[s->depth++] = get_unaligned_be16(p);
++		proto = get_unaligned((const __be16 *)(p + 2));
++		p += VLAN_HLEN;
++	}
++	s->inner = ntohs(proto);
++	if (eth_type_vlan(proto))
++		s->depth++; /* 3 means at least three, never an accepted single tag */
++	return true;
++}
++
++static void airoha_vlan_probe_sample(struct airoha_ppe *ppe, struct sk_buff *skb,
++				     const struct airoha_foe_entry *hw,
++				     u16 hash, int sport)
++{
++	struct airoha_vlan_probe *obs = &ppe->vlan_probe;
++	const struct airoha_native_l2 *n;
++	struct airoha_vlan_sample s = {};
++	const struct ethhdr *eh;
++
++	lockdep_assert_held(&ppe_lock);
++	if (sport != HSGMII_LAN_7581_ETH_SRCPORT)
++		return;
++	/* On this SKU the direct external Ethernet RX descriptor is SPORT 0x18,
++	 * not the four-bit UNI port in HSK or the egress PSE port number.
++	 */
++	obs->hints++;
++	if (hash >= airoha_ppe_get_total_sram_num_entries(ppe)) {
++		obs->dram++;
++		return;
++	}
++	/* Only the acknowledged SRAM register snapshot which the caller
++	 * already acquired and copied under ppe_lock. No extra HW transaction
++	 * or access to a hardware-updated DRAM slot.
++	 */
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hw->ib1) != PPE_PKT_TYPE_BRIDGE) {
++		obs->other++;
++		return;
++	}
++	obs->native++;
++	if (obs->seq && time_before(jiffies, obs->next_sample))
++		return;
++	if (!airoha_vlan_probe_wire(skb, &s)) {
++		obs->short_hdr++;
++		return;
++	}
++	eh = eth_hdr(skb);
++	n = &hw->native_l2;
++	s.mac_eq = n->dmac_hi == get_unaligned_be32(eh->h_dest) &&
++		   n->dmac_lo == get_unaligned_be16(eh->h_dest + 4) &&
++		   n->smac_hi == get_unaligned_be32(eh->h_source) &&
++		   n->smac_lo == get_unaligned_be16(eh->h_source + 4);
++	/* A fresh server-side key per collection window; no raw addresses,
++	 * stable fingerprint or packet content leaves the driver.
++	 */
++	s.pair = siphash((const u8 *)eh, ETH_ALEN * 2, &obs->key);
++	s.slot = hash;
++	s.sport = sport;
++	s.hsk = n->hsk;
++	s.in_vlan = n->in_vlan;
++	s.seq = ++obs->seq;
++	obs->row[(s.seq - 1) % ARRAY_SIZE(obs->row)] = s;
++	obs->next_sample = jiffies + msecs_to_jiffies(100);
++}
++
++static ssize_t ap_vlan_probe_show(struct device *device,
++				  struct device_attribute *attr, char *buf)
++{
++	struct airoha_eth *eth = dev_get_drvdata(device);
++	struct airoha_vlan_probe *obs = &eth->ppe->vlan_probe;
++	ssize_t len;
++	unsigned int i;
++
++	spin_lock_bh(&ppe_lock);
++	len = sysfs_emit(buf, "enabled=%u hints=%llu dram_skipped=%llu non_l2=%llu native_unbind=%llu short_header=%llu seq=%llu\n",
++			 obs->enabled, obs->hints, obs->dram, obs->other,
++			 obs->native, obs->short_hdr, obs->seq);
++	for (i = 0; i < ARRAY_SIZE(obs->row); i++) {
++		const struct airoha_vlan_sample *s = &obs->row[i];
++
++		if (!s->seq)
++			continue;
++		len += sysfs_emit_at(buf, len,
++			"seq=%llu pair=%016llx sport=%02x slot=%04x depth=%u meta=%u tpid1=%04x tci1=%04x tpid2=%04x tci2=%04x inner=%04x mac_eq=%u hsk=%08x in_vlan=%04x\n",
++			s->seq, s->pair, s->sport, s->slot, s->depth, s->metadata,
++			s->tpid[0], s->tci[0], s->tpid[1], s->tci[1],
++			s->inner, s->mac_eq, s->hsk, s->in_vlan);
++	}
++	spin_unlock_bh(&ppe_lock);
++	return len;
++}
++
++static ssize_t ap_vlan_probe_store(struct device *device,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	struct airoha_eth *eth = dev_get_drvdata(device);
++	struct airoha_vlan_probe *obs = &eth->ppe->vlan_probe;
++	siphash_key_t key;
++	bool enabled;
++
++	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN))
++		return -EPERM;
++	if (kstrtobool(buf, &enabled))
++		return -EINVAL;
++	if (enabled && !airoha_ap_classifier_target(eth))
++		return -EOPNOTSUPP;
++	if (enabled)
++		get_random_bytes(&key, sizeof(key));
++	spin_lock_bh(&ppe_lock);
++	if (enabled) {
++		memset(obs, 0, sizeof(*obs));
++		obs->key = key;
++	}
++	obs->enabled = enabled;
++	spin_unlock_bh(&ppe_lock);
++	return count;
++}
++static DEVICE_ATTR_ADMIN_RW(ap_vlan_probe);
