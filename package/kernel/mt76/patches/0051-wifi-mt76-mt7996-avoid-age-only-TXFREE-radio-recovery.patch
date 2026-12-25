@@ -1,0 +1,27 @@
+Subject: [PATCH] wifi: mt76: mt7996: avoid age-only TXFREE radio recovery
+
+A single overdue token without queue pressure is not proof of a stalled datapath. Preserve the observed stale age, token ownership, pressure thresholds and existing quiesced reset/cooldown; avoid restarting the radio solely on token age.
+
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -3737,15 +3737,15 @@
+ 	dev->token_stale_oldest = oldest;
+ 
+ 	/* Leave isolated losses pinned. Multicast AQL is shared and can
+-	 * stop all group TXQs well before the token pool fills up. A
+-	 * continuously overdue token eventually requests quiesced recovery
+-	 * even without pool pressure; age never transfers DMA ownership.
++	 * stop all group TXQs well before the token pool fills up.
++	 * Token age alone does not demonstrate a stalled datapath.
++	 * Record age, but recover only for stall or queue pressure.
++	 * Age never transfers DMA ownership.
+ 	 */
+ 	recover = (stale[0] || stale[1]) &&
+ 		  (mdev->phy.q_tx[0]->blocked ||
+ 		   stale[0] + stale[1] >= MT7996_TOKEN_STALL_LIMIT ||
+-		   mc >= MT7996_TOKEN_MC_STALL_LIMIT ||
+-		   oldest >= MT7996_TOKEN_STALE_GRACE);
++		   mc >= MT7996_TOKEN_MC_STALL_LIMIT);
+ 	if (dev->token_retry && time_before(now, dev->token_retry)) {
+ 		recover = false;
+ 	} else if (recover) {
