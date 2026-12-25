@@ -15,7 +15,9 @@ p.add_argument('mt76', type=Path, help='fully patched mt76 source tree')
 a = p.parse_args()
 source = (a.mt76 / 'mt7996/npu.c').read_text()
 assert source.count('WLAN_FUNC_GET_WAIT_RXDESC_BASE,') == 1, 'direct GET4 call outside helper'
-actual = '\n'.join(re.search(r'static int '+name+r'\(.*?\n}\n', source, re.S).group()
+profile_source = (a.mt76 / 'npu.c').read_text()
+profile = re.search(r'bool mt76_npu_uses_en7581_mt7996_fw\(.*?\n}\n', profile_source, re.S).group()
+actual = profile + '\n' + '\n'.join(re.search(r'static int '+name+r'\(.*?\n}\n', source, re.S).group()
                    for name in ('mt7996_npu_get_ring_base', 'mt7992_npu_rxd_init',
                                 'mt7996_npu_rxd_init', 'mt7996_npu_txd_init'))
 
@@ -109,6 +111,7 @@ int main(void)
         dev.mt76.variant7996=model;
         node.rv32=(exact&1)?0:-ENODATA;
         node.data=(exact&2)?1:-ENODATA;
+        assert(mt76_npu_uses_en7581_mt7996_fw(&dev.mt76,&npu)==(model&&exact==3));
         bool pass=(model&&exact==3)?v[i].known:v[i].generic;
         u32 out=0xdeadbeef;
         gets=writes=sends=0;fail_at=1;result=0;response=v[i].value;

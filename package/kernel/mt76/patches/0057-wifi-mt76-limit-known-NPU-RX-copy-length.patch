@@ -1,0 +1,99 @@
+--- a/mt76.h
++++ b/mt76.h
+@@ -283,6 +283,8 @@
+ 	unsigned long rx_chain_deadline;
+ 	u32 rx_refill_failures;
+ 	u32 rx_skb_failures;
++	/* Immutable after RX queue initialization; zero means DMA capacity. */
++	u16 npu_rx_copy_limit;
+ #endif
+ };
+ 
+@@ -1910,6 +1912,8 @@
+ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+ 			 struct sk_buff *skb, struct mt76_queue_buf *buf,
+ 			 void *txwi_ptr);
++bool mt76_npu_uses_en7581_mt7996_fw(struct mt76_dev *dev,
++					  struct airoha_npu *npu);
+ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev, struct mt76_queue *q);
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q);
+--- a/npu.c
++++ b/npu.c
+@@ -6,6 +6,7 @@
+ #include <linux/jhash.h>
+ #include <linux/kernel.h>
+ #include <linux/moduleparam.h>
++#include <linux/of.h>
+ #include <linux/percpu.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+@@ -17,6 +18,26 @@
+ 
+ #define MT76_NPU_RX_BUF_SIZE	(1800 + \
+ 				 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
++
++/* The pinned EN7581 MT7996 firmware can advertise a segment longer
++ * than its completed 0x700-byte host DMA copy. Do not expose that tail.
++ * Other firmware variants retain the existing DMA-capacity check.
++ */
++#define MT76_NPU_EN7581_MT7996_RX_COPY_LIMIT	1792
++
++/* Match the explicit EN7581 MT7996 image pair selected by the DT.
++ * Keep control-ring and host RX ABI checks scoped to the same profile.
++ */
++bool mt76_npu_uses_en7581_mt7996_fw(struct mt76_dev *dev,
++					  struct airoha_npu *npu)
++{
++	return is_mt7996(dev) &&
++	       of_property_match_string(npu->dev->of_node, "firmware-name",
++					"airoha/en7581_MT7996_npu_rv32.bin") == 0 &&
++	       of_property_match_string(npu->dev->of_node, "firmware-name",
++					"airoha/en7581_MT7996_npu_data.bin") == 1;
++}
++EXPORT_SYMBOL_GPL(mt76_npu_uses_en7581_mt7996_fw);
+ 
+ struct mt76_npu_dma_buffer {
+ 	struct list_head list;
+@@ -158,7 +179,8 @@
+ 		meta = READ_ONCE(desc[idx].info);
+ 		len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
+ 		pkt_len = FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl);
+-		if (!len || len > q->entry[idx].dma_len[0])
++		if (!len || len > q->entry[idx].dma_len[0] ||
++		    (q->npu_rx_copy_limit && len > q->npu_rx_copy_limit))
+ 			return -EINVAL;
+ 
+ 		lens[i] = len;
+@@ -633,6 +655,8 @@
+ 	}
+ 
+ 	q->flags = MT_NPU_Q_RX(index);
++	q->npu_rx_copy_limit = mt76_npu_uses_en7581_mt7996_fw(dev, npu)
++		? MT76_NPU_EN7581_MT7996_RX_COPY_LIMIT : 0;
+ 	size = qid == MT_RXQ_NPU1 ? NPU_RX1_DESC_NUM : NPU_RX0_DESC_NUM;
+ 	err = dev->queue_ops->alloc(dev, q, 0, size,
+ 				    MT76_NPU_RX_BUF_SIZE, 0);
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -4,7 +4,6 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ #include <linux/kernel.h>
+-#include <linux/of.h>
+ #include <linux/pci.h>
+ #include <linux/soc/airoha/airoha_offload.h>
+ 
+@@ -261,11 +260,7 @@
+ 	if (!addr || !IS_ALIGNED(addr, 4))
+ 		goto invalid;
+ 
+-	if (is_mt7996(&dev->mt76) &&
+-	    of_property_match_string(npu->dev->of_node, "firmware-name",
+-				     "airoha/en7581_MT7996_npu_rv32.bin") == 0 &&
+-	    of_property_match_string(npu->dev->of_node, "firmware-name",
+-				     "airoha/en7581_MT7996_npu_data.bin") == 1 &&
++	if (mt76_npu_uses_en7581_mt7996_fw(&dev->mt76, npu) &&
+ 	    (!IS_ALIGNED(addr, 16) || (addr & ~GENMASK(28, 0))))
+ 		goto invalid;
+ 

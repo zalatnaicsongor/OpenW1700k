@@ -19,6 +19,9 @@ p.add_argument("tree", type=Path)
 p.add_argument("--baseline", action="store_true", help="expect full-capacity syncs from the unmodified driver")
 a = p.parse_args()
 src = (a.tree / "npu.c").read_text()
+has_copy_limit = "q->npu_rx_copy_limit" in src
+if not a.baseline:
+    assert has_copy_limit, "missing matched firmware copy-length guard"
 hdr = (a.tree / "airoha_offload.h").read_text()
 masks = "\n".join(line for line in hdr.splitlines() if re.match(
     r"#define NPU_RX_DMA_(?:DESC_(?:LEN|LAST|CUR_LEN|DONE)|PKT_(?:ID|COUNT))_MASK\s", line))
@@ -47,7 +50,7 @@ typedef uint16_t u16;
 struct airoha_npu_rx_dma_desc { u32 ctrl, info; };
 struct mt76_queue_entry { void *buf; uintptr_t dma_addr[1]; u16 dma_len[1]; };
 struct mt76_queue { struct airoha_npu_rx_dma_desc *desc; struct mt76_queue_entry *entry;
-    int tail, ndesc, queued, buf_size, lock; unsigned long rx_chain_deadline; void *page_pool; };
+    int tail, ndesc, queued, buf_size, lock; u16 npu_rx_copy_limit; unsigned long rx_chain_deadline; void *page_pool; };
 enum mt76_rxq_id { MOCK_RX };
 struct sk_buff { int len, frags; };
 struct napi_struct { void *dev; };
@@ -135,6 +138,25 @@ int main(void){
     reset(7,1);desc(7,40,40,1,1);expected[7]=BASELINE?CAP:40;
     fail_alloc=1;assert(run()==-ENOMEM && takes==1 && !submits && !drops && dev.q_rx->tail==7);
     fail_alloc=0;assert(run()==0 && takes==2 && submits==1 && packet.len==40);
+#if HAS_COPY_LIMIT
+    /* Actual process_entry must never submit a packet or read skb length
+     * after the matched firmware reports a segment above its DMA copy cap. */
+    for(int tail=0;tail<SLOTS;tail++)for(int n=1791;n<=1800;n++){
+        reset(tail,1);dev.q_rx->npu_rx_copy_limit=1792;desc(tail,n,n,1,1);
+        if(n<=1792){expected[tail]=BASELINE?CAP:n;assert(run()==0 && submits==1 && takes==1 && packet.len==n && reads==1 && !drops);}
+        else assert(run()==0 && !submits && takes==1 && drops==1 && !reads);
+    }
+    for(int tail=0;tail<SLOTS;tail++)for(int count=2;count<=7;count++){
+        reset(tail,count);dev.q_rx->npu_rx_copy_limit=1792;
+        for(int j=0;j<count;j++){int i=(tail+j)%SLOTS;desc(i,1792,count*1792,j+1,count);expected[i]=BASELINE?CAP:1792;}
+        assert(run()==0 && submits==1 && takes==count && packet.len==count*1792 && !drops);
+        for(int bad=0;bad<count;bad++){
+            reset(tail,count);dev.q_rx->npu_rx_copy_limit=1792;
+            for(int j=0;j<count;j++)desc((tail+j)%SLOTS,1792+(j==bad),count*1792+1,j+1,count);
+            assert(run()==0 && !submits && takes==1 && drops==1 && !reads);
+        }
+    }
+#endif
     printf("PASS: %u real RX entries; %lu requested DMA-sync bytes (not measured bus traffic).\n",cases,total_bytes);
     return 0;
 }
@@ -143,5 +165,5 @@ with tempfile.TemporaryDirectory() as d:
     c, exe = Path(d)/"h.c", Path(d)/"h"
     c.write_text(code)
     subprocess.run([os.environ.get("CC","cc"), "-std=gnu11", "-O2","-g","-Wall","-Wextra","-Werror",
-        "-Wno-sign-compare", f"-DBASELINE={int(a.baseline)}", str(c), "-o", str(exe)],check=True)
+        "-Wno-sign-compare", f"-DBASELINE={int(a.baseline)}", f"-DHAS_COPY_LIMIT={int(has_copy_limit)}", str(c), "-o", str(exe)],check=True)
     subprocess.run([str(exe)], check=True)

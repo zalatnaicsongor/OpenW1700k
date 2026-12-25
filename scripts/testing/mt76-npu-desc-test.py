@@ -69,6 +69,7 @@ struct mt76_queue_entry {
 struct mt76_queue {
     void *desc;
     int tail, ndesc, queued;
+    u16 npu_rx_copy_limit;
     struct mt76_queue_entry *entry;
 };
 """
@@ -195,6 +196,34 @@ int main(void)
         assert(check() == -EINVAL);
         tested += 13;
     }
+    /* The exact 7.7 EN7581 MT7996 writer caps its completed DMA copy at
+     * 1792 per segment, while the descriptor can advertise a larger length.
+     * Other variants retain the existing capacity bound. */
+    for (unsigned int capped = 0; capped < 2; capped++)
+        for (unsigned int tail = 0; tail < RING_N; tail++) {
+            q.npu_rx_copy_limit = capped ? 1792 : 0;
+            for (unsigned int len = 1789; len <= 1801; len++) {
+                setup(1, tail);
+                ring[slot(1)].ctrl = vendor_ctrl(len, len, true);
+                bool good = len <= (capped ? 1792 : BUFFER_LEN);
+                assert(check() == (good ? 1 : -EINVAL));
+                if (good)
+                    assert(lens[0] == len);
+                tested++;
+            }
+            /* The ceiling is per segment, not a per-packet maximum. */
+            for (unsigned int count = 2; count <= 7; count++)
+                for (unsigned int bad_at = 0; bad_at <= count; bad_at++) {
+                    setup(count, tail);
+                    unsigned total = count * 1792 + (bad_at != 0);
+                    for (unsigned i = 1; i <= count; i++)
+                        ring[slot(i)].ctrl = vendor_ctrl(1792 + (i == bad_at),
+                                                        total, i == count);
+                    assert(check() == ((capped && bad_at) ? -EINVAL : (int)count));
+                    tested++;
+                }
+        }
+    q.npu_rx_copy_limit = 0;
     printf("RX: %u descriptor/chain cases passed\n", tested);
     return 0;
 }
@@ -352,7 +381,7 @@ def run_fixture(label, source, tmp):
     c_file.write_text(source)
     cc = shlex.split(os.environ.get("CC", "cc"))
     subprocess.run(
-        cc + ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror",
+        cc + ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-sign-compare",
               str(c_file), "-o", str(exe)], check=True,
     )
     subprocess.run([str(exe)], check=True)
