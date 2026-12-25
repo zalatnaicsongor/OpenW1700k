@@ -16,7 +16,7 @@ d=Path(os.environ['FAKE']); s=json.loads((d/'sim').read_text())
 cmd=Path(sys.argv[0]).name; a=sys.argv[1:]
 def out(x): print(json.dumps(x))
 def die(x): sys.exit(x)
-br,wd,wm,wl,am='br-lan','eth1','02:22:33:44:55:66','phy1-ap0','0a:11:22:33:44:55'
+br,wd,wm,wl,am='br-lan',s.get('wired_port','eth1'),'02:22:33:44:55:66','phy1-ap0','0a:11:22:33:44:55'
 n=a[a.index("dev")+1] if "dev" in a else ""
 if cmd=="tc-full":
  if a[:3]==["-j","qdisc","show"]: out(s["q"].get(n,[{"kind":"noqueue"}]))
@@ -50,6 +50,9 @@ elif cmd=="nft":
 elif cmd=="bpftool": out([{"xdp":s.get("xdp",[]),"tc":s.get("tcx",[]),"flow_dissector":[],"netfilter":[]}])
 elif cmd=="iw":
  if a[-1]=="info": print("Interface "+wl+"\n\ttype AP")
+ elif a[-1]=="dump":
+  if s.get('dumpfail'): die(2)
+  for mac in s.get('stations',[am]): print("Station "+mac+" (on "+wl+")\n\tauthorized: yes")
  else: print("Station "+am+"\n\tauthorized: "+("no" if s.get("disassoc") else "yes"))
 elif cmd=="bridge":
  out(s.get("fdb",[{"mac":wm,"ifname":wd,"master":br,"state":"","flags":[]},{"mac":am,"ifname":wl,"master":br,"state":"","flags":[]}]))
@@ -85,7 +88,66 @@ class Provision(unittest.TestCase):
  def sim(self):return json.loads((self.d/'sim').read_text())
  def run_cli(self,cmd,ok=True):
   p=subprocess.run([os.environ.get("AAB_TEST_SHELL","sh"),str(self.script),cmd],env=self.env,text=True,capture_output=True)
+  self.last_run=p
   self.assertEqual(p.returncode==0,ok,(cmd,p.stdout,p.stderr));return p.stdout
+ def prepare_lab(self,direction='wifi-to-lan',family='both'):
+  net=self.d/'sys/class/net'; (net/BR/'brif'/WD).unlink(); (net/WD).rename(net/'lan2')
+  (net/BR/'brif'/'lan2').symlink_to(net/'lan2')
+  self.setsim(wired_port='lan2',direction=direction,family=family)
+  self.file(self.mode.with_name('ap_bridge_stats'),'lab_rx=1 lab_rx_binds=0 suspended=0 quarantined=0')
+ def test_lab_receive_only_does_not_depend_on_wifi_tx_forward_path(self):
+  self.prepare_lab(); self.setsim(faildev='lan2')
+  self.run_cli('check-lab-rx'); self.assertIn('LAB RX ARMED',self.run_cli('start-lab-rx'))
+  self.assertEqual(self.mode.read_text().strip(),'lab-rx:'+BR)
+  self.assertIn('fresh PTK',self.last_run.stderr)
+  f=self.sim()['flt'];self.assertNotIn('lan2:ingress',f)
+  self.assertNotIn('lan2',self.sim()['q'])
+  self.assertEqual(self.run_cli('status').count('in_hw'),2)
+  self.assertIn('LAB ONLY',self.last_run.stderr)
+  self.run_cli('stop');self.assertIn('fresh PTK',self.last_run.stderr)
+  self.assertEqual(self.mode.read_text().strip(),'off');self.assertFalse(any(self.sim()['flt'].values()))
+ def test_lab_both_and_normal_mode_are_explicitly_distinct(self):
+  self.prepare_lab(direction='both',family='ip')
+  self.run_cli('start');self.assertEqual(self.mode.read_text().strip(),BR);self.run_cli('stop')
+  self.run_cli('start-lab-rx');self.assertEqual(self.mode.read_text().strip(),'lab-rx:'+BR)
+  self.assertEqual(self.run_cli('status').count('in_hw'),2);self.run_cli('stop')
+ def test_lab_default_disabled_and_normal_rx_only_refused(self):
+  self.prepare_lab(); self.run_cli('start',False); self.run_cli('check',False)
+  self.setsim(enabled='0');self.run_cli('start-lab-rx',False)
+  self.assertEqual(self.mode.read_text().strip(),'off')
+ def test_lab_preflight_requires_correct_port_and_one_station(self):
+  self.setsim(direction='wifi-to-lan');self.run_cli('check-lab-rx',False)
+  self.prepare_lab()
+  for st in [[],[AM,'02:00:00:00:00:77'],['02:00:00:00:00:77']]:
+   self.setsim(stations=st);self.run_cli('check-lab-rx',False)
+  self.setsim(stations=[AM],dumpfail=True);self.run_cli('check-lab-rx',False)
+  self.setsim(dumpfail=False,direction='lan-to-wifi');self.run_cli('check-lab-rx',False)
+  self.setsim(direction='wifi-to-lan')
+  net=self.d/'sys/class/net';(net/'extra'/'brport').mkdir(parents=True);self.file(net/'extra'/'brport/state',3)
+  (net/BR/'brif'/'extra').symlink_to(net/'extra');self.run_cli('check-lab-rx',False)
+  self.assertEqual(self.mode.read_text().strip(),'off')
+ def test_lab_start_reverts_if_stats_fail_closed(self):
+  self.prepare_lab(family='ip')
+  for stats in ['lab_rx=0 suspended=0 quarantined=0','lab_rx=1 suspended=1 quarantined=0',
+                'lab_rx=1 suspended=0 quarantined=1','lab_rx=1 suspended=0','notlab_rx=1 suspended=0 quarantined=0',
+                'lab_rx=0 lab_rx=1 suspended=0 quarantined=0','lab_rx=1 suspended=0 quarantined=00']:
+   with self.subTest(stats=stats):
+    self.file(self.mode.with_name('ap_bridge_stats'),stats);self.run_cli('start-lab-rx',False)
+    self.assertIn('fresh PTK',self.last_run.stderr);self.assertEqual(self.mode.read_text().strip(),'off')
+    self.assertFalse(any(self.sim()['flt'].values()));self.assertFalse((self.d/'state/session').exists())
+ def test_lab_partial_filter_failure_rollback(self):
+  self.prepare_lab();self.setsim(failpair=[WL,'ipv6']);self.run_cli('start-lab-rx',False)
+  self.assertIn('fresh PTK',self.last_run.stderr);self.assertEqual(self.mode.read_text().strip(),'off')
+  self.assertFalse(any(self.sim()['flt'].values()));self.assertFalse((self.d/'state/session').exists())
+ def test_old_session_record_and_mode_mismatch(self):
+  self.run_cli('start');p=self.d/'state/session';parts=p.read_text().split();self.assertEqual(parts[-1],'normal')
+  self.file(p,' '.join(parts[:-1]));self.run_cli('stop');self.assertFalse(p.exists())
+  self.prepare_lab(direction='wifi-to-lan',family='ip');self.run_cli('start-lab-rx');f=self.sim()['flt']
+  self.file(self.mode,BR);self.run_cli('stop',False)
+  self.assertEqual(self.mode.read_text().strip(),BR);self.assertEqual(self.sim()['flt'],f);self.assertTrue(p.exists())
+  self.assertIn('fresh PTK',self.last_run.stderr)
+  self.file(self.mode,'off');self.run_cli('status');self.assertIn('fresh PTK',self.last_run.stderr)
+  self.run_cli('stop');self.assertFalse(p.exists())
  def test_both_families_register_and_revoke(self):
   self.run_cli('check');self.assertIn("Registered the requested",self.run_cli('start'))
   self.assertEqual(self.mode.read_text().strip(),BR);self.assertEqual(self.run_cli('status').count('in_hw'),4)

@@ -1,0 +1,420 @@
+Subject: [PATCH] net: airoha: add explicit isolated protected native RX lab mode
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index d2eff05..8c8a435 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -683,6 +683,8 @@ struct airoha_ppe {
+ 	u32 ap_ifindex;
+ 	u8 ap_l2_classifier_owned;
+ 	bool ap_suspended, ap_registered;
++	bool ap_lab_rx; /* never set by ordinary AP mode */
++	u64 ap_lab_rx_binds;
+ 	char ap_name[IFNAMSIZ];
+ 	struct notifier_block npu_notifier;
+ 	struct airoha_npu *npu;
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+index 699512d..4e04337 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1118,7 +1118,7 @@ static bool airoha_ppe_foe_wlan_current(struct airoha_ppe *ppe,
+ 
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, const u8 *peer)
++					u32 hash, const u8 *peer, bool lab_rx)
+ {
+ 	struct airoha_flow_table_entry *e, *match = NULL;
+ 	struct airoha_foe_bridge br = {};
+@@ -1128,7 +1128,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	spin_lock_bh(&ppe_lock);
+ 
+ 	if (ppe->invalidating || ppe->lookup_quarantined || ppe->recovering ||
+-	    ppe->stopping)
++	    ppe->stopping || (lab_rx && (!ppe->ap_ifindex || !ppe->ap_lab_rx)))
+ 		goto unlock;
+ 
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+@@ -1153,7 +1153,7 @@ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
+ 	    PPE_PKT_TYPE_BRIDGE) {
+ 		if (ppe->ap_ifindex)
+-			airoha_ap_bind(ppe, skb, hwe, hash, peer);
++			airoha_ap_bind(ppe, skb, hwe, hash, peer, lab_rx);
+ 		goto unlock;
+ 	}
+ 	if (ppe->ap_ifindex) {
+@@ -1900,6 +1900,9 @@ static void airoha_ppe_invalidate_rules_locked(struct airoha_ppe *ppe, bool wifi
+ 		airoha_ppe_quarantine_tables(ppe);
+ 
+ 	ppe->invalidating = true;
++	/* No rearm during a station/key/topology mutation. */
++	if (ppe->ap_lab_rx)
++		ppe->ap_suspended = true;
+ 	spin_unlock_bh(&ppe_lock);
+ 
+ 	list_for_each_entry(e, &ppe->rules, rules_node) {
+@@ -1907,7 +1910,7 @@ static void airoha_ppe_invalidate_rules_locked(struct airoha_ppe *ppe, bool wifi
+ 		/* Pending Wi-Fi ingress rules may lack a receiving peer.
+ 		 * Retire those conservatively along with the affected peer.
+ 		 */
+-		if (!wifi ||
++		if (ppe->ap_lab_rx || !wifi ||
+ 		    (e->wifi_rx && (!addr || !is_valid_ether_addr(e->wifi_source) ||
+ 				    ether_addr_equal(e->wifi_source, addr))) ||
+ 		    (e->wifi_wcid >= 0 && (!addr || e->wifi_wcid == wcid ||
+@@ -2027,8 +2030,9 @@ static int airoha_ppe_vlan_event(struct notifier_block *nb,
+ 	return NOTIFY_DONE;
+ }
+ 
+-void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, const u8 *peer)
++static void airoha_ppe_check_skb_kind(struct airoha_ppe_dev *dev,
++				      struct sk_buff *skb, u16 hash,
++				      const u8 *peer, bool lab_rx)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+@@ -2044,7 +2048,28 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, peer);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, peer, lab_rx);
++}
++
++void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			  u16 hash, const u8 *peer)
++{
++	airoha_ppe_check_skb_kind(dev, skb, hash, peer, false);
++}
++
++static bool airoha_ppe_ap_lab_rx_active(struct airoha_ppe_dev *dev)
++{
++	struct airoha_ppe *ppe = dev->priv;
++
++	return READ_ONCE(ppe->ap_lab_rx);
++}
++
++static void airoha_ppe_check_ap_lab_rx(struct airoha_ppe_dev *dev,
++				      struct sk_buff *skb, u16 hash,
++				      const u8 *peer)
++{
++	if (peer && airoha_ppe_ap_lab_rx_active(dev))
++		airoha_ppe_check_skb_kind(dev, skb, hash, peer, true);
+ }
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -2172,6 +2197,8 @@ int airoha_ppe_init(struct airoha_eth *eth)
+ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+ 	ppe->dev.ops.setup_tc_block_dev = airoha_ppe_setup_tc_block_dev;
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
++	ppe->dev.ap_lab_rx_active = airoha_ppe_ap_lab_rx_active;
++	ppe->dev.check_ap_lab_rx = airoha_ppe_check_ap_lab_rx;
+ 	ppe->dev.ops.invalidate_wlan = airoha_ppe_invalidate_wlan;
+ 	ppe->vlan_notifier.notifier_call = airoha_ppe_vlan_event;
+ 	INIT_LIST_HEAD(&ppe->rules);
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+index 6ccc34f..2d4b246 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -41,9 +41,16 @@ static bool airoha_ap_path_current(struct airoha_ppe *ppe,
+ 	       br_ap_pair_eligible_rcu(br, in, out, e->ap_src, e->ap_dst);
+ }
+ 
++static bool airoha_ap_rx_kind_allowed(bool lab_mode, bool wireless, bool lab_hint)
++{
++	if (lab_hint)
++		return wireless && lab_mode;
++	return !wireless || !lab_mode;
++}
++
+ static void airoha_ap_bind(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 			   const struct airoha_foe_entry *hw, u32 hash,
+-			   const u8 *peer)
++			   const u8 *peer, bool lab_rx)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_entry entry;
+@@ -54,6 +61,9 @@ static void airoha_ap_bind(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 	ppe->ap_seen_native++;
+ 	if (peer && !skb->dev)
+ 		ppe->ap_rx_no_identity++;
++	/* Protected lab hints are not interchangeable with normal hints. */
++	if (!airoha_ap_rx_kind_allowed(ppe->ap_lab_rx, !!peer, lab_rx))
++		return;
+ 	if (ppe->ap_suspended || !skb_mac_header_was_set(skb) ||
+ 	    skb_vlan_tag_present(skb) || !skb->dev ||
+ 	    !net_eq(dev_net(skb->dev), &init_net))
+@@ -96,6 +106,8 @@ static void airoha_ap_bind(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 			e->hash = hash;
+ 			ppe->owners[hash] = e;
+ 			ppe->ap_binds++;
++			if (lab_rx)
++				ppe->ap_lab_rx_binds++;
+ 		}
+ 		break;
+ 	}
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h b/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
+index 04273b0..7ff5d3f 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
+@@ -26,9 +26,9 @@ static int airoha_ap_bridge_event(struct notifier_block *nb,
+ 		/* Do not let a stale template rebind while a port, peer or
+ 		 * FDB entry changes. Reinstate via fresh TC validation.
+ 		 */
+-		if (!change->addr)
++		if (!change->addr || ppe->ap_lab_rx)
+ 			ppe->ap_suspended = true;
+-		airoha_ap_revoke_locked(ppe, change->addr);
++		airoha_ap_revoke_locked(ppe, ppe->ap_lab_rx ? NULL : change->addr);
+ 	}
+ 	spin_unlock_bh(&ppe_lock);
+ 	return NOTIFY_DONE;
+@@ -41,8 +41,8 @@ static ssize_t ap_bridge_stats_show(struct device *device,
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e;
+ 	unsigned int armed = 0, owned = 0, uplink = 0;
+-	u64 native, other, mismatch, binds, revokes, no_identity;
+-	bool suspended, quarantine;
++	u64 native, other, mismatch, binds, revokes, no_identity, lab_binds;
++	bool suspended, quarantine, lab_rx;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	hlist_for_each_entry(e, &ppe->ap_rules, list) {
+@@ -60,11 +60,13 @@ static ssize_t ap_bridge_stats_show(struct device *device,
+ 	revokes = ppe->ap_revokes;
+ 	suspended = ppe->ap_suspended;
+ 	quarantine = ppe->lookup_quarantined;
++	lab_rx = ppe->ap_lab_rx;
++	lab_binds = ppe->ap_lab_rx_binds;
+ 	spin_unlock_bh(&ppe_lock);
+ 	return sysfs_emit(buf,
+-		"armed=%u owned=%u native_hints=%llu other_hints=%llu key_mismatch=%llu binds=%llu revokes=%llu suspended=%u quarantined=%u owned_wifi_to_lan=%u owned_lan_to_wifi=%u wifi_rx_unattested=%llu\n",
++		"armed=%u owned=%u native_hints=%llu other_hints=%llu key_mismatch=%llu binds=%llu revokes=%llu suspended=%u quarantined=%u owned_wifi_to_lan=%u owned_lan_to_wifi=%u wifi_rx_unattested=%llu lab_rx=%u lab_rx_binds=%llu\n",
+ 		armed, owned, native, other, mismatch, binds, revokes, suspended, quarantine,
+-		uplink, owned - uplink, no_identity);
++		uplink, owned - uplink, no_identity, lab_rx, lab_binds);
+ }
+ static DEVICE_ATTR_RO(ap_bridge_stats);
+ 
+@@ -76,7 +78,9 @@ static ssize_t ap_bridge_mode_show(struct device *device,
+ 	ssize_t ret;
+ 
+ 	mutex_lock(&flow_offload_mutex);
+-	ret = sysfs_emit(buf, "%s\n", ppe->ap_ifindex ? ppe->ap_name : "off");
++	ret = sysfs_emit(buf, "%s%s\n",
++			 ppe->ap_ifindex && ppe->ap_lab_rx ? "lab-rx:" : "",
++			 ppe->ap_ifindex ? ppe->ap_name : "off");
+ 	mutex_unlock(&flow_offload_mutex);
+ 	return ret;
+ }
+@@ -122,11 +126,12 @@ static bool airoha_ap_check_port(struct airoha_ppe *ppe, struct net_device *br,
+ 	return true;
+ }
+ 
+-static bool airoha_ap_flat(struct airoha_ppe *ppe, struct net_device *br)
++static bool airoha_ap_flat(struct airoha_ppe *ppe, struct net_device *br, bool lab_rx)
+ {
+ 	struct net_device *dev;
+ 	struct net *net;
+ 	bool wlan = false, lan = false, ok;
++	unsigned int lab_wifi = 0, lab_wired = 0;
+ 
+ 	ASSERT_RTNL();
+ 	rcu_read_lock();
+@@ -136,6 +141,17 @@ static bool airoha_ap_flat(struct airoha_ppe *ppe, struct net_device *br)
+ 		goto out;
+ 	for_each_net_rcu(net) {
+ 		for_each_netdev_rcu(net, dev) {
++			if (lab_rx && netif_running(dev) &&
++			    netdev_master_upper_dev_get_rcu(dev) == br) {
++				if (airoha_ap_is_wifi(dev))
++					lab_wifi++;
++				else if (airoha_ap_lab_lan2(ppe, dev))
++					lab_wired++;
++				else {
++					ok = false;
++					goto out;
++				}
++			}
+ 			if (!airoha_ap_check_port(ppe, br, dev, &lan, &wlan)) {
+ 				ok = false;
+ 				goto out;
+@@ -144,14 +160,15 @@ static bool airoha_ap_flat(struct airoha_ppe *ppe, struct net_device *br)
+ 	}
+ out:
+ 	rcu_read_unlock();
+-	return ok && wlan && lan;
++	return ok && wlan && lan && (!lab_rx || (lab_wifi == 1 && lab_wired == 1));
+ }
+ 
+ /* Change the global IP classifier only with both lookups stopped.
+  * Preserve which tables were actually active (e.g. SRAM yes, DRAM no).
+  * No packets can acquire a new HW action while this transaction drains.
+  */
+-static int airoha_ap_transition(struct airoha_ppe *ppe, struct net_device *br)
++static int airoha_ap_transition(struct airoha_ppe *ppe, struct net_device *br,
++				 bool lab_rx)
+ {
+ 	const u32 mask = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
+ 	struct airoha_eth *eth = ppe->eth;
+@@ -184,6 +201,7 @@ static int airoha_ap_transition(struct airoha_ppe *ppe, struct net_device *br)
+ 	spin_lock_bh(&ppe_lock);
+ 	if (!err) {
+ 		ppe->ap_ifindex = br ? br->ifindex : 0;
++		WRITE_ONCE(ppe->ap_lab_rx, br && lab_rx);
+ 		strscpy(ppe->ap_name, br ? br->name : "", sizeof(ppe->ap_name));
+ 		ppe->ap_suspended = false;
+ 	}
+@@ -218,12 +236,18 @@ static ssize_t ap_bridge_mode_store(struct device *device,
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	struct net_device *br;
+ 	char ifname[IFNAMSIZ];
++	bool lab_rx = false;
+ 	size_t len;
+ 	int err = 0;
+ 
+ 	if (!ns_capable(&init_user_ns, CAP_NET_ADMIN))
+ 		return -EPERM;
+ 	len = count && buf[count - 1] == '\n' ? count - 1 : count;
++	if (len > 7 && !memcmp(buf, "lab-rx:", 7)) {
++		lab_rx = true;
++		buf += 7;
++		len -= 7;
++	}
+ 	if (!len || len >= sizeof(ifname) || memchr(buf, 0, len))
+ 		return -EINVAL;
+ 	memcpy(ifname, buf, len);
+@@ -231,8 +255,12 @@ static ssize_t ap_bridge_mode_store(struct device *device,
+ 	rtnl_lock();
+ 	mutex_lock(&flow_offload_mutex);
+ 	if (!strcmp(ifname, "off")) {
++		if (lab_rx) {
++			err = -EINVAL;
++			goto out;
++		}
+ 		if (ppe->ap_ifindex || ppe->ap_l2_classifier_owned)
+-			err = airoha_ap_transition(ppe, NULL);
++			err = airoha_ap_transition(ppe, NULL, false);
+ 		goto out;
+ 	}
+ 	if (IS_ENABLED(CONFIG_NET_AIROHA_FLOW_STATS)) {
+@@ -246,7 +274,8 @@ static ssize_t ap_bridge_mode_store(struct device *device,
+ 		goto out;
+ 	}
+ 	br = __dev_get_by_name(&init_net, ifname);
+-	if (!br || !airoha_ap_flat(ppe, br)) {
++	if (!br || (lab_rx && !airoha_ap_classifier_target(eth)) ||
++	    !airoha_ap_flat(ppe, br, lab_rx)) {
+ 		err = -EOPNOTSUPP;
+ 		goto out;
+ 	}
+@@ -255,7 +284,9 @@ static ssize_t ap_bridge_mode_store(struct device *device,
+ 		if (err)
+ 			goto out;
+ 	}
+-	err = airoha_ap_transition(ppe, br);
++	err = airoha_ap_transition(ppe, br, lab_rx);
++	if (!err && lab_rx)
++		dev_warn(eth->dev, "LAB ONLY: native protected RX skips host per-packet checks; rekey/reboot before normal service\n");
+ out:
+ 	mutex_unlock(&flow_offload_mutex);
+ 	rtnl_unlock();
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe_ap_rule.h b/drivers/net/ethernet/airoha/airoha_ppe_ap_rule.h
+index 86bd5fb..53ffcfb 100644
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_rule.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_rule.h
+@@ -1,6 +1,31 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
+ #define AIROHA_AP_MAX_RULES 64
+ 
++static bool airoha_ap_lab_lan2(struct airoha_ppe *ppe, struct net_device *dev)
++{
++	struct airoha_gdm_dev *gdm = netdev_priv(dev);
++	struct net_device *conduit = dev;
++
++	return !strcmp(dev->name, "lan2") &&
++	       airoha_get_dsa_port(&conduit) < 0 && conduit == dev &&
++	       airoha_is_valid_gdm_dev(ppe->eth, gdm) &&
++	       gdm->port->id == AIROHA_GDM4_IDX;
++}
++
++/* Every template, including retired cookies, belongs to one pair. */
++static bool airoha_ap_lab_same_pair(const struct airoha_flow_table_entry *a,
++				    const struct airoha_flow_table_entry *b)
++{
++	if (a->wifi_rx == b->wifi_rx)
++		return a->ingress_dev_idx == b->ingress_dev_idx &&
++		       a->ap_out == b->ap_out &&
++		       ether_addr_equal(a->ap_src, b->ap_src) &&
++		       ether_addr_equal(a->ap_dst, b->ap_dst);
++	return a->ingress_dev_idx == b->ap_out && a->ap_out == b->ingress_dev_idx &&
++	       ether_addr_equal(a->ap_src, b->ap_dst) &&
++	       ether_addr_equal(a->ap_dst, b->ap_src);
++}
++
+ /* This is a whole MAC-pair permission, not an IP/transport flow rule. */
+ static int airoha_ap_decode_rule(struct airoha_flow_table_entry *e,
+ 				 struct flow_cls_offload *f, struct net_device *in,
+@@ -67,7 +92,8 @@ static int airoha_ap_make_action(struct airoha_eth *eth,
+ 	wired = wifi_rx ? out : in;
+ 	conduit = wired;
+ 	airoha_get_dsa_port(&conduit);
+-	if (!airoha_is_valid_gdm_dev(eth, netdev_priv(conduit)))
++	if ((eth->ppe->ap_lab_rx && !airoha_ap_lab_lan2(eth->ppe, wired)) ||
++	    !airoha_is_valid_gdm_dev(eth, netdev_priv(conduit)))
+ 		return -EOPNOTSUPP;
+ 
+ 	/* Reuse established GDM/TDMA port, BSS and WCID encoding only.
+@@ -142,6 +168,20 @@ static int airoha_ap_replace(struct airoha_eth *eth, struct flow_cls_offload *f,
+ 	err = airoha_ap_make_action(eth, e, in, out);
+ 	if (err)
+ 		goto free;
++	if (ppe->ap_lab_rx) {
++		struct airoha_flow_table_entry *other;
++
++		if (count >= 4) {
++			err = -ENOSPC;
++			goto free;
++		}
++		list_for_each_entry(other, &ppe->rules, rules_node)
++			if (!airoha_ap_lab_same_pair(e, other) ||
++			    (e->wifi_rx == other->wifi_rx && e->ap_proto == other->ap_proto)) {
++				err = -EEXIST;
++				goto free;
++			}
++	}
+ 	err = rhashtable_lookup_insert_fast(&eth->flow_table, &e->node,
+ 					    airoha_flow_table_params);
+ 	if (err)
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index bf1b2a2..1ac36e9 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -31,8 +31,25 @@ struct airoha_ppe_dev {
+ 	} ops;
+ 
+ 	void *priv;
++	/* Separate opt-in lab hint. Ordinary callbacks cannot waive replay. */
++	bool (*ap_lab_rx_active)(struct airoha_ppe_dev *dev);
++	void (*check_ap_lab_rx)(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++				u16 hash, const u8 *peer);
+ };
+ 
++static inline bool airoha_ppe_dev_ap_lab_rx_active(struct airoha_ppe_dev *dev)
++{
++	return dev && dev->ap_lab_rx_active && dev->ap_lab_rx_active(dev);
++}
++
++static inline void airoha_ppe_dev_check_ap_lab_rx(struct airoha_ppe_dev *dev,
++						struct sk_buff *skb, u16 hash,
++						const u8 *peer)
++{
++	if (dev && dev->check_ap_lab_rx)
++		dev->check_ap_lab_rx(dev, skb, hash, peer);
++}
++
+ static inline void airoha_ppe_dev_invalidate_wlan(struct airoha_ppe_dev *dev,
+ 						  const u8 *addr, int wcid)
+ {

@@ -11,4 +11,5 @@ config session 'main'
 	option family 'ip'
 	# WPA2/SAE receive requires host replay checks; don't arm useless uplink rules.
 	# both registers reverse permission as well, NOT a promise of uplink binds.
+	# wifi-to-lan is reserved for explicit start-lab-rx on an isolated spare AP.
 	option direction 'lan-to-wifi'

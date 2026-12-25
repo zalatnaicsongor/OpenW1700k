@@ -19,7 +19,7 @@ validate() {
 	mac "$WM" && mac "$AM" && [ "$WM" != "$AM" ] || fail 'Need two distinct unicast endpoint MACs'
 	[ "$WD" != "$WL" ] && [ "$BR" != "$WD" ] && [ "$BR" != "$WL" ] || fail 'Ports and bridge must differ'
 	case "$FAM" in ip|ipv6|both) :;; *) fail 'family must be ip, ipv6 or both';; esac
-	case "$DIR" in lan-to-wifi|both) :;; *) fail 'direction must be lan-to-wifi or both';; esac
+	case "$DIR" in lan-to-wifi|wifi-to-lan|both) :;; *) fail 'direction must be lan-to-wifi, wifi-to-lan or both';; esac
 }
 cfg() { uci -q get "airoha_ap_bridge.main.$1"; }
 config() {
@@ -35,10 +35,15 @@ driver() {
 	MODE=$1; STATS=${1%/*}/ap_bridge_stats
 }
 read_state() {
-	IFS=' ' read -r BR WD WM WL AM FAM DIR COOKIE <"$STATE/session" || fail 'Unreadable session record'
+	IFS=' ' read -r BR WD WM WL AM FAM DIR COOKIE SESSION_MODE <"$STATE/session" || fail 'Unreadable session record'
 	validate
 	case "$COOKIE" in ''|*[!0-9a-f]*) fail 'Invalid session cookie';; esac
 	[ "${#COOKIE}" = 32 ] || fail 'Invalid session cookie length'
+	case "${SESSION_MODE:-normal}" in
+		normal) EXPECT_MODE=$BR; LAB=0;;
+		lab-rx) EXPECT_MODE=lab-rx:$BR; LAB=1;;
+		*) fail 'Invalid stored session mode';;
+	esac
 }
 # Run first; inspect stdout only after command success. A failed producer must
 # never be treated as empty by a subsequent pipeline stage.
@@ -48,6 +53,34 @@ probe() {
 	ucode "$INSPECT" "$kind" <"$STATE/probe"
 }
 zero() { [ "$(cat "$1")" = 0 ] || fail "Expected zero: $1"; }
+lab_preflight() {
+	[ "$WD" = lan2 ] || fail 'Lab RX requires direct lan2'
+	case "$DIR" in wifi-to-lan|both) :;; *) fail 'Lab RX requires direction=wifi-to-lan or both';; esac
+	set -- "$SYS/class/net/$BR/brif"/*
+	[ "$#" = 2 ] || fail 'Lab RX requires an isolated two-port bridge'
+	iw dev "$WL" station dump >"$STATE/probe" || fail 'Cannot count test stations'
+	[ "$(grep -c '^Station ' "$STATE/probe")" = 1 ] ||
+		fail 'Lab RX requires exactly one test station on this AP'
+	grep -iEq "^Station $AM([[:space:]]|$)" "$STATE/probe" ||
+		fail 'Lab RX station does not match configured endpoint'
+}
+lab_warn() {
+	err 'LAB ONLY: autonomous protected RX skips host per-packet checks; encryption/replay/ordering of later hits are not attested.'
+	err 'Before normal service, reauthenticate with a fresh PTK or reboot the isolated spare AP, even after a failed start.'
+}
+lab_stats_ok() {
+	# Require each expected state field exactly once (never mistake a substring for a field).
+	x=$(cat "$STATS") || return 1
+	printf '%s\n' "$x" | awk '
+	{
+		for (i=1; i<=NF; i++) {
+			if ($i ~ /^lab_rx=/) { l++; a=($i == "lab_rx=1") }
+			if ($i ~ /^suspended=/) { s++; b=($i == "suspended=0") }
+			if ($i ~ /^quarantined=/) { q++; c=($i == "quarantined=0") }
+		}
+	}
+	END { exit !(NR==1 && l==1 && s==1 && q==1 && a && b && c) }'
+}
 check_port() {
 	port=$1
 	[ "$(cat "$SYS/class/net/$port/brport/state")" = 3 ] || fail "$port is not forwarding"
@@ -72,6 +105,9 @@ check_wifi() {
 }
 preflight() {
 	[ "$(cat "$MODE")" = off ] || fail 'PPE mode already in use; never replace another active session'
+	if [ "$LAB" = 0 ] && [ "$DIR" = wifi-to-lan ]; then
+		fail 'wifi-to-lan is available only through the explicit start-lab-rx command'
+	fi
 	[ -d "$SYS/class/net/$BR/bridge" ] || fail 'Not a Linux bridge'
 	[ -e "$SYS/class/net/$BR/brif/$WD" ] && [ -e "$SYS/class/net/$BR/brif/$WL" ] ||
 		fail 'Both devices must be direct ports of the selected bridge'
@@ -110,6 +146,7 @@ preflight() {
 	ucode "$INSPECT" fdb "$BR" "$WD" "$WM" <"$STATE/probe" &&
 		ucode "$INSPECT" fdb "$BR" "$WL" "$AM" <"$STATE/probe" ||
 		fail 'Warm both endpoint FDB entries on the software bridge, then retry'
+	if [ "$LAB" = 1 ]; then lab_preflight; fi
 }
 # One rule per device/protocol/priority. A random action cookie allows exact
 # recovery after interruption without blindly deleting other filters.
@@ -123,9 +160,11 @@ rules() {
 	case "$FAM" in both) protos='ip ipv6';; *) protos=$FAM;; esac
 	rc=0
 	for p in $protos; do
-		"$1" "$WD" "$WM" "$WL" "$AM" "$p" || rc=1
-		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
-		[ "$DIR" = both ] || continue
+		if [ "$DIR" != wifi-to-lan ]; then
+			"$1" "$WD" "$WM" "$WL" "$AM" "$p" || rc=1
+			[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
+		fi
+		[ "$DIR" != lan-to-wifi ] || continue
 		"$1" "$WL" "$AM" "$WD" "$WM" "$p" || rc=1
 		[ "$1" = install_rule ] && [ "$rc" = 1 ] && return 1
 	done
@@ -160,9 +199,9 @@ remove_rule() {
 revoke() {
 	mode=$(cat "$MODE") || return 1
 	case "$mode" in
-		"$BR") printf '%s\n' off >"$MODE" && [ "$(cat "$MODE")" = off ] || return 1;;
+		"$EXPECT_MODE") printf '%s\n' off >"$MODE" && [ "$(cat "$MODE")" = off ] || return 1;;
 		off) :;;
-		*) err 'Mode now belongs to another bridge; not touching its settings';;
+		*) err 'Mode now belongs to another session; not touching its settings'; return 1;;
 	esac
 	rules remove_rule || return 1
 	rm -f "$STATE/session"
@@ -170,7 +209,10 @@ revoke() {
 on_exit() {
 	original_status=$?
 	trap - EXIT HUP INT TERM
-	if [ "$rollback" = 1 ]; then revoke || err 'Rollback incomplete; run airoha-ap-bridge stop again'; fi
+	if [ "$rollback" = 1 ]; then
+		revoke || err 'Rollback incomplete; run airoha-ap-bridge stop again'
+		if [ "$LAB" = 1 ]; then lab_warn; fi
+	fi
 	rm -f "$STATE/probe" "$STATE/next"
 	exit "$original_status"
 }
@@ -178,23 +220,38 @@ start() {
 	[ ! -e "$STATE/session" ] || fail 'Existing or interrupted session; run status, then stop'
 	[ "$(cfg enabled)" = 1 ] || fail 'Disabled; configure explicit endpoints and set enabled=1 first'
 	config; preflight
+	EXPECT_MODE=$BR; SESSION_MODE=normal
+	if [ "$LAB" = 1 ]; then
+		EXPECT_MODE=lab-rx:$BR; SESSION_MODE=lab-rx
+		lab_warn
+	fi
 	COOKIE=$(tr -d '-' <"$PROC/sys/kernel/random/uuid")
-	printf '%s %s %s %s %s %s %s %s\n' "$BR" "$WD" "$WM" "$WL" "$AM" "$FAM" "$DIR" "$COOKIE" >"$STATE/next"
+	printf '%s %s %s %s %s %s %s %s %s\n' "$BR" "$WD" "$WM" "$WL" "$AM" "$FAM" "$DIR" "$COOKIE" "$SESSION_MODE" >"$STATE/next"
 	mv "$STATE/next" "$STATE/session"
 	rollback=1
-	ensure_clsact "$WD" || fail 'Unable to attach wired clsact'
-	if [ "$DIR" = both ]; then ensure_clsact "$WL" || fail 'Unable to attach Wi-Fi clsact'; fi
-	printf '%s\n' "$BR" >"$MODE" && [ "$(cat "$MODE")" = "$BR" ] || fail 'Driver rejected AP-only mode'
+	if [ "$DIR" != wifi-to-lan ]; then ensure_clsact "$WD" || fail 'Unable to attach wired clsact'; fi
+	if [ "$DIR" != lan-to-wifi ]; then ensure_clsact "$WL" || fail 'Unable to attach Wi-Fi clsact'; fi
+	printf '%s\n' "$EXPECT_MODE" >"$MODE" && [ "$(cat "$MODE")" = "$EXPECT_MODE" ] || fail 'Driver rejected AP-only mode'
 	rules install_rule || fail 'Cannot register all selected templates in hardware; reverting'
-	[ "$(cat "$MODE")" = "$BR" ] || fail 'Driver disarmed the bridge during setup'
+	[ "$(cat "$MODE")" = "$EXPECT_MODE" ] || fail 'Driver disarmed the bridge during setup'
+	if [ "$LAB" = 1 ]; then
+		lab_stats_ok || fail 'Lab mode not active or was suspended/quarantined during setup; reverting'
+	fi
 	rollback=0
-	echo 'Registered the requested hardware-only template(s). WPA/SAE Wi-Fi uplink stays on CPU.'
+	echo 'Registered the requested hardware-only template(s).'
+	if [ "$LAB" = 1 ]; then echo 'LAB RX ARMED: actual protected hardware hits remain unverified.'
+	else echo 'WPA/SAE Wi-Fi uplink stays on CPU.'; fi
 	echo 'A registered template or owned slot is NOT proof of a payload hit.'
 	cat "$STATS"
 }
 status_rule() { r=$(rule_state "$@") && printf '%s -> %s %s: %s\n' "$1" "$3" "$5" "$r"; }
 
-case "${1:-}" in check|start|status|stop) cmd=$1;; *) fail 'usage: airoha-ap-bridge {check|start|status|stop}';; esac
+LAB=0
+case "${1:-}" in
+	check|start|status|stop) cmd=$1;;
+	check-lab-rx|start-lab-rx) LAB=1; cmd=${1%-lab-rx};;
+	*) fail 'usage: airoha-ap-bridge {check|start|status|stop|check-lab-rx|start-lab-rx}';;
+esac
 [ "$#" = 1 ] || fail 'Unexpected arguments'
 mkdir -p "$STATE"
 exec 9>"$STATE/lock"
@@ -206,6 +263,23 @@ driver
 case "$cmd" in
 	check) config; preflight; echo 'Userspace checks passed. Driver, tc and packet delivery are not tested by check.';;
 	start) start;;
-	stop) if [ -e "$STATE/session" ]; then read_state; revoke || fail 'Could not confirm full revocation; keep mode off and retry stop'; echo 'Revoked session; unrelated qdiscs and policies left intact.'; else echo 'No owned session.'; fi;;
-	status) echo 'Protected Wi-Fi uplink remains CPU-forwarded; owned_* are slots, not hits or bytes.'; printf 'driver mode: '; cat "$MODE"; cat "$STATS"; if [ -e "$STATE/session" ]; then read_state; rules status_rule; else echo 'No owned session.'; fi;;
+	stop)
+		if [ -e "$STATE/session" ]; then
+			read_state
+			if [ "$LAB" = 1 ]; then lab_warn; fi
+			revoke || fail 'Could not confirm full revocation; keep isolated, retry stop or reboot spare AP'
+			echo 'Revoked session; unrelated qdiscs and policies left intact.'
+		else
+			case "$(cat "$MODE")" in lab-rx:*) lab_warn;; esac
+			echo 'No owned session.'
+		fi;;
+	status)
+		if [ -e "$STATE/session" ]; then read_state; fi
+		mode=$(cat "$MODE") || fail 'Could not read driver mode'
+		case "$mode" in
+			lab-rx:*) lab_warn;;
+			*) if [ "$LAB" = 1 ]; then lab_warn; else echo 'Protected Wi-Fi uplink remains CPU-forwarded.'; fi;;
+		esac
+		echo 'owned_* are slots, not hits or bytes.'; printf 'driver mode: %s\n' "$mode"; cat "$STATS"
+		if [ -e "$STATE/session" ]; then rules status_rule; else echo 'No owned session.'; fi;;
 esac

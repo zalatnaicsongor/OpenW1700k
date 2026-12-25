@@ -91,6 +91,41 @@ nft flowtable, masquerade pass-through, or software TC redirect as a workaround.
   station movement, FDB ageing or another invalidation, check status, revoke
   and rerun checks before manually arming again. Never auto-reapply on a timer.
 
+## Separate protected-native RX lab experiment
+
+Ordinary `start` and the default configuration retain the protected receive
+refusal above. This image also has an explicitly separate `start-lab-rx`
+command, restricted to an **isolated spare W1700K**, direct LAN2 (GDM4), a
+single secured three-address AP/station and one wired peer. The kernel checks
+its exact hardware/board and native-key prerequisites. Do not use this on a
+serving household AP, guest network, or uplink carrying other clients' data.
+Set `direction 'wifi-to-lan'` for the first RX-only experiment; `both` is
+optional and can fail independently because the downlink path has its own
+requirements. An ordinary `start` cannot opt into lab RX just because this
+configuration value was saved. No mode is automatically armed.
+
+This mode deliberately allows actual autonomous native radio→PPE→GDM4 binds
+when a *sampled host-received* frame passes strict eligibility. Subsequent
+hardware hits do **not** go through the normal host RX replay, ordering or
+all other frame-admission checks. The native key is a MAC/physical-origin/IP
+EtherType class, not a per-packet cryptographic, TID, MLO-link or key-epoch
+credential. The radio firmware may independently enforce some of those
+checks; equivalent coverage is unverified. In particular **replay, ordering,
+security or data-integrity failures are possible**, including replay exposure
+after stopping until a fresh key is installed. No claim is made that this
+matches vendor security or that any packets accelerate on real silicon.
+
+Operational details and acceptance criteria are in
+[`scripts/testing/airoha-protected-native-lab-rx.md`](../../../scripts/testing/airoha-protected-native-lab-rx.md).
+`start-lab-rx` requires the existing `enabled=1`, checks one station and two
+bridge ports, verifies explicit driver lab mode and refuses startup if the
+kernel reports suspended/quarantined. `status` and `stop` distinguish lab
+sessions from ordinary mode. Stop, confirm hardware revocation, then remove
+and reauthenticate the test client with a genuinely fresh PTK (prefer
+rebooting the spare AP) before returning it to normal service. Do this even
+after a failed or interrupted start, because some packets may already have
+bypassed the host PN watermark. Never auto-rearm following invalidation.
+
 ## Dependencies and tests
 
 The helper pulls tc-full and ip-bridge, kmod-sched-flower (and sched-core
