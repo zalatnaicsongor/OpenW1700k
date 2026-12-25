@@ -1,0 +1,1134 @@
+Subject: [PATCH] net: airoha: retire stale PPE bindings on path changes
+
+The vendor driver clears bound entries when its Wi-Fi peer changes. Track
+the owner of each hardware slot so a new bind cannot hide an older one
+and an aged-out entry cannot later clear a slot that another flow owns.
+Use the receiving station and the WDMA peer as separate lifetime inputs.
+
+Retire templates and slots when bridge VLAN settings change or a Wi-Fi
+station invalidates its forwarding context. Fence delayed flowtable
+replace work with the time when Linux first resolved the path. Ask
+netfilter to retire both tuples when the driver reports a stale rule.
+
+An SRAM timeout leaves the command's outcome unknown. Disable SRAM and
+DRAM lookups through the independent table control registers, read back
+the disable and quarantine the tables until the hardware is initialised
+again. Leave the PPE CPU-port routing active for normal forwarding.
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -984,7 +984,7 @@
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
++					     NULL);
+ 
+ 		done++;
+ 		napi_gro_receive(&q->napi, q->skb);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -532,7 +532,14 @@
+ 	};
+ 
+ 	struct hlist_node l2_subflow_node; /* PPE L2 subflow entry */
++	struct list_head rules_node;
+ 	u32 hash;
++	bool retired;
++	bool wifi_rx;
++	int wifi_wcid;
++	u64 path_stamp;
++	u8 wifi_source[ETH_ALEN];
++	u8 wifi_dest[ETH_ALEN];
+ 
+ 	struct airoha_foe_stats64 stats;
+ 	enum airoha_flow_entry_type type;
+@@ -552,6 +559,7 @@
+ 	u8 queue;
+ 	u16 wcid;
+ 	u8 bss;
++	u8 peer[ETH_ALEN];
+ };
+ 
+ /* RX queue to IRQ mapping: BIT(q) in IRQ(n) */
+@@ -642,8 +650,15 @@
+ 	dma_addr_t foe_dma;
+ 
+ 	struct rhashtable l2_flows;
++	struct list_head rules;
++	struct notifier_block vlan_notifier;
++	u64 vlan_stamp;
++	u64 wifi_stamp;
+ 
+ 	struct hlist_head *foe_flow;
++	struct airoha_flow_table_entry **owners;
++	bool invalidating;
++	bool lookup_quarantined;
+ 	u16 *foe_check_time;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+@@ -767,7 +782,7 @@
+ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan);
++			  u16 hash, const u8 *peer);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_init(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -4,6 +4,7 @@
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
+ 
++#include <linux/if_vlan.h>
+ #include <linux/ip.h>
+ #include <linux/ipv6.h>
+ #include <linux/of_platform.h>
+@@ -22,6 +23,8 @@
+  */
+ DEFINE_MUTEX(flow_offload_mutex);
+ static DEFINE_SPINLOCK(ppe_lock);
++
++#define AIROHA_FOE_INVALID_HASH	U16_MAX
+ 
+ static const struct rhashtable_params airoha_flow_table_params = {
+ 	.head_offset = offsetof(struct airoha_flow_table_entry, node),
+@@ -316,6 +319,7 @@
+ 	info->idx = path->mtk_wdma.wdma_idx;
+ 	info->bss = path->mtk_wdma.bss;
+ 	info->wcid = path->mtk_wdma.wcid;
++	ether_addr_copy(info->peer, path->mtk_wdma.peer);
+ 
+ 	return 0;
+ }
+@@ -348,7 +352,8 @@
+ 					struct airoha_foe_entry *hwe,
+ 					struct net_device *netdev, int type,
+ 					struct airoha_flow_data *data,
+-					int l4proto, u8 dsfield)
++					int l4proto, u8 dsfield,
++					struct airoha_wdma_info *wifi)
+ {
+ 	u32 qdata = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f), ports_pad, val;
+ 	int wlan_etype = -EINVAL, dsa_port = airoha_get_dsa_port(&netdev);
+@@ -377,6 +382,7 @@
+ 			       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT,
+ 					  FE_PSE_PORT_CDM4);
+ 			qdata |= FIELD_PREP(AIROHA_FOE_ACTDP, info.bss);
++			*wifi = info;
+ 			wlan_etype = FIELD_PREP(AIROHA_FOE_MAC_WDMA_BAND,
+ 						info.idx) |
+ 				     FIELD_PREP(AIROHA_FOE_MAC_WDMA_WCID,
+@@ -641,9 +647,9 @@
+ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+ 					     struct airoha_npu *npu,
+ 					     struct airoha_foe_entry *hwe,
+-					     u32 hash)
+-{
+-	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1);
++					     u32 hash, u32 ib1)
++{
++	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, ib1);
+ 	u32 index, pse_port, val, *data, *ib2, *meter;
+ 	int ppe_num_stats_entries;
+ 	u8 nbq;
+@@ -775,86 +781,154 @@
+ 					REG_PPE_RAM_CTRL(ppe2));
+ }
+ 
++/* The table-enable registers are independent of the SRAM command port.
++ * Keep the PPE and its CPU-port routing enabled for packets that miss.
++ */
++static void airoha_ppe_quarantine_tables(struct airoha_ppe *ppe)
++{
++	const u32 mask = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	struct airoha_eth *eth = ppe->eth;
++	int i;
++
++	lockdep_assert_held(&ppe_lock);
++
++	WRITE_ONCE(ppe->lookup_quarantined, true);
++	for (i = 0; i < eth->soc->num_ppe; i++) {
++		u32 reg = REG_PPE_TB_HASH_CFG(i);
++
++		airoha_fe_clear(eth, reg, mask);
++		if (airoha_fe_rr(eth, reg) & mask)
++			dev_crit_ratelimited(eth->dev,
++					     "PPE%d table disable did not take effect\n",
++					     i);
++	}
++}
++
++static void airoha_ppe_foe_write_failed(struct airoha_ppe *ppe, u32 hash,
++					int err)
++{
++	dev_err_ratelimited(ppe->eth->dev,
++			    "PPE slot %u write failed (%d), disabling table lookups\n",
++			    hash, err);
++	airoha_ppe_quarantine_tables(ppe);
++}
++
+ static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
+ 				       struct airoha_foe_entry *e,
+ 				       u32 hash, bool rx_wlan)
+ {
+-	u32 sram_num_entries = airoha_ppe_get_total_sram_num_entries(ppe);
+ 	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
+ 	u32 ts = airoha_ppe_get_timestamp(ppe);
+-	struct airoha_eth *eth = ppe->eth;
+ 	struct airoha_npu *npu;
+-	int err = 0;
++	int err = -ENODEV;
++
++	rcu_read_lock();
++
++	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu)
++		goto unlock;
+ 
+ 	memcpy(&hwe->d, &e->d, sizeof(*hwe) - sizeof(hwe->ib1));
+-	wmb();
+-
+ 	e->ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
+ 	e->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, ts);
+-	hwe->ib1 = e->ib1;
+-
+-	rcu_read_lock();
+-
+-	npu = rcu_dereference(eth->npu);
+-	if (!npu) {
+-		err = -ENODEV;
+-		goto unlock;
+-	}
+ 
+ 	if (!rx_wlan)
+-		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash);
+-
+-	if (hash < sram_num_entries)
++		airoha_ppe_foe_flow_stats_update(ppe, npu, hwe, hash, e->ib1);
++
++	dma_wmb();
++	WRITE_ONCE(hwe->ib1, e->ib1);
++
++	err = 0;
++	if (hash < airoha_ppe_get_total_sram_num_entries(ppe)) {
+ 		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
++		if (err)
++			airoha_ppe_foe_write_failed(ppe, hash, err);
++	}
+ unlock:
+ 	rcu_read_unlock();
+ 
+ 	return err;
+ }
+ 
++static void airoha_ppe_foe_forget_slot(struct airoha_ppe *ppe,
++				       struct airoha_flow_table_entry *e)
++{
++	lockdep_assert_held(&ppe_lock);
++
++	ppe->owners[e->hash] = NULL;
++	e->hash = AIROHA_FOE_INVALID_HASH;
++}
++
++static void airoha_ppe_foe_invalidate_slot(struct airoha_ppe *ppe,
++					   struct airoha_flow_table_entry *e)
++{
++	u32 hash = e->hash;
++	struct airoha_foe_entry *hwe;
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++
++	if (hash == AIROHA_FOE_INVALID_HASH)
++		return;
++
++	/* After an uncertain command, the entire table stays quarantined
++	 * until the hardware is reinitialised. Do not write to it again.
++	 */
++	if (ppe->lookup_quarantined)
++		goto forget;
++
++	hwe = ppe->foe + hash * sizeof(*hwe);
++	WRITE_ONCE(hwe->ib1, 0);
++	if (hash < airoha_ppe_get_total_sram_num_entries(ppe)) {
++		err = airoha_ppe_foe_commit_sram_entry(ppe, hash);
++		if (err)
++			airoha_ppe_foe_write_failed(ppe, hash, err);
++	}
++forget:
++	airoha_ppe_foe_forget_slot(ppe, e);
++}
++
+ static void airoha_ppe_foe_remove_flow(struct airoha_ppe *ppe,
+ 				       struct airoha_flow_table_entry *e)
+ {
+ 	lockdep_assert_held(&ppe_lock);
+ 
+ 	hlist_del_init(&e->list);
+-	if (e->hash != 0xffff) {
+-		e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_STATE;
+-		e->data.ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE,
+-					  AIROHA_FOE_STATE_INVALID);
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, e->hash, false);
+-		e->hash = 0xffff;
+-	}
++	airoha_ppe_foe_invalidate_slot(ppe, e);
+ 	if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+ 		hlist_del_init(&e->l2_subflow_node);
+ 		kfree(e);
+ 	}
+ }
+ 
+-static void airoha_ppe_foe_remove_l2_flow(struct airoha_ppe *ppe,
+-					  struct airoha_flow_table_entry *e)
+-{
+-	struct hlist_head *head = &e->l2_flows;
++static void airoha_ppe_foe_retire_rule(struct airoha_ppe *ppe,
++				       struct airoha_flow_table_entry *e)
++{
++	struct airoha_flow_table_entry *subflow;
+ 	struct hlist_node *n;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 
+-	rhashtable_remove_fast(&ppe->l2_flows, &e->l2_node,
+-			       airoha_l2_flow_table_params);
+-	hlist_for_each_entry_safe(e, n, head, l2_subflow_node)
++	if (e->retired)
++		return;
++
++	if (e->type == FLOW_TYPE_L2) {
++		rhashtable_remove_fast(&ppe->l2_flows, &e->l2_node,
++				       airoha_l2_flow_table_params);
++		hlist_for_each_entry_safe(subflow, n, &e->l2_flows, l2_subflow_node)
++			airoha_ppe_foe_remove_flow(ppe, subflow);
++	} else {
+ 		airoha_ppe_foe_remove_flow(ppe, e);
++	}
++
++	WRITE_ONCE(e->retired, true);
+ }
+ 
+ static void airoha_ppe_foe_flow_remove_entry(struct airoha_ppe *ppe,
+ 					     struct airoha_flow_table_entry *e)
+ {
+ 	spin_lock_bh(&ppe_lock);
+-
+-	if (e->type == FLOW_TYPE_L2)
+-		airoha_ppe_foe_remove_l2_flow(ppe, e);
+-	else
+-		airoha_ppe_foe_remove_flow(ppe, e);
+-
++	airoha_ppe_foe_retire_rule(ppe, e);
+ 	spin_unlock_bh(&ppe_lock);
+ }
+ 
+@@ -866,7 +940,7 @@
+ 	u32 mask = AIROHA_FOE_IB1_BIND_PACKET_TYPE | AIROHA_FOE_IB1_BIND_UDP;
+ 	struct airoha_foe_entry *hwe_p, hwe;
+ 	struct airoha_flow_table_entry *f;
+-	int type;
++	int type, err;
+ 
+ 	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe_p)
+@@ -875,10 +949,6 @@
+ 	f = kzalloc(sizeof(*f), GFP_ATOMIC);
+ 	if (!f)
+ 		return -ENOMEM;
+-
+-	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+-	f->type = FLOW_TYPE_L2_SUBFLOW;
+-	f->hash = hash;
+ 
+ 	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+ 	hwe.ib1 = (hwe.ib1 & mask) | (e->data.ib1 & ~mask);
+@@ -902,7 +972,16 @@
+ 	}
+ 
+ 	hwe.bridge.data = e->data.bridge.data;
+-	airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	err = airoha_ppe_foe_commit_entry(ppe, &hwe, hash, rx_wlan);
++	if (err) {
++		kfree(f);
++		return err;
++	}
++
++	f->type = FLOW_TYPE_L2_SUBFLOW;
++	f->hash = hash;
++	ppe->owners[hash] = f;
++	hlist_add_head(&f->l2_subflow_node, &e->l2_flows);
+ 
+ 	return 0;
+ }
+@@ -914,7 +993,7 @@
+ 	struct metadata_dst *md_dst = skb_metadata_dst(skb);
+ 	struct dsa_port *udp;
+ 
+-	if (md_dst && md_dst->type == METADATA_HW_PORT_MUX && ndev->dsa_ptr) {
++	if (ndev && md_dst && md_dst->type == METADATA_HW_PORT_MUX && ndev->dsa_ptr) {
+ 		udp = dsa_to_port(ndev->dsa_ptr->ds,
+ 				  md_dst->u.port_info.port_id);
+ 		if (udp && dsa_port_is_user(udp) && udp->user)
+@@ -960,54 +1039,92 @@
+ 	return false;
+ }
+ 
++static bool airoha_ppe_foe_wlan_current(struct airoha_ppe *ppe,
++					struct airoha_flow_table_entry *e,
++					const u8 *peer)
++{
++	if (!peer)
++		return true;
++
++	if (is_valid_ether_addr(e->wifi_source)) {
++		if (ether_addr_equal(e->wifi_source, peer))
++			return true;
++	} else if (!e->path_stamp || e->path_stamp > ppe->wifi_stamp) {
++		e->wifi_rx = true;
++		ether_addr_copy(e->wifi_source, peer);
++		return true;
++	}
++
++	/* A rule prepared before the peer changed, or already assigned
++	 * to another receiving station, needs a fresh path.
++	 */
++	airoha_ppe_foe_retire_rule(ppe, e);
++	return false;
++}
++
+ static void airoha_ppe_foe_insert_entry(struct airoha_ppe *ppe,
+ 					struct sk_buff *skb,
+-					u32 hash, bool rx_wlan)
+-{
+-	struct airoha_flow_table_entry *e;
++					u32 hash, const u8 *peer)
++{
++	struct airoha_flow_table_entry *e, *match = NULL;
+ 	struct airoha_foe_bridge br = {};
+ 	struct airoha_foe_entry *hwe;
+-	bool commit_done = false;
+-	struct hlist_node *n;
+-	u32 index, state, ingress = airoha_ppe_foe_ingress(skb);
++	u32 index, state;
+ 
+ 	spin_lock_bh(&ppe_lock);
++
++	if (ppe->invalidating || ppe->lookup_quarantined)
++		goto unlock;
+ 
+ 	hwe = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (!hwe)
+ 		goto unlock;
+ 
+ 	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+-	if (state == AIROHA_FOE_STATE_BIND)
++	if (state != AIROHA_FOE_STATE_UNBIND)
+ 		goto unlock;
+ 
++	e = ppe->owners[hash];
++	if (e) {
++		/* Hardware already aged out this binding. */
++		airoha_ppe_foe_forget_slot(ppe, e);
++		if (e->type == FLOW_TYPE_L2_SUBFLOW)
++			airoha_ppe_foe_remove_flow(ppe, e);
++	}
++
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+-	hlist_for_each_entry_safe(e, n, &ppe->foe_flow[index], list) {
+-		if (e->type == FLOW_TYPE_L2_SUBFLOW) {
+-			state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, hwe->ib1);
+-			if (state != AIROHA_FOE_STATE_BIND) {
+-				e->hash = 0xffff;
+-				airoha_ppe_foe_remove_flow(ppe, e);
+-			}
+-			continue;
+-		}
+-
++	hlist_for_each_entry(e, &ppe->foe_flow[index], list) {
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+ 			continue;
+ 
+-		airoha_ppe_foe_commit_entry(ppe, &e->data, hash, rx_wlan);
+-		commit_done = true;
+-		e->hash = hash;
+-	}
+-
+-	if (commit_done)
++		if (match)
++			goto unlock;
++		match = e;
++	}
++
++	if (match) {
++		if (!airoha_ppe_foe_wlan_current(ppe, match, peer))
++			goto unlock;
++
++		/* A rule owns at most one slot. Retire its old binding before
++		 * publishing the new one.
++		 */
++		airoha_ppe_foe_invalidate_slot(ppe, match);
++		if (!ppe->lookup_quarantined &&
++		    !airoha_ppe_foe_commit_entry(ppe, &match->data, hash, !!peer)) {
++			match->hash = hash;
++			ppe->owners[hash] = match;
++		}
+ 		goto unlock;
++	}
+ 
+ 	airoha_ppe_foe_set_bridge_addrs(&br, eth_hdr(skb));
+ 	e = rhashtable_lookup_fast(&ppe->l2_flows, &br,
+ 				   airoha_l2_flow_table_params);
+-	if (e && !airoha_ppe_foe_l2_claim(ppe, e, ingress))
+-		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, rx_wlan);
++	if (e && airoha_ppe_foe_wlan_current(ppe, e, peer) &&
++	    !airoha_ppe_foe_l2_claim(ppe, e, airoha_ppe_foe_ingress(skb)) &&
++	    !ppe->lookup_quarantined)
++		airoha_ppe_foe_commit_subflow_entry(ppe, e, hash, !!peer);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -1017,31 +1134,27 @@
+ 				    struct airoha_flow_table_entry *e)
+ {
+ 	struct airoha_flow_table_entry *prev;
+-	bool refuse;
++	int err;
+ 
+ 	e->type = FLOW_TYPE_L2;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	prev = rhashtable_lookup_fast(&ppe->l2_flows, &e->data.bridge,
+-				      airoha_l2_flow_table_params);
+-	refuse = prev && airoha_ppe_foe_l2_claim(ppe, prev,
+-						 e->ingress_dev_idx);
++				     airoha_l2_flow_table_params);
++	if (!prev) {
++		err = rhashtable_insert_fast(&ppe->l2_flows, &e->l2_node,
++					     airoha_l2_flow_table_params);
++	} else if (airoha_ppe_foe_l2_claim(ppe, prev, e->ingress_dev_idx)) {
++		err = -EOPNOTSUPP;
++	} else {
++		err = rhashtable_replace_fast(&ppe->l2_flows, &prev->l2_node,
++					      &e->l2_node, airoha_l2_flow_table_params);
++		if (!err)
++			airoha_ppe_foe_retire_rule(ppe, prev);
++	}
+ 	spin_unlock_bh(&ppe_lock);
+ 
+-	if (refuse)
+-		return -EOPNOTSUPP;
+-
+-	prev = rhashtable_lookup_get_insert_fast(&ppe->l2_flows, &e->l2_node,
+-						 airoha_l2_flow_table_params);
+-	if (!prev)
+-		return 0;
+-
+-	if (IS_ERR(prev))
+-		return PTR_ERR(prev);
+-
+-	return rhashtable_replace_fast(&ppe->l2_flows, &prev->l2_node,
+-				       &e->l2_node,
+-				       airoha_l2_flow_table_params);
++	return err;
+ }
+ 
+ static int airoha_ppe_foe_flow_commit_entry(struct airoha_ppe *ppe,
+@@ -1050,13 +1163,12 @@
+ 	int type = FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, e->data.ib1);
+ 	u32 hash;
+ 
++	e->hash = AIROHA_FOE_INVALID_HASH;
+ 	if (type == PPE_PKT_TYPE_BRIDGE)
+ 		return airoha_ppe_foe_l2_flow_commit_entry(ppe, e);
+ 
+ 	hash = airoha_ppe_foe_get_entry_hash(ppe, &e->data);
+ 	e->type = FLOW_TYPE_L4;
+-	e->hash = 0xffff;
+-
+ 	spin_lock_bh(&ppe_lock);
+ 	hlist_add_head(&e->list, &ppe->foe_flow[hash]);
+ 	spin_unlock_bh(&ppe_lock);
+@@ -1104,8 +1216,8 @@
+ 
+ 		ib1 = READ_ONCE(hwe->ib1);
+ 		state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
+-		if (state != AIROHA_FOE_STATE_BIND) {
+-			iter->hash = 0xffff;
++		if (state == AIROHA_FOE_STATE_INVALID || state == AIROHA_FOE_STATE_UNBIND) {
++			airoha_ppe_foe_forget_slot(ppe, iter);
+ 			airoha_ppe_foe_remove_flow(ppe, iter);
+ 			continue;
+ 		}
+@@ -1123,58 +1235,69 @@
+ static void airoha_ppe_foe_flow_entry_update(struct airoha_ppe *ppe,
+ 					     struct airoha_flow_table_entry *e)
+ {
+-	struct airoha_foe_entry *hwe_p, hwe = {};
+-
+-	spin_lock_bh(&ppe_lock);
++	struct airoha_foe_entry *hwe;
++	u32 ib1, state;
++
++	lockdep_assert_held(&ppe_lock);
+ 
+ 	if (e->type == FLOW_TYPE_L2) {
+ 		airoha_ppe_foe_flow_l2_entry_update(ppe, e);
+-		goto unlock;
+-	}
+-
+-	if (e->hash == 0xffff)
+-		goto unlock;
+-
+-	hwe_p = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
+-	if (!hwe_p)
+-		goto unlock;
+-
+-	memcpy(&hwe, hwe_p, sizeof(*hwe_p));
+-	if (!airoha_ppe_foe_compare_entry(e, &hwe)) {
+-		e->hash = 0xffff;
+-		goto unlock;
+-	}
+-
+-	e->data.ib1 = hwe.ib1;
+-unlock:
+-	spin_unlock_bh(&ppe_lock);
+-}
+-
+-static int airoha_ppe_entry_idle_time(struct airoha_ppe *ppe,
+-				      struct airoha_flow_table_entry *e)
+-{
+-	airoha_ppe_foe_flow_entry_update(ppe, e);
+-
+-	return airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
++		return;
++	}
++
++	if (e->hash == AIROHA_FOE_INVALID_HASH)
++		return;
++
++	hwe = airoha_ppe_foe_get_entry_locked(ppe, e->hash);
++	if (!hwe)
++		return;
++
++	ib1 = READ_ONCE(hwe->ib1);
++	state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, ib1);
++	if (state == AIROHA_FOE_STATE_INVALID || state == AIROHA_FOE_STATE_UNBIND) {
++		airoha_ppe_foe_forget_slot(ppe, e);
++		return;
++	}
++
++	e->data.ib1 &= ~AIROHA_FOE_IB1_BIND_TIMESTAMP;
++	e->data.ib1 |= ib1 & AIROHA_FOE_IB1_BIND_TIMESTAMP;
++}
++
++static bool airoha_ppe_rule_stale(struct airoha_ppe *ppe,
++				  struct airoha_flow_table_entry *e)
++{
++	return READ_ONCE(e->retired) || READ_ONCE(ppe->lookup_quarantined);
+ }
+ 
+ static int airoha_ppe_flow_offload_replace(struct airoha_eth *eth,
+ 					   struct flow_cls_offload *f)
+ {
+ 	struct flow_rule *rule = flow_cls_offload_flow_rule(f);
++	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e;
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct net_device *idev;
++#endif
+ 	struct airoha_flow_data data = {};
++	struct airoha_wdma_info wifi = { .wcid = U16_MAX };
+ 	struct net_device *odev = NULL;
+ 	struct flow_action_entry *act;
+ 	struct flow_match_meta meta;
+ 	u8 dsfield = 0, l4proto = 0;
+ 	struct airoha_foe_entry hwe;
+ 	int err, i, offload_type;
++	u64 stamp = f->flowtable_path_stamp;
+ 	u16 addr_type = 0;
+ 
+-	if (rhashtable_lookup(&eth->flow_table, &f->cookie,
+-			      airoha_flow_table_params))
+-		return -EEXIST;
++	e = rhashtable_lookup(&eth->flow_table, &f->cookie,
++			      airoha_flow_table_params);
++	if (e)
++		return airoha_ppe_rule_stale(ppe, e) ? -ESTALE : -EEXIST;
++
++	if (READ_ONCE(ppe->lookup_quarantined))
++		return -EOPNOTSUPP;
++	if (stamp && stamp <= ppe->vlan_stamp)
++		return -ESTALE;
+ 
+ 	if (!flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_META))
+ 		return -EOPNOTSUPP;
+@@ -1274,8 +1397,11 @@
+ 	    !is_valid_ether_addr(data.eth.h_dest))
+ 		return -EINVAL;
+ 
++	if (!odev)
++		return -EOPNOTSUPP;
++
+ 	err = airoha_ppe_foe_entry_prepare(eth, &hwe, odev, offload_type,
+-					   &data, l4proto, dsfield);
++					   &data, l4proto, dsfield, &wifi);
+ 	if (err)
+ 		return err;
+ 
+@@ -1350,9 +1476,28 @@
+ 	e->cookie = f->cookie;
+ 	e->ingress_dev_idx = meta.key->ingress_ifindex;
+ 	e->ingress_stamp = jiffies;
++	e->path_stamp = stamp;
++	e->wifi_wcid = wifi.wcid == U16_MAX ? -1 : wifi.wcid;
++	if (is_valid_ether_addr(wifi.peer))
++		ether_addr_copy(e->wifi_dest, wifi.peer);
++	else
++		ether_addr_copy(e->wifi_dest, data.eth.h_dest);
++
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	rcu_read_lock();
++	idev = dev_get_by_index_rcu(dev_net(odev), e->ingress_dev_idx);
++	e->wifi_rx = idev && idev->ieee80211_ptr;
++	rcu_read_unlock();
++#endif
++
++	if (stamp && stamp <= ppe->wifi_stamp && (e->wifi_rx || e->wifi_wcid >= 0)) {
++		err = -ESTALE;
++		goto free_entry;
++	}
++
+ 	memcpy(&e->data, &hwe, sizeof(e->data));
+ 
+-	err = airoha_ppe_foe_flow_commit_entry(eth->ppe, e);
++	err = airoha_ppe_foe_flow_commit_entry(ppe, e);
+ 	if (err)
+ 		goto free_entry;
+ 
+@@ -1361,6 +1506,8 @@
+ 	if (err < 0)
+ 		goto remove_foe_entry;
+ 
++	list_add_tail(&e->rules_node, &ppe->rules);
++
+ 	return 0;
+ 
+ remove_foe_entry:
+@@ -1382,6 +1529,7 @@
+ 		return -ENOENT;
+ 
+ 	airoha_ppe_foe_flow_remove_entry(eth->ppe, e);
++	list_del(&e->rules_node);
+ 	rhashtable_remove_fast(&eth->flow_table, &e->node,
+ 			       airoha_flow_table_params);
+ 	kfree(e);
+@@ -1427,6 +1575,7 @@
+ static int airoha_ppe_flow_offload_stats(struct airoha_eth *eth,
+ 					 struct flow_cls_offload *f)
+ {
++	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e;
+ 	u32 idle;
+ 
+@@ -1435,10 +1584,15 @@
+ 	if (!e)
+ 		return -ENOENT;
+ 
+-	idle = airoha_ppe_entry_idle_time(eth->ppe, e);
++	if (airoha_ppe_rule_stale(ppe, e))
++		return -ESTALE;
++
++	spin_lock_bh(&ppe_lock);
++	airoha_ppe_foe_flow_entry_update(ppe, e);
++	idle = airoha_ppe_get_entry_idle_time(ppe, e->data.ib1);
+ 	f->stats.lastused = jiffies - idle * HZ;
+ 
+-	if (e->hash != 0xffff) {
++	if (e->hash != AIROHA_FOE_INVALID_HASH) {
+ 		struct airoha_foe_stats64 stats = {};
+ 
+ 		airoha_ppe_foe_entry_get_stats(eth->ppe, e->hash, &stats);
+@@ -1446,6 +1600,7 @@
+ 		f->stats.bytes += (stats.bytes - e->stats.bytes);
+ 		e->stats = stats;
+ 	}
++	spin_unlock_bh(&ppe_lock);
+ 
+ 	return 0;
+ }
+@@ -1585,14 +1740,93 @@
+ 	return err;
+ }
+ 
++/* Freeze packet-driven binding while removing each affected rule. The
++ * mutex prevents TC replace/destroy from changing the rule list.
++ */
++static void airoha_ppe_invalidate_rules(struct airoha_ppe *ppe, bool wifi,
++					const u8 *addr, int wcid)
++{
++	struct airoha_flow_table_entry *e;
++
++	mutex_lock(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	if (wifi)
++		ppe->wifi_stamp = ktime_get_ns();
++	else
++		ppe->vlan_stamp = ktime_get_ns();
++
++	if (ppe->lookup_quarantined)
++		airoha_ppe_quarantine_tables(ppe);
++
++	ppe->invalidating = true;
++	spin_unlock_bh(&ppe_lock);
++
++	list_for_each_entry(e, &ppe->rules, rules_node) {
++		spin_lock_bh(&ppe_lock);
++		/* Pending Wi-Fi ingress rules may lack a receiving peer.
++		 * Retire those conservatively along with the affected peer.
++		 */
++		if (!wifi ||
++		    (e->wifi_rx && (!addr || !is_valid_ether_addr(e->wifi_source) ||
++				    ether_addr_equal(e->wifi_source, addr))) ||
++		    (e->wifi_wcid >= 0 && (!addr || e->wifi_wcid == wcid ||
++					  ether_addr_equal(e->wifi_dest, addr))))
++			airoha_ppe_foe_retire_rule(ppe, e);
++		spin_unlock_bh(&ppe_lock);
++		cond_resched();
++	}
++
++	spin_lock_bh(&ppe_lock);
++	ppe->invalidating = false;
++	spin_unlock_bh(&ppe_lock);
++	mutex_unlock(&flow_offload_mutex);
++}
++
++static void airoha_ppe_invalidate_wlan(struct airoha_ppe_dev *dev,
++				       const u8 *addr, int wcid)
++{
++	airoha_ppe_invalidate_rules(dev->priv, true, addr, wcid);
++}
++
++static int airoha_ppe_vlan_event(struct notifier_block *nb,
++				 unsigned long event, void *ptr)
++{
++	struct airoha_ppe *ppe = container_of(nb, struct airoha_ppe, vlan_notifier);
++	struct net_device *dev = netdev_notifier_info_to_dev(ptr);
++
++	switch (event) {
++	case NETDEV_VLAN_CHANGE:
++		break;
++	case NETDEV_UNREGISTER:
++		if (!is_vlan_dev(dev))
++			return NOTIFY_DONE;
++		break;
++	case NETDEV_CHANGEUPPER: {
++		struct netdev_notifier_changeupper_info *info = ptr;
++
++		if (!is_vlan_dev(info->upper_dev) &&
++		    !netif_is_bridge_master(info->upper_dev))
++			return NOTIFY_DONE;
++		break;
++	}
++	default:
++		return NOTIFY_DONE;
++	}
++
++	/* A flattened FOE rule does not retain every bridge/VLAN upper. */
++	airoha_ppe_invalidate_rules(ppe, false, NULL, -1);
++
++	return NOTIFY_DONE;
++}
++
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+-			  u16 hash, bool rx_wlan)
++			  u16 hash, const u8 *peer)
+ {
+ 	struct airoha_ppe *ppe = dev->priv;
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+ 	u16 now, diff;
+ 
+-	if (hash > ppe_hash_mask)
++	if (hash > ppe_hash_mask || READ_ONCE(ppe->lookup_quarantined))
+ 		return;
+ 
+ 	now = (u16)jiffies;
+@@ -1601,7 +1835,7 @@
+ 		return;
+ 
+ 	ppe->foe_check_time[hash] = now;
+-	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
++	airoha_ppe_foe_insert_entry(ppe, skb, hash, peer);
+ }
+ 
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
+@@ -1691,6 +1925,9 @@
+ 
+ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
++	ppe->dev.ops.invalidate_wlan = airoha_ppe_invalidate_wlan;
++	ppe->vlan_notifier.notifier_call = airoha_ppe_vlan_event;
++	INIT_LIST_HEAD(&ppe->rules);
+ 	ppe->dev.priv = ppe;
+ 	ppe->eth = eth;
+ 	eth->ppe = ppe;
+@@ -1706,6 +1943,11 @@
+ 				     ppe_num_entries * sizeof(*ppe->foe_flow),
+ 				     GFP_KERNEL);
+ 	if (!ppe->foe_flow)
++		return -ENOMEM;
++
++	ppe->owners = devm_kcalloc(eth->dev, ppe_num_entries,
++				   sizeof(*ppe->owners), GFP_KERNEL);
++	if (!ppe->owners)
+ 		return -ENOMEM;
+ 
+ 	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
+@@ -1740,8 +1982,14 @@
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
+ 
++	err = register_netdevice_notifier(&ppe->vlan_notifier);
++	if (err)
++		goto error_debugfs_remove;
++
+ 	return 0;
+ 
++error_debugfs_remove:
++	debugfs_remove(ppe->debugfs_dir);
+ error_l2_flow_table_destroy:
+ 	rhashtable_destroy(&ppe->l2_flows);
+ error_flow_table_destroy:
+@@ -1752,7 +2000,12 @@
+ 
+ void airoha_ppe_deinit(struct airoha_eth *eth)
+ {
++	struct airoha_ppe *ppe = eth->ppe;
++	struct airoha_flow_table_entry *e, *next;
+ 	struct airoha_npu *npu;
++
++	unregister_netdevice_notifier(&ppe->vlan_notifier);
++	airoha_ppe_invalidate_rules(ppe, false, NULL, -1);
+ 
+ 	mutex_lock(&flow_offload_mutex);
+ 
+@@ -1764,9 +2017,16 @@
+ 		airoha_npu_put(npu);
+ 	}
+ 
++	list_for_each_entry_safe(e, next, &ppe->rules, rules_node) {
++		list_del(&e->rules_node);
++		rhashtable_remove_fast(&eth->flow_table, &e->node,
++				       airoha_flow_table_params);
++		kfree(e);
++	}
++
+ 	mutex_unlock(&flow_offload_mutex);
+ 
+-	rhashtable_destroy(&eth->ppe->l2_flows);
++	rhashtable_destroy(&ppe->l2_flows);
+ 	rhashtable_destroy(&eth->flow_table);
+ 	debugfs_remove(eth->ppe->debugfs_dir);
+ }
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -912,6 +912,7 @@
+ 			u16 wcid;
+ 			u8 bss;
+ 			u8 amsdu;
++			u8 peer[ETH_ALEN];
+ 		} mtk_wdma;
+ 	};
+ };
+@@ -3225,6 +3226,7 @@
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
+ 	NETDEV_XDP_FEAT_CHANGE,
++	NETDEV_VLAN_CHANGE,	/* VLAN forwarding configuration changed */
+ };
+ const char *netdev_cmd_to_name(enum netdev_cmd cmd);
+ 
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -20,11 +20,20 @@
+ 					 void *type_data);
+ 		void (*check_skb)(struct airoha_ppe_dev *dev,
+ 				  struct sk_buff *skb, u16 hash,
+-				  bool rx_wlan);
++				  const u8 *peer);
++		void (*invalidate_wlan)(struct airoha_ppe_dev *dev,
++					const u8 *addr, int wcid);
+ 	} ops;
+ 
+ 	void *priv;
+ };
++
++static inline void airoha_ppe_dev_invalidate_wlan(struct airoha_ppe_dev *dev,
++						  const u8 *addr, int wcid)
++{
++	if (dev && dev->ops.invalidate_wlan)
++		dev->ops.invalidate_wlan(dev, addr, wcid);
++}
+ 
+ #if (IS_BUILTIN(CONFIG_NET_AIROHA) || IS_MODULE(CONFIG_NET_AIROHA))
+ struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev);
+@@ -38,9 +47,9 @@
+ 
+ static inline void airoha_ppe_dev_check_skb(struct airoha_ppe_dev *dev,
+ 					    struct sk_buff *skb,
+-					    u16 hash, bool rx_wlan)
+-{
+-	dev->ops.check_skb(dev, skb, hash, rx_wlan);
++					    u16 hash, const u8 *peer)
++{
++	dev->ops.check_skb(dev, skb, hash, peer);
+ }
+ #else
+ static inline struct airoha_ppe_dev *airoha_ppe_get_dev(struct device *dev)
+@@ -60,7 +69,7 @@
+ 
+ static inline void airoha_ppe_dev_check_skb(struct airoha_ppe_dev *dev,
+ 					    struct sk_buff *skb, u16 hash,
+-					    bool rx_wlan)
++					    const u8 *peer)
+ {
+ }
+ #endif
+--- a/include/net/flow_offload.h
++++ b/include/net/flow_offload.h
+@@ -697,6 +697,8 @@
+ 	struct flow_rule *rule;
+ 	struct flow_stats stats;
+ 	u32 classid;
++	/* Time before the flowtable resolved its forwarding path. */
++	u64 flowtable_path_stamp;
+ };
+ 
+ enum offload_act_command  {
+--- a/include/net/netfilter/nf_flow_table.h
++++ b/include/net/netfilter/nf_flow_table.h
+@@ -191,6 +191,7 @@
+ 	u16					type;
+ 	u32					timeout;
+ 	u32					priority;
++	u64					path_stamp;
+ 	struct rcu_head				rcu_head;
+ };
+ 
+--- a/net/8021q/vlan_netlink.c
++++ b/net/8021q/vlan_netlink.c
+@@ -108,7 +108,7 @@
+ 	struct ifla_vlan_flags *flags;
+ 	struct ifla_vlan_qos_mapping *m;
+ 	struct nlattr *attr;
+-	int rem, err;
++	int rem, err = 0;
+ 
+ 	if (data[IFLA_VLAN_FLAGS]) {
+ 		flags = nla_data(data[IFLA_VLAN_FLAGS]);
+@@ -129,10 +129,15 @@
+ 			m = nla_data(attr);
+ 			err = vlan_dev_set_egress_priority(dev, m->from, m->to);
+ 			if (err)
+-				return err;
+-		}
+-	}
+-	return 0;
++				break;
++		}
++	}
++	if (dev->reg_state == NETREG_REGISTERED &&
++	    (data[IFLA_VLAN_FLAGS] || data[IFLA_VLAN_INGRESS_QOS] ||
++	     data[IFLA_VLAN_EGRESS_QOS]))
++		call_netdevice_notifiers(NETDEV_VLAN_CHANGE, dev);
++
++	return err;
+ }
+ 
+ static int vlan_newlink(struct net_device *dev,
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -917,6 +917,7 @@
+ 		br_multicast_toggle_vlan_snooping(br, false, NULL);
+ 	}
+ 
++	call_netdevice_notifiers(NETDEV_VLAN_CHANGE, br->dev);
+ 	return 0;
+ }
+ 
+@@ -987,6 +988,7 @@
+ 		}
+ 	}
+ 
++	call_netdevice_notifiers(NETDEV_VLAN_CHANGE, br->dev);
+ 	return 0;
+ 
+ err_filt:
+@@ -1941,6 +1943,8 @@
+ 	/* right now notifications are done only with rtnl held */
+ 	ASSERT_RTNL();
+ 
++	call_netdevice_notifiers(NETDEV_VLAN_CHANGE, p ? p->dev : br->dev);
++
+ 	if (p) {
+ 		ifindex = p->dev->ifindex;
+ 		vg = nbp_vlan_group(p);
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -1875,7 +1875,7 @@
+ 	N(SVLAN_FILTER_PUSH_INFO) N(SVLAN_FILTER_DROP_INFO)
+ 	N(PRE_CHANGEADDR) N(OFFLOAD_XSTATS_ENABLE) N(OFFLOAD_XSTATS_DISABLE)
+ 	N(OFFLOAD_XSTATS_REPORT_USED) N(OFFLOAD_XSTATS_REPORT_DELTA)
+-	N(XDP_FEAT_CHANGE)
++	N(XDP_FEAT_CHANGE) N(VLAN_CHANGE)
+ 	}
+ #undef N
+ 	return "UNKNOWN_NETDEV_EVENT";
+--- a/net/netfilter/nf_flow_table_offload.c
++++ b/net/netfilter/nf_flow_table_offload.c
+@@ -933,6 +933,7 @@
+ 
+ 	nf_flow_offload_init(&cls_flow, proto, priority, cmd,
+ 			     &flow->tuplehash[dir].tuple, &extack);
++	cls_flow.flowtable_path_stamp = flow->path_stamp;
+ 	if (cmd == FLOW_CLS_REPLACE)
+ 		cls_flow.rule = flow_rule->rule;
+ 
+@@ -940,6 +941,8 @@
+ 	list_for_each_entry(block_cb, block_cb_list, list) {
+ 		err = block_cb->cb(TC_SETUP_CLSFLOWER, &cls_flow,
+ 				   block_cb->cb_priv);
++		if (err == -ESTALE && cmd != FLOW_CLS_DESTROY)
++			flow_offload_teardown(flow);
+ 		if (err < 0)
+ 			continue;
+ 
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -179,6 +179,7 @@
+ 	struct flow_offload *flow;
+ 	enum ip_conntrack_dir dir;
+ 	struct nf_conn *ct;
++	u64 path_stamp;
+ 	int ret;
+ 
+ 	if (nft_flow_offload_skip(pkt->skb, nft_pf(pkt)))
+@@ -232,6 +233,7 @@
+ 		goto out;
+ 
+ 	dir = CTINFO2DIR(ctinfo);
++	path_stamp = ktime_get_ns();
+ 	if (nft_flow_route(pkt, ct, &route, dir, priv->flowtable) < 0)
+ 		goto err_flow_route;
+ 
+@@ -247,6 +249,7 @@
+ 		flow_offload_ct_tcp(ct);
+ 
+ 	flow->priority = nft_flow_offload_priority(pkt);
++	flow->path_stamp = path_stamp;
+ 
+ 	__set_bit(NF_FLOW_HW_BIDIRECTIONAL, &flow->flags);
+ 	ret = flow_offload_add(flowtable, flow);

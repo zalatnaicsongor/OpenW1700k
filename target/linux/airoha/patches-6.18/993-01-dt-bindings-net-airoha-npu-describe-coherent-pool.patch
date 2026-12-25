@@ -1,0 +1,57 @@
+Subject: [PATCH] dt-bindings: net: airoha: describe the NPU coherent DMA pool
+
+Describe the optional DMA pool alongside the firmware and WLAN regions.
+Accept the firmware region name used in the OpenWrt DTS files and the
+optional WLAN Block Ack region before the pool.
+
+Link: https://lists.openwall.net/netdev/2026/12/07/429
+---
+--- a/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
++++ b/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
+@@ -44,18 +44,42 @@
+     oneOf:
+       - items:
+           - description: NPU firmware binary region
++          - description: NPU coherent DMA pool within the first 1 GiB of DRAM
++        minItems: 1
+       - items:
+           - description: NPU firmware binary region
+           - description: NPU wlan offload RX buffers region
+           - description: NPU wlan offload TX buffers region
+           - description: NPU wlan offload TX packet identifiers region
++          - description: NPU wlan Block Ack buffers region or coherent DMA pool
++          - description: NPU coherent DMA pool within the first 1 GiB of DRAM
++        minItems: 4
+ 
+   memory-region-names:
++    oneOf:
++      - items:
++          - enum: [firmware, binary]
++          - const: dma
++        minItems: 1
++      - items:
++          - enum: [firmware, binary]
++          - const: pkt
++          - const: tx-pkt
++          - const: tx-bufid
++          - enum: [ba, dma]
++        minItems: 4
++      - items:
++          - enum: [firmware, binary]
++          - const: pkt
++          - const: tx-pkt
++          - const: tx-bufid
++          - const: ba
++          - const: dma
++
++  firmware-name:
+     items:
+-      - const: firmware
+-      - const: pkt
+-      - const: tx-pkt
+-      - const: tx-bufid
++      - description: NPU instruction firmware
++      - description: NPU data firmware
+ 
+ required:
+   - compatible

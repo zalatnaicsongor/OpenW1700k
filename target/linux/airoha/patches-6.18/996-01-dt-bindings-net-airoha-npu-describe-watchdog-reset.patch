@@ -1,0 +1,18 @@
+Subject: [PATCH] dt-bindings: net: airoha-npu: document watchdog reset
+
+Describe the optional EN7581 subsystem reset used by the host for NPU
+watchdog recovery.
+---
+--- a/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
++++ b/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
+@@ -21,6 +21,10 @@
+ 
+   reg:
+     maxItems: 1
++
++  resets:
++    maxItems: 1
++    description: NPU subsystem reset used for watchdog recovery
+ 
+   interrupts:
+     items:
