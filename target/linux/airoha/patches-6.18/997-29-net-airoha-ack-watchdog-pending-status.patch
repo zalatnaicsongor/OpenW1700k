@@ -1,0 +1,47 @@
+Subject: [PATCH] net: airoha: acknowledge only pending NPU watchdog IRQ
+
+The timer IRQ line is shared with the watchdog. Its enable bit alone
+does not identify the source. Check the watchdog pending bit before
+claiming an interrupt or scheduling recovery.
+
+The timer control register mixes enable bits and W1C status (EN7581 SDK
+host_clear_npu_wdog_intr uses 0x02000027 to preserve only enables).
+A forced RMW echoes other pending bits and can clear unrelated timer
+events. Write the preserved enables plus the watchdog W1C bit directly.
+Clear an already-pending watchdog interrupt even if now disabled, but
+do not initiate a recovery for that stale event.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -76,6 +76,8 @@
+ #define REG_WDT_TIMER_CTRL(_n)		(NPU_TIMER_BASE_ADDR + ((_n) * 0x100))
+ #define WDT_EN_MASK			BIT(25)
+ #define WDT_INTR_MASK			BIT(21)
++/* Writable enable bits for counter timers and the watchdog timer. */
++#define WDT_TIMER_ENABLE_MASK		(WDT_EN_MASK | BIT(5) | GENMASK(2, 0))
+ 
+ enum {
+ 	NPU_OP_SET = 1,
+@@ -585,10 +587,19 @@
+ 	u32 val;
+ 
+ 	if (regmap_read(npu->regmap, REG_WDT_TIMER_CTRL(c), &val) ||
+-	    !(val & WDT_EN_MASK))
++	    !(val & WDT_INTR_MASK))
+ 		return IRQ_NONE;
+ 
+-	regmap_write_bits(npu->regmap, REG_WDT_TIMER_CTRL(c), WDT_INTR_MASK, WDT_INTR_MASK);
++	/* Preserve enable bits but acknowledge only the watchdog W1C bit.
++	 * The timer control register also contains other pending bits.
++	 */
++	if (regmap_write(npu->regmap, REG_WDT_TIMER_CTRL(c),
++			 (val & WDT_TIMER_ENABLE_MASK) | WDT_INTR_MASK))
++		return IRQ_NONE;
++
++	if (!(val & WDT_EN_MASK))
++		return IRQ_HANDLED;
++
+ 	state = atomic_long_read(&npu->state);
+ 	if ((state & AIROHA_NPU_ONLINE) && !(state & AIROHA_NPU_STOPPING)) {
+ 		atomic_long_or(BIT(c), &npu->state);
