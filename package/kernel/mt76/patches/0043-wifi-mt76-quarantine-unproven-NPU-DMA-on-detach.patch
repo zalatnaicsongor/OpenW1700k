@@ -1,0 +1,406 @@
+Subject: [PATCH] wifi: mt76: retain NPU DMA mappings until proven stopped
+
+On a failed NPU STOP, wait outside the radio mutex for a newer verified supplier recovery generation. Only release host payloads and rings once both NPU and radio DMA stop. If stop cannot be proven, retain all DMA buffers and owning page pools rather than unmap posted pages. Coherent allocations are explicitly reclaimed on safe detach, not automatically on supplier detach. Do not reset a radio still being polled by an unacknowledged NPU. Stop shared IRQ/timer/tasklet callbacks before freeing device private memory.
+
+---
+diff --git a/dma.c b/dma.c
+index f5aa07f..f6cc9d7 100644
+--- a/dma.c
++++ b/dma.c
+@@ -1208,35 +1208,42 @@ EXPORT_SYMBOL_GPL(mt76_dma_attach);
+ 
+ void mt76_dma_cleanup(struct mt76_dev *dev)
+ {
++	bool quarantine = mt76_npu_dma_quarantined(dev);
+ 	int i;
+ 
+ 	mt76_worker_disable(&dev->tx_worker);
+ 	napi_disable(&dev->tx_napi);
+ 	netif_napi_del(&dev->tx_napi);
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+-		struct mt76_phy *phy = dev->phys[i];
+-		int j;
++	if (!quarantine) {
++		for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
++			struct mt76_phy *phy = dev->phys[i];
++			int j;
+ 
+-		if (!phy)
+-			continue;
++			if (!phy)
++				continue;
+ 
+-		for (j = 0; j < ARRAY_SIZE(phy->q_tx); j++)
+-			mt76_dma_tx_cleanup(dev, phy->q_tx[j], true);
+-	}
++			for (j = 0; j < ARRAY_SIZE(phy->q_tx); j++)
++				mt76_dma_tx_cleanup(dev, phy->q_tx[j], true);
++		}
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
+-		mt76_dma_tx_cleanup(dev, dev->q_mcu[i], true);
++		for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
++			mt76_dma_tx_cleanup(dev, dev->q_mcu[i], true);
++	}
+ 
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+ 
+ 		if (mt76_queue_is_npu_rx(q))
+ 			mt76_npu_rx_queue_free_irq(dev, q);
++		if (quarantine && q->page_pool)
++			page_pool_disable_direct_recycling(q->page_pool);
+ 		if (dev->napi[i].dev)
+ 			netif_napi_del(&dev->napi[i]);
+-		mt76_dma_rx_cleanup(dev, q);
++		if (quarantine)
++			continue;
+ 
++		mt76_dma_rx_cleanup(dev, q);
+ 		page_pool_destroy(q->page_pool);
+ 	}
+ 
+@@ -1246,8 +1253,13 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
+ 	if (mtk_wed_device_active(&dev->mmio.wed_hif2))
+ 		mtk_wed_device_detach(&dev->mmio.wed_hif2);
+ 
+-	mt76_free_pending_txwi(dev);
+-	mt76_free_pending_rxwi(dev);
++	/* Destroying a page pool unmaps even in-flight pages in 6.18.
++	 * Retain those pools and token payloads if hardware may still DMA.
++	 */
++	if (!quarantine) {
++		mt76_free_pending_txwi(dev);
++		mt76_free_pending_rxwi(dev);
++	}
+ 	free_netdev(dev->napi_dev);
+ 	free_netdev(dev->tx_napi_dev);
+ }
+diff --git a/mt76.h b/mt76.h
+index e90e12d..126ad87 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -2001,6 +2001,25 @@ static inline int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
+ }
+ #endif /* CONFIG_MT76_NPU */
+ 
++/* True until both the NPU and its radio DMA users have been stopped.
++ * On terminal teardown failure this deliberately retains DMA ownership.
++ */
++static inline bool mt76_npu_dma_quarantined(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	return READ_ONCE(dev->npu_dma_busy);
++#else
++	return false;
++#endif
++}
++
++static inline void mt76_npu_quarantine_dma(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	WRITE_ONCE(dev->npu_dma_busy, true);
++#endif
++}
++
+ static inline bool mt76_npu_paused(struct mt76_dev *dev)
+ {
+ #ifdef CONFIG_MT76_NPU
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 7a785aa..7a74519 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -996,7 +996,7 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+ 	if (ret) {
+ 		mt7996_dma_rx_napi_disable(dev);
+ 		mt7996_npu_hw_shutdown(dev);
+-		mt7996_dma_cleanup(dev);
++		mt7996_dma_cleanup(dev, false);
+ 		return ret;
+ 	}
+ 
+@@ -1139,9 +1139,44 @@ void mt7996_dma_rx_napi_disable(struct mt7996_dev *dev)
+ 	}
+ }
+ 
+-void mt7996_dma_cleanup(struct mt7996_dev *dev)
++void mt7996_dma_cleanup(struct mt7996_dev *dev, bool flush_tokens)
+ {
+-	mt7996_dma_disable(dev, true);
++	struct mt76_dev *mdev = &dev->mt76;
++
++	/* Prevent PCI IRQ tasklets from racing NAPI removal. PCI remove and
++	 * probe unwind drain the disabled tasklet after freeing its handlers.
++	 */
++	clear_bit(MT76_STATE_INITIALIZED, &dev->mphy.state);
++	tasklet_disable(&mdev->irq_tasklet);
++	dev->irq_tasklet_disabled = true;
++	mt76_worker_disable(&mdev->tx_worker);
++	if (mt76_npu_device_active(mdev)) {
++		mt7996_dma_disable(dev, false);
++		/* Never reset radio registers while an unacknowledged NPU
++		 * may still be polling them. If only WFDMA failed to stop,
++		 * retry the existing Wi-Fi subsystem reset and idle poll.
++		 */
++		if (!mt76_npu_dma_quarantined(mdev) && mt7996_dma_wait_idle(dev)) {
++			mt7996_wfsys_reset(dev);
++			mt7996_dma_disable(dev, false);
++			if (mt7996_dma_wait_idle(dev))
++				mt76_npu_quarantine_dma(mdev);
++		}
++	}
++	if (!mt76_npu_dma_quarantined(mdev))
++		mt7996_dma_disable(dev, true);
++	else if (dev_is_pci(mdev->dev)) {
++		/* Contain endpoint bus mastering too; this is not used as
++		 * proof that all old DMA has drained.
++		 */
++		pci_clear_master(to_pci_dev(mdev->dev));
++		if (dev->hif2_dev)
++			pci_clear_master(to_pci_dev(dev->hif2_dev));
++	}
+ 
+-	mt76_dma_cleanup(&dev->mt76);
++	if (flush_tokens && !mt76_npu_dma_quarantined(mdev))
++		mt7996_tx_token_put(dev);
++	if (mt76_npu_dma_quarantined(mdev))
++		dev_err(mdev->dev, "DMA stop unproven; retaining rings and payload mappings until reboot\n");
++	mt76_dma_cleanup(mdev);
+ }
+diff --git a/mt7996/init.c b/mt7996/init.c
+index a9ea65c..df811de 100644
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1495,21 +1495,24 @@ static void mt7996_stop_hardware(struct mt7996_dev *dev)
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	mt7996_dma_rx_napi_disable(dev);
++	mt76_worker_disable(&dev->mt76.tx_worker);
+ 	cancel_work_sync(&dev->wed_rro.work);
+ 	mt7996_rro_purge(dev);
+ 	mt7996_npu_hw_shutdown(dev);
+-	mt7996_mcu_exit(dev);
++	if (!mt76_npu_dma_quarantined(&dev->mt76))
++		mt7996_mcu_exit(dev);
++	else
++		skb_queue_purge(&dev->mt76.mcu.res_q);
+ 	cancel_work_sync(&dev->reconf_work);
+ 	cancel_work_sync(&dev->attlm_work);
+ 	hrtimer_cancel(&dev->cntdwn_timer);
+ 	cancel_work_sync(&dev->cntdwn_work);
+ 	cancel_work_sync(&dev->rdd_resume_work);
+-	mt7996_tx_token_put(dev);
+-	mt7996_dma_cleanup(dev);
+-	if (mt7996_has_hwrro(dev) &&
++	mt7996_dma_cleanup(dev, true);
++	if (!mt76_npu_dma_quarantined(&dev->mt76) &&
++	    mt7996_has_hwrro(dev) &&
+ 	    !mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		mt7996_rro_msdu_page_map_free(dev);
+-	tasklet_disable(&dev->mt76.irq_tasklet);
+ 	mt7996_wed_rro_free(dev);
+ }
+ 
+@@ -2128,6 +2131,4 @@ void mt7996_unregister_device(struct mt7996_dev *dev)
+ 	mt7996_coredump_unregister(dev);
+ 	mt76_unregister_device(&dev->mt76);
+ 	mt7996_stop_hardware(dev);
+-
+-	mt76_free_device(&dev->mt76);
+ }
+diff --git a/mt7996/mmio.c b/mt7996/mmio.c
+index d05abe2..44e10d2 100644
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -752,6 +752,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+ 	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
+ 	u32 i, intr, mask, intr1 = 0;
+ 
++	if (!test_bit(MT76_STATE_INITIALIZED, &dev->mphy.state))
++		return;
++
+ 	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
+ 		mtk_wed_device_irq_set_mask(wed_hif2, 0);
+ 		intr1 = mtk_wed_device_irq_get(wed_hif2,
+diff --git a/mt7996/mt7996.h b/mt7996/mt7996.h
+index d4ef76c..df5fd35 100644
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -698,6 +698,8 @@ struct mt7996_dev {
+ 
+ 	struct mt7996_hif *hif2;
+ 	struct device *hif2_dev;
++	int irq, hif2_irq;
++	bool irq_tasklet_disabled;
+ 	struct mt7996_reg_desc reg;
+ 	u8 q_id[MT7996_MAX_QUEUE];
+ 	u32 q_int_mask[MT7996_MAX_QUEUE];
+@@ -1094,7 +1096,7 @@ static inline void mt7996_rx_napi_disable(struct mt76_dev *mdev, int i)
+ #endif
+ }
+ 
+-void mt7996_dma_cleanup(struct mt7996_dev *dev);
++void mt7996_dma_cleanup(struct mt7996_dev *dev, bool flush_tokens);
+ void mt7996_dma_start(struct mt7996_dev *dev, bool reset, bool wed_reset);
+ int mt7996_init_tx_queues(struct mt7996_phy *phy, int idx,
+ 			  int n_desc, int ring_base, struct mtk_wed_device *wed);
+diff --git a/mt7996/npu.c b/mt7996/npu.c
+index 50aee47..52d1e6e 100644
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -776,15 +776,40 @@ void mt7996_npu_restart_retry(struct mt7996_dev *dev)
+ void mt7996_npu_hw_shutdown(struct mt7996_dev *dev)
+ {
+ 	struct mt76_dev *mdev = &dev->mt76;
++	struct airoha_npu *npu;
++	u32 generation;
+ 	int err;
+ 
+ 	mutex_lock(&mdev->mutex);
+-	if (mdev->npu_dma_busy) {
+-		err = mt7996_npu_hw_stop(dev);
+-		if (err)
+-			dev_warn(mdev->dev, "keeping DMA buffers after NPU stop failed: %d\n",
+-				 err);
+-	}
++	npu = mt76_dereference(mdev->mmio.npu, mdev);
++	if (!npu)
++		goto unlock;
++	WRITE_ONCE(mdev->npu_paused, true);
+ 	mt76_npu_disable_irqs(mdev);
++	if (!mdev->npu_dma_busy)
++		goto unlock;
++
++	/* Snapshot the actual firmware generation, not merely our last
++	 * replayed generation: a concurrent recovery may have advanced it.
++	 */
++	generation = READ_ONCE(npu->generation);
++	err = mt7996_npu_hw_stop(dev);
++	if (!err)
++		goto unlock;
++
++	/* The supplier's recovery invokes sleeping notifiers. Never wait
++	 * for them with mdev->mutex held. Detach/probe unwind has stopped
++	 * the radio's producers and unregistered its recovery notifier.
++	 */
++	mutex_unlock(&mdev->mutex);
++	dev_warn(mdev->dev, "NPU STOP failed (%d), waiting for cluster recovery\n", err);
++	err = airoha_npu_wait_recovery(npu, generation);
++	mutex_lock(&mdev->mutex);
++	if (!err)
++		mdev->npu_dma_busy = false;
++	else
++		dev_err(mdev->dev, "NPU stop not proven (%d), quarantining DMA allocations\n", err);
++	mt76_npu_disable_irqs(mdev);
++unlock:
+ 	mutex_unlock(&mdev->mutex);
+ }
+diff --git a/mt7996/pci.c b/mt7996/pci.c
+index b9a6b1c..4f30921 100644
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -176,6 +176,7 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 			       IRQF_SHARED, KBUILD_MODNAME, dev);
+ 	if (ret)
+ 		goto free_wed_or_irq_vector;
++	dev->irq = irq;
+ 
+ 	mt76_wr(dev, MT_INT_MASK_CSR, 0);
+ 	/* master switch of PCIe interrupt enable */
+@@ -203,6 +204,7 @@ static int mt7996_pci_probe(struct pci_dev *pdev,
+ 				       dev);
+ 		if (ret)
+ 			goto free_hif2_wed_irq_vector;
++		dev->hif2_irq = hif2_irq;
+ 
+ 		mt76_wr(dev, MT_INT1_MASK_CSR, 0);
+ 		/* master switch of PCIe tnterrupt enable */
+@@ -233,6 +235,9 @@ free_wed_or_irq_vector:
+ 	else
+ 		pci_free_irq_vectors(pdev);
+ free_device:
++	if (dev->irq_tasklet_disabled)
++		tasklet_enable(&mdev->irq_tasklet);
++	tasklet_kill(&mdev->irq_tasklet);
+ 	put_device(dev->hif2_dev);
+ 	mt76_free_device(&dev->mt76);
+ 
+@@ -258,6 +263,13 @@ static void mt7996_pci_remove(struct pci_dev *pdev)
+ 	dev = container_of(mdev, struct mt7996_dev, mt76);
+ 	hif2_dev = dev->hif2_dev;
+ 	mt7996_unregister_device(dev);
++	devm_free_irq(mdev->dev, dev->irq, dev);
++	if (dev->hif2_irq)
++		devm_free_irq(mdev->dev, dev->hif2_irq, dev);
++	if (dev->irq_tasklet_disabled)
++		tasklet_enable(&mdev->irq_tasklet);
++	tasklet_kill(&mdev->irq_tasklet);
++	mt76_free_device(mdev);
+ 	put_device(hif2_dev);
+ }
+ 
+diff --git a/npu.c b/npu.c
+index 7731da0..6fb3931 100644
+--- a/npu.c
++++ b/npu.c
+@@ -31,7 +31,7 @@ void *mt76_npu_alloc_coherent(struct mt76_dev *dev, size_t size,
+ 	if (!buf)
+ 		return NULL;
+ 
+-	buf->cpu_addr = dmam_alloc_coherent(dev->dma_dev, size, dma_addr,
++	buf->cpu_addr = dma_alloc_coherent(dev->dma_dev, size, dma_addr,
+ 					    GFP_KERNEL);
+ 	if (!buf->cpu_addr) {
+ 		devm_kfree(dev->dev, buf);
+@@ -55,7 +55,7 @@ static void mt76_npu_free_coherent(struct mt76_dev *dev)
+ 		return;
+ 
+ 	list_for_each_entry_safe(buf, tmp, &dev->npu_dma_buffers, list) {
+-		dmam_free_coherent(dev->dma_dev, buf->size, buf->cpu_addr,
++		dma_free_coherent(dev->dma_dev, buf->size, buf->cpu_addr,
+ 				   buf->dma_addr);
+ 		list_del(&buf->list);
+ 		devm_kfree(dev->dev, buf);
+@@ -660,7 +660,10 @@ void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
++	/* Recovery gates pollers and masks the supplier before asserting
++	 * reset. Avoid touching registers while the supplier is offline.
++	 */
++	if (!npu || !airoha_npu_is_online(npu))
+ 		goto unlock;
+ 
+ 	spin_lock_irqsave(&dev->mmio.irq_lock, flags);
+@@ -763,18 +766,23 @@ void mt76_npu_deinit(struct mt76_dev *dev)
+ 
+ 	ppe_dev = rcu_replace_pointer(dev->mmio.ppe_dev, ppe_dev,
+ 				      lockdep_is_held(&dev->mutex));
++	synchronize_rcu();
+ 	if (ppe_dev)
+ 		airoha_ppe_put_dev(ppe_dev);
+ 
+-	if (dev->q_rx[MT_RXQ_NPU0].ndesc)
+-		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
+-	if (dev->q_rx[MT_RXQ_NPU1].ndesc)
+-		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
+-
+-	if (npu) {
++	if (npu && !mt76_npu_dma_quarantined(dev)) {
++		if (dev->q_rx[MT_RXQ_NPU0].queued)
++			mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
++		if (dev->q_rx[MT_RXQ_NPU1].queued)
++			mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
+ 		mt76_npu_free_coherent(dev);
+ 		airoha_npu_put(npu);
+ 	}
++	/* On an unproven stop, retain the supplier device/module reference
++	 * as well as coherent and streaming DMA memory. Late skb returns to
++	 * retained page pools may still use the DMA device. Quarantine is
++	 * intentionally permanent until reboot; do not recycle these buffers.
++	 */
+ 
+ 	mutex_unlock(&dev->mutex);
+ }
