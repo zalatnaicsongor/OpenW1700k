@@ -1,0 +1,267 @@
+From: Hello Asd <hello@asd.com>
+Subject: [PATCH] net: airoha: serialize mailbox requests through recovery
+
+Program the command before incrementing the mailbox doorbell, as the
+vendor AN7581 driver does. Firmware reads the command and completion
+register from its interrupt handler as soon as the doorbell fires.
+
+A lost completion leaves the coherent buffer and completion register in
+firmware ownership. Quarantine the mailbox under its lock and schedule
+the existing NPU recovery worker. The worker releases the quarantine
+after the cluster reset and firmware boot, then checks the firmware and
+replays PPE and Wi-Fi offload. A second stall during replay feeds back
+into the worker's retry path. On hardware without a reset controller,
+wait for the old request's completion before reusing the channel.
+
+Signed-off-by: Hello Asd <hello@asd.com>
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -179,12 +179,22 @@
+ 		  (AIROHA_NPU_WDT_CORES | AIROHA_NPU_STOPPING)));
+ }
+ 
++static void airoha_npu_queue_recovery(struct airoha_npu *npu, unsigned long delay)
++{
++	if (!npu->reset || atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING)
++		return;
++
++	atomic_long_or(AIROHA_NPU_RETRY, &npu->state);
++	queue_delayed_work(system_long_wq, &npu->recovery_work, delay);
++}
++
+ static int __airoha_npu_send_msg(struct airoha_npu *npu, int func_id,
+ 				 const void *data, int len, void *reply,
+ 				 u16 reply_len)
+ {
+ 	struct airoha_npu_core *core = &npu->cores[0]; /* FIXME: core */
+-	u32 val, offset = 0;
++	unsigned long state;
++	u32 val;
+ 	int ret;
+ 
+ 	if (len > AIROHA_NPU_MBOX_SIZE)
+@@ -208,24 +218,54 @@
+ 		goto unlock;
+ 	}
+ 
++	if (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED) {
++		/* Boards without a reset can only resume after the old reply. */
++		ret = -ESHUTDOWN;
++		if (npu->reset)
++			goto unlock;
++		ret = regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(3), &val);
++		if (ret)
++			goto unlock;
++		if (!(val & MBOX_MSG_DONE)) {
++			ret = -ESHUTDOWN;
++			goto unlock;
++		}
++		atomic_long_andnot(AIROHA_NPU_MBOX_STALLED, &npu->state);
++	}
++
+ 	memcpy(core->buf, data, len);
+ 	dma_wmb();
+ 
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(0) + offset, core->addr);
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(1) + offset, len);
+-	regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, &val);
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2) + offset, val + 1);
++	ret = regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(0), core->addr);
++	if (ret)
++		goto unlock;
++	ret = regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(1), len);
++	if (ret)
++		goto unlock;
++	/* Match the SDK: publish the command and clear DONE before notifying. */
+ 	val = FIELD_PREP(MBOX_MSG_FUNC_ID, func_id) | MBOX_MSG_WAIT_RSP;
+-	regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(3) + offset, val);
++	ret = regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(3), val);
++	if (ret)
++		goto unlock;
++	ret = regmap_read(npu->regmap, REG_CR_MBQ0_CTRL(2), &val);
++	if (ret)
++		goto unlock;
++	ret = regmap_write(npu->regmap, REG_CR_MBQ0_CTRL(2), val + 1);
++	if (ret)
++		goto stalled;
+ 
+ 	ret = regmap_read_poll_timeout_atomic(npu->regmap,
+-					      REG_CR_MBQ0_CTRL(3) + offset,
++						      REG_CR_MBQ0_CTRL(3),
+ 					      val, (val & MBOX_MSG_DONE) ||
+ 					      !airoha_npu_mbox_available(npu),
+ 					      100, 500 * MSEC_PER_SEC);
++	if (ret || !(val & MBOX_MSG_DONE)) {
++		ret = ret ?: -ESHUTDOWN;
++		goto stalled;
++	}
+ 	if (!airoha_npu_mbox_available(npu))
+ 		ret = -ESHUTDOWN;
+-	if (!ret && FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
++	else if (FIELD_GET(MBOX_MSG_STATUS, val) != NPU_MBOX_SUCCESS)
+ 		ret = -EIO;
+ 
+ 	/* Copy the trailing reply_len bytes of the response. */
+@@ -233,7 +273,15 @@
+ 		dma_rmb();
+ 		memcpy(reply, core->buf + len - reply_len, reply_len);
+ 	}
++	goto unlock;
+ 
++stalled:
++	/* The NPU may still write the reply after we drop the lock. */
++	state = atomic_long_fetch_or(AIROHA_NPU_MBOX_STALLED, &npu->state);
++	dev_err_ratelimited(npu->dev, "NPU mailbox command %d lost completion: %d\n",
++			    func_id, ret);
++	if ((state & AIROHA_NPU_ONLINE) && !(state & AIROHA_NPU_RESETTING))
++		airoha_npu_queue_recovery(npu, 0);
+ unlock:
+ 	spin_unlock_bh(&core->lock);
+ 
+@@ -402,6 +450,29 @@
+ 	return 0;
+ }
+ 
++static int airoha_npu_reset_cluster(struct airoha_npu *npu)
++{
++	int err;
++
++	err = reset_control_assert(npu->reset);
++	if (err)
++		return err;
++	err = reset_control_status(npu->reset);
++	if (err != 1)
++		return err < 0 ? err : -EIO;
++
++	usleep_range(1000, 2000);
++	err = reset_control_deassert(npu->reset);
++	if (err)
++		return err;
++	err = reset_control_status(npu->reset);
++	if (err)
++		return err < 0 ? err : -EIO;
++
++	usleep_range(1000, 2000);
++	return 0;
++}
++
+ static int airoha_npu_reset_and_boot(struct airoha_npu *npu)
+ {
+ 	int i, err;
+@@ -416,25 +487,11 @@
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
+ 		disable_irq(npu->cores[i].irq);
+ 
+-	err = reset_control_assert(npu->reset);
+-	if (!err) {
+-		err = reset_control_status(npu->reset);
+-		if (err != 1) {
+-			err = err < 0 ? err : -EIO;
+-		} else {
+-			usleep_range(1000, 2000);
+-			err = reset_control_deassert(npu->reset);
+-		}
+-	}
+-	if (!err) {
+-		err = reset_control_status(npu->reset);
+-		if (err > 0)
+-			err = -EIO;
+-	}
+-	if (!err) {
+-		usleep_range(1000, 2000);
++	err = airoha_npu_reset_cluster(npu);
++	if (!err)
+ 		err = airoha_npu_boot(npu);
+-	}
++	if (!err)
++		atomic_long_andnot(AIROHA_NPU_MBOX_STALLED, &npu->state);
+ 
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
+ 		enable_irq(npu->cores[i].irq);
+@@ -489,6 +546,8 @@
+ 	if (!err) {
+ 		WRITE_ONCE(npu->generation, npu->generation + 1);
+ 		srcu_notifier_call_chain(&npu->recovery_chain, AIROHA_NPU_RESTORE_PPE, npu);
++		if (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)
++			err = -EIO;
+ 	}
+ 	WRITE_ONCE(npu->recovery_task, NULL);
+ 
+@@ -498,7 +557,10 @@
+ done:
+ 	atomic_long_andnot(AIROHA_NPU_RESETTING, &npu->state);
+ 	if (npu->reset && airoha_npu_is_online(npu)) {
+-		dev_info(npu->dev, "NPU firmware restarted after watchdog recovery\n");
++		if (faults & AIROHA_NPU_MBOX_STALLED)
++			dev_info(npu->dev, "NPU firmware restarted after mailbox recovery\n");
++		else
++			dev_info(npu->dev, "NPU firmware restarted after watchdog recovery\n");
+ 		srcu_notifier_call_chain(&npu->recovery_chain, AIROHA_NPU_READY, npu);
+ 	}
+ 	return;
+@@ -510,12 +572,7 @@
+ 
+ void airoha_npu_retry_recovery(struct airoha_npu *npu)
+ {
+-	if (!npu->reset || atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING)
+-		return;
+-
+-	atomic_long_or(AIROHA_NPU_RETRY, &npu->state);
+-	queue_delayed_work(system_long_wq, &npu->recovery_work,
+-			   msecs_to_jiffies(NPU_RECOVERY_RETRY_MS));
++	airoha_npu_queue_recovery(npu, msecs_to_jiffies(NPU_RECOVERY_RETRY_MS));
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_retry_recovery);
+ 
+@@ -762,6 +819,8 @@
+ 								  name, cmd);
+ 		if (!err)
+ 			break;
++		if (err == -ESHUTDOWN || (err == -ETIMEDOUT && npu->reset))
++			return err;
+ 		mdelay(10);
+ 		retry_cnt--;
+ 	}
+@@ -1103,6 +1162,8 @@
+ 	atomic_long_or(AIROHA_NPU_ONLINE, &npu->state);
+ 
+ 	platform_set_drvdata(pdev, npu);
++	if (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)
++		airoha_npu_queue_recovery(npu, 0);
+ 
+ 	return 0;
+ }
+@@ -1110,12 +1171,21 @@
+ static void airoha_npu_remove(struct platform_device *pdev)
+ {
+ 	struct airoha_npu *npu = platform_get_drvdata(pdev);
+-	int i;
++	int err, i;
+ 
+ 	atomic_long_or(AIROHA_NPU_STOPPING, &npu->state);
++	/* Wait for a sender which could still be queuing recovery. */
++	spin_lock_bh(&npu->cores[0].lock);
++	spin_unlock_bh(&npu->cores[0].lock);
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
+ 		synchronize_irq(npu->cores[i].irq);
+ 	cancel_delayed_work_sync(&npu->recovery_work);
++
++	if (npu->reset && (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)) {
++		err = airoha_npu_reset_cluster(npu);
++		if (err)
++			dev_err(npu->dev, "cannot stop stalled NPU mailbox: %d\n", err);
++	}
+ }
+ 
+ static struct platform_driver airoha_npu_driver = {
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -184,6 +184,7 @@
+ #define AIROHA_NPU_RESETTING	BIT(NPU_NUM_CORES + 1)
+ #define AIROHA_NPU_ONLINE	BIT(NPU_NUM_CORES + 2)
+ #define AIROHA_NPU_STOPPING	BIT(NPU_NUM_CORES + 3)
++#define AIROHA_NPU_MBOX_STALLED	BIT(NPU_NUM_CORES + 4)
+ #define AIROHA_NPU_FAULTS	(AIROHA_NPU_WDT_CORES | AIROHA_NPU_RETRY)
+ 
+ struct airoha_npu {
