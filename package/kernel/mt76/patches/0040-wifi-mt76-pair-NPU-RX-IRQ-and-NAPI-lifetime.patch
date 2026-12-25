@@ -1,0 +1,109 @@
+Subject: [PATCH] wifi: mt76: install NPU RX IRQ after NAPI and release before teardown
+
+Shared interrupts can run immediately on request_irq. Register and enable NAPI before registering the handler; unwind it on failure. Explicitly release the shared IRQ and shut down the refill timer before deleting NAPI, including the first queue if the second fails to register.
+
+---
+diff --git a/dma.c b/dma.c
+index d9eb0fc..f5aa07f 100644
+--- a/dma.c
++++ b/dma.c
+@@ -1231,6 +1231,8 @@ void mt76_dma_cleanup(struct mt76_dev *dev)
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+ 
++		if (mt76_queue_is_npu_rx(q))
++			mt76_npu_rx_queue_free_irq(dev, q);
+ 		if (dev->napi[i].dev)
+ 			netif_napi_del(&dev->napi[i]);
+ 		mt76_dma_rx_cleanup(dev, q);
+diff --git a/mt76.h b/mt76.h
+index e2af868..e90e12d 100644
+--- a/mt76.h
++++ b/mt76.h
+@@ -277,6 +277,7 @@ struct mt76_queue {
+ 	struct sk_buff *rx_head;
+ 	struct page_pool *page_pool;
+ #ifdef CONFIG_MT76_NPU
++	int npu_irq;
+ 	struct timer_list rx_retry;
+ 	unsigned long rx_retry_delay;
+ 	unsigned long rx_chain_deadline;
+@@ -1909,6 +1910,7 @@ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+ 			 struct sk_buff *skb, struct mt76_queue_buf *buf,
+ 			 void *txwi_ptr);
+ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q);
++void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev, struct mt76_queue *q);
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_disable_irqs(struct mt76_dev *dev);
+@@ -1953,6 +1955,11 @@ static inline void mt76_npu_queue_cleanup(struct mt76_dev *dev,
+ {
+ }
+ 
++static inline void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev,
++					    struct mt76_queue *q)
++{
++}
++
+ static inline void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ {
+ }
+diff --git a/npu.c b/npu.c
+index 4a36f18..3252ca8 100644
+--- a/npu.c
++++ b/npu.c
+@@ -478,8 +478,8 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+ 	npu = rcu_dereference_protected(dev->mmio.npu, &dev->mutex);
+ 	irq = npu && index < ARRAY_SIZE(npu->irqs) ? npu->irqs[index]
+ 						   : -EINVAL;
+-	if (irq < 0) {
+-		err = irq;
++	if (irq <= 0) {
++		err = irq ?: -EINVAL;
+ 		goto out;
+ 	}
+ 
+@@ -503,13 +503,18 @@ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q)
+ 		goto out;
+ 	}
+ 
++	/* A shared line can invoke the handler as soon as it is installed. */
++	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
++	napi_enable(&dev->napi[qid]);
+ 	err = devm_request_irq(dev->dev, irq, mt76_npu_irq_handler,
+ 			       IRQF_SHARED, name, q);
+-	if (err)
++	if (err) {
++		napi_disable(&dev->napi[qid]);
++		timer_shutdown_sync(&q->rx_retry);
++		netif_napi_del(&dev->napi[qid]);
+ 		goto out;
+-
+-	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
+-	napi_enable(&dev->napi[qid]);
++	}
++	q->npu_irq = irq;
+ out:
+ 	mutex_unlock(&dev->mutex);
+ 
+@@ -517,6 +522,20 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
+ 
++/* The caller has stopped this NAPI instance; remove the shared handler
++ * before deleting it or freeing the queue's device private memory.
++ */
++void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev, struct mt76_queue *q)
++{
++	if (!q->npu_irq)
++		return;
++
++	mt76_npu_disable_irqs(dev);
++	devm_free_irq(dev->dev, q->npu_irq, q);
++	q->npu_irq = 0;
++	timer_shutdown_sync(&q->rx_retry);
++}
++
+ static int mt76_npu_setup_tc_block_cb(enum tc_setup_type type,
+ 				      void *type_data, void *cb_priv)
+ {
