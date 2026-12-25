@@ -1,0 +1,35 @@
+Subject: [PATCH] wifi: mt76: fix NPU RX scatter count mask
+
+EN7581 host-adapter firmware packs the fragment count and one-based
+ordinal into two three-bit fields in bits 31:26. The count previously
+included bit 28, which is part of the ordinal. The RX scatter validator
+then decodes even ordinary valid multi-fragment chains incorrectly.
+
+Use the three-bit count field and guard against another overlap.
+
+--- a/airoha_offload.h
++++ b/airoha_offload.h
+@@ -6,6 +6,7 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/build_bug.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+@@ -76,11 +77,14 @@
+ #define NPU_RX_DMA_DESC_CUR_LEN_MASK	GENMASK(14, 1)
+ #define NPU_RX_DMA_DESC_DONE_MASK	BIT(0)
+ /* INFO */
+-#define NPU_RX_DMA_PKT_COUNT_MASK	GENMASK(31, 28)
++/* Firmware pkt_idx encodes the segment count above the three-bit ordinal. */
++#define NPU_RX_DMA_PKT_COUNT_MASK	GENMASK(31, 29)
+ #define NPU_RX_DMA_PKT_ID_MASK		GENMASK(28, 26)
+ #define NPU_RX_DMA_SRC_PORT_MASK	GENMASK(25, 21)
+ #define NPU_RX_DMA_CRSN_MASK		GENMASK(20, 16)
+ #define NPU_RX_DMA_FOE_ID_MASK		GENMASK(15, 0)
++
++static_assert(!(NPU_RX_DMA_PKT_COUNT_MASK & NPU_RX_DMA_PKT_ID_MASK));
+ /* DATA */
+ #define NPU_RX_DMA_SID_MASK		GENMASK(31, 16)
+ #define NPU_RX_DMA_FRAG_TYPE_MASK	GENMASK(15, 14)
