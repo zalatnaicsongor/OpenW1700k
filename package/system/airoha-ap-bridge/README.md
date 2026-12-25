@@ -106,3 +106,23 @@ and JSON checks against mocked kernel/network commands without an AP.
 For the optional host-side Wi-Fi→LAN2 microbatch and rollback procedure, see
 [the NPU RX A/B guide](../../../scripts/testing/airoha-npu-rx-batch.md).
 It does not require this helper and does not enable native hardware RX binding.
+
+### A static SSID in a bridge VLAN
+
+Set the normal five endpoint options (`bridge`, `wired_port=lan2`, `wired_mac`, `wifi_port`, `wifi_mac`) to the bridge, the real two ports and two *client* MACs. After both clients have exchanged traffic, run:
+
+    airoha-ap-bridge check-vlan 12
+
+Replace 12 with the actual VID. This command works with `enabled=0`; it reads port, station, VLAN and FDB state. It does **not** install a filter, change any radio, or turn acceleration on. A positive snapshot means a direct LAN2 trunk tags the selected VLAN, a normal AP BSS is its single-VLAN untagged access port, and Linux currently knows both endpoints on **that VID**. A station need not send any VLAN tag over Wi-Fi. An unrelated occurrence of the same MAC on another VID is not the selected FDB entry. No claim is made about PPE counters or physical port ID.
+
+| Configuration | Linux-side support in this change |
+| --- | --- |
+| LAN2 tagged member of VID N; direct static AP port, PVID N + egress untagged | Exact MAC+VID snapshot and kernel eligibility predicate. Hardware activation separately gated. |
+| LAN2's own PVID/untagged LAN or priority-tagged VID 0 | Not the tagged trunk case. Never infer an ingress wire tag from PVID. |
+| Per-SSID bridge containing lan2.N or br-lan.N as one port | Unsupported stacked upper. A VID on the Linux interface does not identify a physical switch ingress. |
+| Hostapd dynamic station VLAN, AP_VLAN, WDS/4addr, Q-in-Q, 802.1ad, or multi-VLAN BSS | Unsupported; use the software bridge. |
+| Additional VLAN netdev/bridge (including a management br-lan.N), STP, routing/flowtables or packet policies | A pair snapshot can still be informative; it is **not** admission. Conservative runtime isolation/policy gates remain. |
+
+The kernel change adds a VID-aware bridge-policy building block, not a way to relax the old flat-mode guard. Device drivers subscribe to synchronous invalidation using a **separate** notifier block under RTNL before pair admission. Without a VLAN-policy subscriber the predicate always refuses, and no new VLAN mutation takes the notifier/PPE-lock path. Scoped pre-change guards enclose switchdev programming, rollback, membership/flag/protocol changes and per-VLAN options. FDB deletion, moves (including replacement on another port), and changes from learned to user/external entries revoke affected MACs conservatively across VIDs. Existing STP, attachment and peer/key lifecycle checks remain mandatory.
+
+A hardware consumer must also verify the DSA ingress identity, on-wire tag count and TPID, native lookup key, VID removal on output, peer and rekey handling, MAC-policy hook and synchronous hardware drain. The bridge helper deliberately does not dereference backported wireless internals: the mac80211 station helper must separately qualify the actual ordinary AP BSS and live station. The existing `start` is unchanged and **still rejects VLAN filtering**. Protected Wi-Fi RX must pass normal per-frame validation; a learned pair is not permission to skip that step.

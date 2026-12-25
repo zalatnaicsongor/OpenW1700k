@@ -1,0 +1,374 @@
+diff --git a/include/linux/if_bridge.h b/include/linux/if_bridge.h
+index ccf8155..2cda243 100644
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -107,17 +107,27 @@ struct br_ap_change {
+ 
+ #if IS_REACHABLE(CONFIG_BRIDGE)
+ int br_ap_register_notifier(struct notifier_block *nb);
++int br_ap_register_vlan_notifier(struct notifier_block *nb);
++void br_ap_unregister_vlan_notifier(struct notifier_block *nb);
+ void br_ap_unregister_notifier(struct notifier_block *nb);
+ bool br_ap_bridge_eligible_rcu(const struct net_device *br);
+ bool br_ap_pair_eligible_rcu(const struct net_device *br,
+ 			     const struct net_device *in, const struct net_device *out,
+ 			     const unsigned char *src, const unsigned char *dst);
++bool br_ap_pair_eligible_vlan_rcu(const struct net_device *br,
++				  const struct net_device *in, const struct net_device *out,
++				  const unsigned char *src, const unsigned char *dst, u16 vid);
+ #else
+ static inline int br_ap_register_notifier(struct notifier_block *nb)
+ {
+ 	return -EOPNOTSUPP;
+ }
+ static inline void br_ap_unregister_notifier(struct notifier_block *nb) {}
++static inline int br_ap_register_vlan_notifier(struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++static inline void br_ap_unregister_vlan_notifier(struct notifier_block *nb) {}
+ static inline bool br_ap_bridge_eligible_rcu(const struct net_device *br)
+ {
+ 	return false;
+@@ -128,6 +138,12 @@ static inline bool br_ap_pair_eligible_rcu(const struct net_device *br,
+ {
+ 	return false;
+ }
++static inline bool br_ap_pair_eligible_vlan_rcu(const struct net_device *br,
++				  const struct net_device *in, const struct net_device *out,
++				  const unsigned char *src, const unsigned char *dst, u16 vid)
++{
++	return false;
++}
+ #endif
+ 
+ struct net_bridge;
+diff --git a/net/bridge/br.c b/net/bridge/br.c
+index ef12faa..8041e27 100644
+--- a/net/bridge/br.c
++++ b/net/bridge/br.c
+@@ -273,6 +273,7 @@ br_toggle_fdb_local_vlan_0(struct net_bridge *br, bool on,
+ 	if (br_opt_get(br, BROPT_FDB_LOCAL_VLAN_0) == on)
+ 		return 0;
+ 
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 	err = br_fdb_toggle_local_vlan_0(br, on, extack);
+ 	if (err)
+ 		return err;
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+index 0687cc5..cf0fc7c 100644
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -274,6 +274,8 @@ struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
+  * that retires bindings in its pre-change notifier. No objects are retained.
+  */
+ static ATOMIC_NOTIFIER_HEAD(br_ap_chain);
++static ATOMIC_NOTIFIER_HEAD(br_ap_vlan_chain);
++DEFINE_STATIC_KEY_FALSE(br_ap_vlan_watch);
+ static atomic_t br_ap_filter_changes = ATOMIC_INIT(0);
+ 
+ int br_ap_register_notifier(struct notifier_block *nb)
+@@ -288,11 +290,37 @@ void br_ap_unregister_notifier(struct notifier_block *nb)
+ }
+ EXPORT_SYMBOL_GPL(br_ap_unregister_notifier);
+ 
++/* A subscriber must register under RTNL before opening admission, and
++ * synchronously drain its entries before unregistering. Separate notifier
++ * blocks are required if it also subscribes to the legacy flat chain.
++ */
++int br_ap_register_vlan_notifier(struct notifier_block *nb)
++{
++	int err;
++
++	ASSERT_RTNL();
++	err = atomic_notifier_chain_register(&br_ap_vlan_chain, nb);
++	if (!err)
++		static_branch_inc(&br_ap_vlan_watch);
++	return err;
++}
++EXPORT_SYMBOL_GPL(br_ap_register_vlan_notifier);
++
++void br_ap_unregister_vlan_notifier(struct notifier_block *nb)
++{
++	ASSERT_RTNL();
++	if (!atomic_notifier_chain_unregister(&br_ap_vlan_chain, nb))
++		static_branch_dec(&br_ap_vlan_watch);
++}
++EXPORT_SYMBOL_GPL(br_ap_unregister_vlan_notifier);
++
+ static void br_ap_notify(struct net_device *br, const unsigned char *addr)
+ {
+ 	struct br_ap_change change = { .br = br, .addr = addr };
+ 
+ 	atomic_notifier_call_chain(&br_ap_chain, 0, &change);
++	if (static_branch_unlikely(&br_ap_vlan_watch))
++		atomic_notifier_call_chain(&br_ap_vlan_chain, 0, &change);
+ }
+ 
+ void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr)
+@@ -327,7 +355,7 @@ void br_ap_filter_change(struct net *net, bool begin)
+ 			br_ap_notify(dev, NULL);
+ }
+ 
+-bool br_ap_bridge_eligible_rcu(const struct net_device *dev)
++static bool br_ap_domain_rcu(const struct net_device *dev, bool filtered)
+ {
+ 	struct net_device *other;
+ 	struct net_bridge *br;
+@@ -342,7 +370,8 @@ bool br_ap_bridge_eligible_rcu(const struct net_device *dev)
+ 	if (atomic_read_acquire(&br->ap_path_changes) ||
+ 	    atomic_read_acquire(&br_ap_filter_changes) ||
+ 	    READ_ONCE(br->stp_enabled) != BR_NO_STP ||
+-	    br_opt_get(br, BROPT_VLAN_ENABLED) || br_opt_get(br, BROPT_MST_ENABLED) ||
++	    !!br_opt_get(br, BROPT_VLAN_ENABLED) != filtered ||
++	    br_opt_get(br, BROPT_MST_ENABLED) ||
+ 	    br_opt_get(br, BROPT_MRP_ENABLED) || br_opt_get(br, BROPT_CFM_ENABLED) ||
+ 	    br_opt_get(br, BROPT_NF_CALL_IPTABLES) ||
+ 	    br_opt_get(br, BROPT_NF_CALL_IP6TABLES) ||
+@@ -367,10 +396,15 @@ bool br_ap_bridge_eligible_rcu(const struct net_device *dev)
+ 	}
+ 	return true;
+ }
++
++bool br_ap_bridge_eligible_rcu(const struct net_device *dev)
++{
++	return br_ap_domain_rcu(dev, false);
++}
+ EXPORT_SYMBOL_GPL(br_ap_bridge_eligible_rcu);
+ 
+ static bool br_ap_endpoint_rcu(struct net_bridge *br, const struct net_device *dev,
+-			       const unsigned char *addr)
++			       const unsigned char *addr, u16 vid)
+ {
+ 	const unsigned long incompatible = BR_HAIRPIN_MODE | BR_PROXYARP |
+ 		BR_PROXYARP_WIFI | BR_VLAN_TUNNEL | BR_NEIGH_SUPPRESS | BR_ISOLATED |
+@@ -384,7 +418,16 @@ static bool br_ap_endpoint_rcu(struct net_bridge *br, const struct net_device *d
+ 	    (READ_ONCE(p->flags) & (incompatible | BR_LEARNING)) != BR_LEARNING ||
+ 	    rcu_access_pointer(p->backup_port) || READ_ONCE(p->backup_redirected_cnt))
+ 		return false;
+-	f = br_fdb_find_rcu(br, addr, 0);
++	f = br_fdb_find_rcu(br, addr, vid);
++	/* For a VLAN permission only accept a currently learned unicast. Do
++	 * not inherit static, locked, externally learned or sticky authority.
++	 */
++	if (vid && (!f || !test_bit(BR_FDB_DYNAMIC_LEARNED, &f->flags) ||
++		    test_bit(BR_FDB_STATIC, &f->flags) ||
++		    test_bit(BR_FDB_ADDED_BY_USER, &f->flags) ||
++		    test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &f->flags) ||
++		    test_bit(BR_FDB_STICKY, &f->flags)))
++		return false;
+ 	return f && READ_ONCE(f->dst) == p && !test_bit(BR_FDB_LOCAL, &f->flags) &&
+ 	       !test_bit(BR_FDB_LOCKED, &f->flags) && !has_expired(br, f);
+ }
+@@ -400,10 +443,68 @@ bool br_ap_pair_eligible_rcu(const struct net_device *dev,
+ 	    ether_addr_equal(src, dst) || !!in->ieee80211_ptr == !!out->ieee80211_ptr)
+ 		return false;
+ 	br = netdev_priv(dev);
+-	return br_ap_endpoint_rcu(br, in, src) && br_ap_endpoint_rcu(br, out, dst);
++	return br_ap_endpoint_rcu(br, in, src, 0) && br_ap_endpoint_rcu(br, out, dst, 0);
+ }
+ EXPORT_SYMBOL_GPL(br_ap_pair_eligible_rcu);
+ 
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++static bool br_ap_vlan_port_rcu(const struct net_device *dev, u16 vid, bool access)
++{
++	const struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++
++	if (!p)
++		return false;
++	vg = nbp_vlan_group_rcu(p);
++	if (!vg)
++		return false;
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_is_master(v) || !br_vlan_should_use(v) ||
++	    br_vlan_get_state(v) != BR_STATE_FORWARDING ||
++	    (READ_ONCE(v->priv_flags) & (BR_VLFLAG_NEIGH_SUPPRESS_ENABLED |
++					 BR_VLFLAG_NEIGH_FORWARD_GRAT_ENABLED)) ||
++	    rcu_access_pointer(v->tinfo.tunnel_dst))
++		return false;
++	if (access && (READ_ONCE(vg->num_vlans) != 1 ||
++		       br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING))
++		return false;
++
++	return ((br_get_pvid(vg) == vid) == access) &&
++	       (!!(READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED) == access);
++}
++#endif
++
++/* Linux bridge semantics only. The caller must independently verify a
++ * single on-wire C-tag, DSA ingress identity, wireless BSS/peer/key and
++ * the hardware's lookup/rewrite semantics. No VID inference from a PVID
++ * on the trunk, from an interface name, or from endpoint MACs alone.
++ * Use under RCU and the same admission lock held by change notifiers.
++ */
++bool br_ap_pair_eligible_vlan_rcu(const struct net_device *dev,
++				  const struct net_device *in, const struct net_device *out,
++				  const unsigned char *src, const unsigned char *dst, u16 vid)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct net_bridge *br;
++
++	if (!static_branch_unlikely(&br_ap_vlan_watch) || !vid || vid >= VLAN_VID_MASK || !in || !out || in == out ||
++	    !src || !dst || !is_valid_ether_addr(src) || !is_valid_ether_addr(dst) ||
++	    ether_addr_equal(src, dst) || in->ieee80211_ptr || !out->ieee80211_ptr ||
++	    is_vlan_dev(in) || is_vlan_dev(out) || !br_ap_domain_rcu(dev, true))
++		return false;
++	br = netdev_priv(dev);
++	if (READ_ONCE(br->vlan_proto) != htons(ETH_P_8021Q) ||
++	    br_opt_get(br, BROPT_FDB_LOCAL_VLAN_0))
++		return false;
++	return br_ap_endpoint_rcu(br, in, src, vid) && br_ap_endpoint_rcu(br, out, dst, vid) &&
++	       br_ap_vlan_port_rcu(in, vid, false) && br_ap_vlan_port_rcu(out, vid, true);
++#else
++	return false;
++#endif
++}
++EXPORT_SYMBOL_GPL(br_ap_pair_eligible_vlan_rcu);
++
+ /* When a static FDB entry is added, the mac address from the entry is
+  * added to the bridge private HW address list and all required ports
+  * are then updated with the new information.
+@@ -1184,10 +1285,16 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 			}
+ 
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
++				bool watch = static_branch_unlikely(&br_ap_vlan_watch);
++
++				if (watch)
++					br_ap_change_begin(br, addr);
+ 				set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+ 				if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED,
+ 						       &fdb->flags))
+ 					atomic_dec(&br->fdb_n_learned);
++				if (watch)
++					br_ap_change_end(br);
+ 			}
+ 			if (unlikely(fdb_modified)) {
+ 				trace_br_fdb_update(br, source, addr, vid, flags);
+@@ -1718,6 +1825,8 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 
+ 		moved = READ_ONCE(fdb->dst) != p;
+ 		path_change = moved ||
++			(static_branch_unlikely(&br_ap_vlan_watch) &&
++			 !test_bit(BR_FDB_ADDED_BY_EXT_LEARN, &fdb->flags)) ||
+ 			locked != test_bit(BR_FDB_LOCKED, &fdb->flags) ||
+ 			(!p && !test_bit(BR_FDB_LOCAL, &fdb->flags));
+ 
+diff --git a/net/bridge/br_private.h b/net/bridge/br_private.h
+index 94c1fd8..a1e9e70 100644
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -9,6 +9,8 @@
+ #ifndef _BR_PRIVATE_H
+ #define _BR_PRIVATE_H
+ 
++#include <linux/cleanup.h>
++#include <linux/jump_label.h>
+ #include <linux/netdevice.h>
+ #include <linux/if_bridge.h>
+ #include <linux/netpoll.h>
+@@ -778,6 +780,21 @@ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on);
+ void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr);
+ void br_ap_change_end(struct net_bridge *br);
+ void br_ap_filter_change(struct net *net, bool begin);
++/* Enclose the whole control transaction, including synchronous switchdev
++ * callbacks and rollback. Counters may nest. A post-change notification
++ * alone leaves already-programmed entries valid through the mutation.
++ */
++DECLARE_STATIC_KEY_FALSE(br_ap_vlan_watch);
++static inline struct net_bridge *br_ap_mutation_start(struct net_bridge *br)
++{
++	if (!static_branch_unlikely(&br_ap_vlan_watch))
++		return NULL;
++	br_ap_change_begin(br, NULL);
++	return br;
++}
++DEFINE_CLASS(br_ap_mutation, struct net_bridge *,
++	     if (_T) br_ap_change_end(_T),
++	     br_ap_mutation_start(br), struct net_bridge *br)
+ 
+ #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
+ static inline void br_tc_skb_miss_set(struct sk_buff *skb, bool miss)
+diff --git a/net/bridge/br_vlan.c b/net/bridge/br_vlan.c
+index 781441e..f5a4e39 100644
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -779,6 +779,7 @@ int br_vlan_add(struct net_bridge *br, u16 vid, u16 flags, bool *changed,
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	*changed = false;
+ 	vg = br_vlan_group(br);
+@@ -822,6 +823,7 @@ int br_vlan_delete(struct net_bridge *br, u16 vid)
+ 	struct net_bridge_vlan *v;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	vg = br_vlan_group(br);
+ 	v = br_vlan_find(vg, vid);
+@@ -842,6 +844,7 @@ void br_vlan_flush(struct net_bridge *br)
+ 	struct net_bridge_vlan_group *vg;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	vg = br_vlan_group(br);
+ 	__vlan_flush(br, NULL, vg);
+@@ -900,6 +903,7 @@ int br_vlan_filter_toggle(struct net_bridge *br, unsigned long val,
+ 
+ 	if (br_opt_get(br, BROPT_VLAN_ENABLED) == !!val)
+ 		return 0;
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	br_opt_toggle(br, BROPT_VLAN_ENABLED, !!val);
+ 
+@@ -956,6 +960,7 @@ int __br_vlan_set_proto(struct net_bridge *br, __be16 proto,
+ 
+ 	if (br->vlan_proto == proto)
+ 		return 0;
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	err = switchdev_port_attr_set(br->dev, &attr, extack);
+ 	if (err && err != -EOPNOTSUPP)
+@@ -1317,6 +1322,7 @@ int nbp_vlan_add(struct net_bridge_port *port, u16 vid, u16 flags,
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(port->br);
+ 
+ 	*changed = false;
+ 	vlan = br_vlan_find(nbp_vlan_group(port), vid);
+@@ -1360,6 +1366,7 @@ int nbp_vlan_delete(struct net_bridge_port *port, u16 vid)
+ 	struct net_bridge_vlan *v;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(port->br);
+ 
+ 	v = br_vlan_find(nbp_vlan_group(port), vid);
+ 	if (!v)
+@@ -1376,6 +1383,7 @@ void nbp_vlan_flush(struct net_bridge_port *port)
+ 	struct net_bridge_vlan_group *vg;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(port->br);
+ 
+ 	vg = nbp_vlan_group(port);
+ 	__vlan_flush(port->br, port, vg);
+diff --git a/net/bridge/br_vlan_options.c b/net/bridge/br_vlan_options.c
+index 8025d42..be596bf 100644
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -286,6 +286,8 @@ int br_vlan_process_options(const struct net_bridge *br,
+ 		return -ENOENT;
+ 	}
+ 
++	/* The API takes a const bridge, but the guarded entry is mutable. */
++	CLASS(br_ap_mutation, ap_mutation)(p ? p->br : range_start->br);
+ 	pvid = br_get_pvid(vg);
+ 	for (vid = range_start->vid; vid <= range_end->vid; vid++) {
+ 		bool changed = false;
