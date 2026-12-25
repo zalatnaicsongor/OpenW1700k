@@ -1,0 +1,341 @@
+Subject: [PATCH] net: airoha: expose bounded read-only hardware diagnostics
+
+For the W1700K/AN7581 only expose proven FE configuration readbacks
+and pre-existing QDMA CPU/FWD aggregate packet counters with exact
+source/channel guards. No command windows, accounting aliases,
+register writes, selectors, or per-flow hit claims. Drain new
+diagnostic readers before QDMA teardown.
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -4358,6 +4358,7 @@
+ 	return 0;
+ 
+ error_napi_stop:
++	airoha_ppe_hw_diag_remove(eth);
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+ 		airoha_qdma_stop_napi(&eth->qdma[i]);
+ 		airoha_qdma_tx_cleanup(&eth->qdma[i]);
+@@ -4399,6 +4400,7 @@
+ 	struct airoha_eth *eth = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	airoha_ppe_hw_diag_remove(eth);
+ 	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
+ 		airoha_qdma_stop_napi(&eth->qdma[i]);
+ 		airoha_qdma_tx_cleanup(&eth->qdma[i]);
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -723,6 +723,10 @@
+ 	dma_addr_t foe_stats_dma;
+ 
+ 	struct dentry *debugfs_dir;
++#ifdef CONFIG_DEBUG_FS
++	struct dentry *hw_diag;
++	u64 hw_diag_epoch_ns;
++#endif
+ };
+ 
+ struct airoha_eth_soc_data {
+@@ -856,8 +860,12 @@
+ 				    struct airoha_foe_stats64 *stats);
+ 
+ #ifdef CONFIG_DEBUG_FS
++void airoha_ppe_hw_diag_remove(struct airoha_eth *eth);
+ int airoha_ppe_debugfs_init(struct airoha_ppe *ppe);
+ #else
++static inline void airoha_ppe_hw_diag_remove(struct airoha_eth *eth)
++{
++}
+ static inline int airoha_ppe_debugfs_init(struct airoha_ppe *ppe)
+ {
+ 	return 0;
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -96,6 +96,8 @@
+ 	return airoha_fe_get(ppe->eth, REG_FE_FOE_TS,
+ 			     AIROHA_FOE_IB1_BIND_TIMESTAMP);
+ }
++
++#include "airoha_ppe_hw_diag.h"
+ 
+ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport)
+ {
+@@ -2319,6 +2321,7 @@
+ 	err = airoha_ppe_debugfs_init(ppe);
+ 	if (err)
+ 		goto error_l2_flow_table_destroy;
++	airoha_ppe_hw_diag_init(ppe);
+ 
+ 	err = register_netdevice_notifier(&ppe->vlan_notifier);
+ 	if (err)
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_ppe_hw_diag.h
+@@ -0,0 +1,267 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef __AIROHA_PPE_HW_DIAG_H
++#define __AIROHA_PPE_HW_DIAG_H
++
++#ifdef CONFIG_DEBUG_FS
++#include <linux/capability.h>
++#include <linux/seq_file.h>
++#include <linux/user_namespace.h>
++
++/* Fixed non-destructive FE configuration allowlist. No SRAM/UPDMEM
++ * command/data windows, DMA addresses, raw MIB or legacy FCNT aliases.
++ */
++struct airoha_ppe_diag_bank {
++	u32 glo, flow, table, hash, l2, etype_en, etype_pair1, etype_pair2;
++	u32 bind_rate, age0, age1;
++};
++
++struct airoha_qdma_diag_counter {
++	u32 cfg, cfg_after, expected, value;
++	bool valid;
++};
++
++struct airoha_ppe_diag_snapshot {
++	u64 sample_ns, epoch_ns;
++	u64 native_hints, other_hints, key_mismatch, binds, revokes;
++	u32 foe_ts, npu_generation_start, npu_generation_end;
++	u8 pending;
++	bool initialized, registered, stopping, recovering, invalidating;
++	bool quarantined, npu_published, npu_online, ppe_valid;
++	bool qdma_valid[AIROHA_MAX_NUM_QDMA];
++	struct airoha_ppe_diag_bank ppe[AP_L2_PPE_COUNT];
++	struct airoha_qdma_diag_counter qdma[AIROHA_MAX_NUM_QDMA]
++		[2 * AIROHA_NUM_QOS_CHANNELS];
++};
++
++static bool airoha_ppe_diag_ready(const struct airoha_ppe_diag_snapshot *s)
++{
++	return s->initialized && s->registered && !s->stopping &&
++	       !s->recovering && !s->invalidating;
++}
++
++/* All-ones on these critical config registers is not a valid bank
++ * snapshot. Treat it as unavailable instead of reporting enabled/busy.
++ */
++static bool airoha_ppe_diag_bank_available(const struct airoha_ppe_diag_bank *b)
++{
++	return b->glo != U32_MAX && b->flow != U32_MAX &&
++	       b->table != U32_MAX && b->hash != U32_MAX && b->l2 != U32_MAX;
++}
++
++static void airoha_ppe_diag_read_bank(struct airoha_eth *eth,
++				       struct airoha_ppe_diag_bank *b, int i)
++{
++	b->glo = airoha_fe_rr(eth, REG_PPE_GLO_CFG(i));
++	b->flow = airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(i));
++	b->table = airoha_fe_rr(eth, REG_PPE_TB_CFG(i));
++	b->hash = airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i));
++	b->l2 = airoha_fe_rr(eth, AP_L2_CFG(i));
++	b->etype_en = airoha_fe_rr(eth, AP_L2_ETYPE_EN(i));
++	b->etype_pair1 = airoha_fe_rr(eth, AP_L2_ETYPE_PAIR(i, 1));
++	b->etype_pair2 = airoha_fe_rr(eth, AP_L2_ETYPE_PAIR(i, 2));
++	b->bind_rate = airoha_fe_rr(eth, REG_PPE_BIND_RATE(i));
++	b->age0 = airoha_fe_rr(eth, REG_PPE_BND_AGE0(i));
++	b->age1 = airoha_fe_rr(eth, REG_PPE_BND_AGE1(i));
++}
++
++/* Existing CPU_TX/FWD_TX counters configured by
++ * airoha_qdma_init_qos_stats() and read by the ETS stats path.
++ * No selector writes or reset. Revalidate exact configured source/channel
++ * before and after each value read; unknown config has no value.
++ */
++static void airoha_ppe_diag_read_qdma(struct airoha_qdma *qdma,
++				       struct airoha_qdma_diag_counter *counters)
++{
++	int ch, source;
++
++	for (ch = 0; ch < AIROHA_NUM_QOS_CHANNELS; ch++) {
++		for (source = 0; source < 2; source++) {
++			int idx = (ch << 1) + source;
++			struct airoha_qdma_diag_counter *c = &counters[idx];
++
++			c->expected = CNTR_EN_MASK | CNTR_ALL_QUEUE_EN_MASK |
++				      CNTR_ALL_DSCP_RING_EN_MASK |
++				      FIELD_PREP(CNTR_SRC_MASK, source) |
++				      FIELD_PREP(CNTR_CHAN_MASK, ch);
++			c->cfg = airoha_qdma_rr(qdma, REG_CNTR_CFG(idx));
++			c->cfg_after = c->cfg;
++			if (c->cfg != c->expected)
++				continue;
++
++			c->value = airoha_qdma_rr(qdma, REG_CNTR_VAL(idx));
++			c->cfg_after = airoha_qdma_rr(qdma, REG_CNTR_CFG(idx));
++			c->valid = c->cfg_after == c->expected;
++		}
++	}
++}
++
++/* Serialize against mode changes, teardown and NPU recovery; packet
++ * binds also hold ppe_lock. The new debugfs readers are drained before
++ * QDMA cleanup. Bounded sequential snapshot, not an atomic HW latch.
++ */
++static void airoha_ppe_diag_collect(struct airoha_ppe *ppe,
++				      struct airoha_ppe_diag_snapshot *s)
++{
++	struct airoha_eth *eth = ppe->eth;
++	struct airoha_npu *npu = ppe->npu;
++	bool was_online;
++	unsigned int i;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++
++	s->sample_ns = ktime_get_ns();
++	s->epoch_ns = ppe->hw_diag_epoch_ns;
++	s->initialized = test_bit(DEV_STATE_INITIALIZED, &eth->state);
++	s->registered = test_bit(DEV_STATE_REGISTERED, &eth->state);
++	s->stopping = ppe->stopping;
++	s->recovering = ppe->recovering;
++	s->invalidating = ppe->invalidating;
++	s->quarantined = ppe->lookup_quarantined;
++	s->pending = ppe->sram_cmd_pending;
++	s->native_hints = ppe->ap_seen_native;
++	s->other_hints = ppe->ap_seen_other;
++	s->key_mismatch = ppe->ap_key_mismatch;
++	s->binds = ppe->ap_binds;
++	s->revokes = ppe->ap_revokes;
++	s->npu_published = npu && rcu_access_pointer(eth->npu) == npu;
++	s->npu_online = s->npu_published && airoha_npu_is_online(npu);
++	was_online = s->npu_online;
++	if (s->npu_published) {
++		s->npu_generation_start = READ_ONCE(npu->generation);
++		s->npu_generation_end = s->npu_generation_start;
++	}
++
++	if (!airoha_ap_classifier_target(eth) || !airoha_ppe_diag_ready(s))
++		return;
++
++	/* QDMA counters are independent of whether the PPE/NPU was opened.
++	 * Capture them even in a software baseline.
++	 */
++	for (i = 0; i < ARRAY_SIZE(eth->qdma); i++) {
++		struct airoha_qdma *qdma = &eth->qdma[i];
++
++		if (IS_ERR_OR_NULL(qdma->regs))
++			continue;
++		airoha_ppe_diag_read_qdma(qdma, s->qdma[i]);
++		s->qdma_valid[i] = true;
++	}
++
++	if (s->npu_published) {
++		s->npu_generation_end = READ_ONCE(npu->generation);
++		s->npu_online = airoha_npu_is_online(npu);
++	}
++	if (!was_online || !s->npu_online ||
++	    s->npu_generation_start != s->npu_generation_end)
++		return;
++
++	/* Existing age-clock read, NOT a packet counter. */
++	s->foe_ts = airoha_ppe_get_timestamp(ppe);
++	for (i = 0; i < AP_L2_PPE_COUNT; i++)
++		airoha_ppe_diag_read_bank(eth, &s->ppe[i], i);
++
++	s->npu_generation_end = READ_ONCE(npu->generation);
++	s->npu_online = airoha_npu_is_online(npu);
++	s->ppe_valid = s->npu_online &&
++		       s->npu_generation_start == s->npu_generation_end;
++	for (i = 0; i < AP_L2_PPE_COUNT; i++)
++		s->ppe_valid &= airoha_ppe_diag_bank_available(&s->ppe[i]);
++}
++
++static int airoha_ppe_hw_diag_show(struct seq_file *m, void *unused)
++{
++	struct airoha_ppe_diag_snapshot s = {};
++	struct airoha_ppe *ppe = m->private;
++	int i, j;
++
++	if (!ns_capable(&init_user_ns, CAP_SYS_ADMIN))
++		return -EPERM;
++
++	mutex_lock(&flow_offload_mutex);
++	spin_lock_bh(&ppe_lock);
++	airoha_ppe_diag_collect(ppe, &s);
++	spin_unlock_bh(&ppe_lock);
++	mutex_unlock(&flow_offload_mutex);
++
++	seq_printf(m, "version=1 sample_ns=%llu instance_epoch_ns=%llu"
++		   " initialized=%u registered=%u stopping=%u recovering=%u"
++		   " invalidating=%u quarantined=%u sram_pending_mask=%02x"
++		   " npu_published=%u npu_online=%u npu_generation_start=%u"
++		   " npu_generation_end=%u ppe_valid=%u"
++		   " ppe_payload_counters=unsupported_unverified\n",
++		   s.sample_ns, s.epoch_ns, s.initialized, s.registered,
++		   s.stopping, s.recovering, s.invalidating, s.quarantined,
++		   s.pending, s.npu_published, s.npu_online,
++		   s.npu_generation_start, s.npu_generation_end, s.ppe_valid);
++	seq_printf(m, "host_events native_hints=%llu other_hints=%llu"
++		   " key_mismatch=%llu binds=%llu revokes=%llu\n",
++		   s.native_hints, s.other_hints, s.key_mismatch, s.binds, s.revokes);
++	if (s.ppe_valid) {
++		seq_printf(m, "foe_age_clock_mod32768=%u\n", s.foe_ts);
++		for (i = 0; i < AP_L2_PPE_COUNT; i++) {
++			const struct airoha_ppe_diag_bank *b = &s.ppe[i];
++
++			seq_printf(m, "ppe=%d glo_cfg=%08x enabled=%u busy=%u"
++				   " flow_cfg=%08x tb_cfg=%08x tb_hash_cfg=%08x"
++				   " sram_lookup=%u dram_lookup=%u"
++				   " l2_cfg=%08x l2_profile_match=%u"
++				   " etype_en=%08x etype_pair1=%08x etype_pair2=%08x"
++				   " bind_rate=%08x bind_age0=%08x bind_age1=%08x\n",
++				   i, b->glo, !!(b->glo & PPE_GLO_CFG_EN_MASK),
++				   !!(b->glo & PPE_GLO_CFG_BUSY_MASK),
++				   b->flow, b->table, b->hash,
++				   !!(b->hash & PPE_SRAM_TABLE_EN_MASK),
++				   !!(b->hash & PPE_DRAM_TABLE_EN_MASK), b->l2,
++				   (b->l2 & AP_L2_CFG_MASK) == AP_L2_CFG_EXPECT,
++				   b->etype_en, b->etype_pair1, b->etype_pair2,
++				   b->bind_rate, b->age0, b->age1);
++		}
++	}
++	for (i = 0; i < AIROHA_MAX_NUM_QDMA; i++) {
++		if (!s.qdma_valid[i]) {
++			seq_printf(m, "qdma=%d counters=unavailable\n", i);
++			continue;
++		}
++		for (j = 0; j < 2 * AIROHA_NUM_QOS_CHANNELS; j++) {
++			const struct airoha_qdma_diag_counter *c = &s.qdma[i][j];
++
++			seq_printf(m, "qdma=%d channel=%d expected_source=%s"
++				   " cfg=%08x cfg_after=%08x expected_cfg=%08x valid=%u",
++				   i, j >> 1, (j & 1) ? "fwd_tx" : "cpu_tx",
++				   c->cfg, c->cfg_after, c->expected, c->valid);
++			if (c->valid)
++				seq_printf(m, " aggregate_transferred_packets_mod32=%u\n",
++					   c->value);
++			else
++				seq_puts(m, " aggregate_transferred_packets_mod32=unavailable\n");
++		}
++	}
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(airoha_ppe_hw_diag);
++
++static void airoha_ppe_hw_diag_init(struct airoha_ppe *ppe)
++{
++	if (!airoha_ap_classifier_target(ppe->eth) ||
++	    IS_ERR_OR_NULL(ppe->debugfs_dir))
++		return;
++
++	ppe->hw_diag_epoch_ns = ktime_get_ns();
++	ppe->hw_diag = debugfs_create_file("hardware", 0400, ppe->debugfs_dir,
++					  ppe, &airoha_ppe_hw_diag_fops);
++}
++
++/* Drain only the new file before QDMA teardown, which precedes PPE
++ * debugfs removal. Register mapping and existing debugfs are unchanged.
++ */
++void airoha_ppe_hw_diag_remove(struct airoha_eth *eth)
++{
++	debugfs_remove(eth->ppe->hw_diag);
++	eth->ppe->hw_diag = NULL;
++}
++#else
++static inline void airoha_ppe_hw_diag_init(struct airoha_ppe *ppe)
++{
++}
++#endif
++#endif
