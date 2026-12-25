@@ -49,12 +49,18 @@ the required ancillary data.
    rate-limited PPE table snapshot (or `/dev/null` if unavailable).
    `/usr/libexec/airoha-ppe-snapshot age` reports its age in seconds.
    Collect it once per interval, check age/validity, and find the **exact
-   endpoint addresses, ports and direction**, not a box-wide BND count.
-   Different flows or a previous cached entry do not identify this flow.
-   If a native Ethernet-keyed implementation is used, match its port/key,
-   MACs and VLAN representation instead; a tuple-only view cannot validate
-   it. Keep dumps private; they include other clients' addresses. Don't poll
-   raw debugfs or read hardware registers. Never read mt76 `token_info` here.
+   unicast MAC pair in each direction**. An opted-in W1700K native binding
+   reads `BND L2B` with `eth=SRC->DST`, input `etype=0800` or `86dd`,
+   `in_port` (hardware ingress, not Linux ifindex), `in_vlan`, full `hsk`
+   key word, and separate action data. `UNB` is not a bound rule. A native
+   rule matches **all** selected unicast IP traffic between its two MACs
+   in that direction, not the UDP tuple alone. A class change can select
+   a different hardware key even for the same IP tuple. Never infer actual
+   packets/bytes from the array index; native accounting is unavailable.
+   `ap_bridge_stats` reports armed/owned templates, hints, binds and revokes;
+   none of these count payload hits. Keep snapshots private; they include
+   other clients' addresses. Don't poll raw debugfs or read hardware registers.
+   Never read mt76 `token_info` here.
 2. On two distinct test endpoints capture ingress/egress (e.g. `tcpdump -eni
    IFACE 'udp and (port 37412 or port 37413)'`); compare matched payloads,
    endpoint MACs, VLAN/tag behaviour, IPv4 TTL/IPv6 hop-limit and ECN after
@@ -88,9 +94,16 @@ fall back, not silently use a stale or broader hardware action.
 | Same address plan/ports in distinct VLANs, guest/VIF or station-isolated segments | No cross-domain delivery. If hardware lacks the corresponding key, the domain must be excluded *before* hit, not after a second flow happens to install. |
 | VLAN filtering or PVID change, tagged access, bridge port state changes (including STP), FDB move/delete, policy reload | Confirm forward/drop matches software at each transition, stale actions are revoked, and unsupported paths remain in software. |
 | Wi-Fi disassociate, reassociate, change MLO link, move between BSSs, swap wired port | No delivery to old WCID/BSS/port; new authorization and forwarding decisions precede subsequent acceleration. |
-| Multicast, ARP/ND, DHCP, unknown unicast, local/AP traffic, fragments/options/extensions or other excluded protocols | Existing slow-path or native switch behaviour matches the baseline. Do not count this as transparent PPE success. |
+| Non-IP frames, multicast/broadcast, local/AP traffic, unknown or different MACs, or an unselected address family | Known unaccepted keys must not acquire an explicit native binding. Ordinary forwarding, native switch behaviour, or policy drop must match baseline. |
+| Unicast fragments/options or IPv6 extensions, unicast DHCP/ND or other IP protocols for the *explicitly allowed MAC pair* | These are **not guaranteed software-only**. The hardware key does not identify L3/L4 subtypes, application or services. Test normal required traffic for baseline-equivalent delivery and headers. If any subflow requires a different policy, do not enable this peer pair. |
 | Deliberately route between two lab subnets on the AP | Routable traffic still decrements TTL/hop-limit by one, and inbound TTL 1 is not forwarded. A transparent bridge must do neither. Confirm NAT/firewall behaviour separately when configured. |
 | Stop the feature or tear down its flowtable | All bridge-only bindings are gone before changing topology or reusing a test address. Normal routing, wired switch forwarding and station connectivity still work. |
+
+This is a fixed, trusted lab network, not an inline policy enforcement point.
+**Stop before** attaching XDP/TC/BPF programs, changing qdiscs, firewall or
+netifd configuration, or introducing a VLAN, guest SSID, or namespace. A
+startup preflight is not a lock against later administrative changes. Do
+not assume automatic rearm after a station/FDB move, policy or recovery event.
 
 If any isolation/forwarding test disagrees, disable the experimental path
 on the lab device and retain evidence; do not broaden enrollment or deploy.

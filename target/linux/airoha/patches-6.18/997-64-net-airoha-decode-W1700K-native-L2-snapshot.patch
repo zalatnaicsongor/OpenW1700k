@@ -1,0 +1,74 @@
+Subject: [PATCH] net: airoha: decode native W1700K L2 keys in existing snapshots
+
+Publish the learned wire source/destination, protocol, ingress port and tag
+rather than unrelated IPv4 rewrite words for AN7581/W1700K type 2 slots.
+Separate learned keys from committed actions. Returning accounting as
+unavailable is more useful than reporting zero/foreign per-IP counters.
+No new register or table reads, polling, interfaces or packet path changes.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe_debugfs.c
+@@ -3,6 +3,9 @@
+  * Copyright (c) 2025 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++
++#include <linux/of.h>
++#include <linux/unaligned.h>
+ 
+ #include "airoha_eth.h"
+ 
+@@ -32,6 +35,31 @@
+ 	}
+ 	if (dest_port)
+ 		seq_printf(m, ":%d", *dest_port);
++}
++
++/* On the W1700K the learned key, not the IPv4 rewrite overlay, holds
++ * the original MACs. Only BIND entries have materialised actions. The
++ * native bridge ABI has no verified per-pair packet/byte accounting.
++ */
++static void airoha_debugfs_ppe_print_native(struct seq_file *m,
++					    const struct airoha_foe_entry *e,
++					    u32 state)
++{
++	const struct airoha_native_l2 *n = &e->native_l2;
++	u8 src[ETH_ALEN], dst[ETH_ALEN];
++	u32 hsk = READ_ONCE(n->hsk);
++
++	put_unaligned_be32(READ_ONCE(n->smac_hi), src);
++	put_unaligned_be16(READ_ONCE(n->smac_lo), src + 4);
++	put_unaligned_be32(READ_ONCE(n->dmac_hi), dst);
++	put_unaligned_be16(READ_ONCE(n->dmac_lo), dst + 4);
++	seq_printf(m, " eth=%pM->%pM etype=%04x in_port=%u in_vlan=%04x hsk=%08x",
++		   src, dst, hsk >> 16, hsk & 0xf, READ_ONCE(n->in_vlan), hsk);
++	if (state == AIROHA_FOE_STATE_BIND)
++		seq_printf(m, " out_tag=%04x data=%08x ib1=%08x ib2=%08x",
++			   READ_ONCE(n->etype), READ_ONCE(n->data),
++			   READ_ONCE(e->ib1), READ_ONCE(n->ib2));
++	seq_puts(m, " accounting=unavailable\n");
+ }
+ 
+ static int airoha_ppe_debugfs_foe_show(struct seq_file *m, void *private,
+@@ -54,6 +82,9 @@
+ 	};
+ 	struct airoha_ppe *ppe = m->private;
+ 	u32 ppe_num_entries = airoha_ppe_get_total_num_entries(ppe);
++	bool native = of_machine_is_compatible("gemtek,w1700k-ubi") &&
++		      of_device_is_compatible(ppe->eth->dev->of_node,
++					      "airoha,en7581-eth");
+ 	int i;
+ 
+ 	for (i = 0; i < ppe_num_entries; i++) {
+@@ -86,6 +117,11 @@
+ 
+ 		seq_printf(m, "%05x %s %7s", i, state_str, type_str);
+ 
++		if (native && type == PPE_PKT_TYPE_BRIDGE) {
++			airoha_debugfs_ppe_print_native(m, hwe, state);
++			continue;
++		}
++
+ 		switch (type) {
+ 		case PPE_PKT_TYPE_IPV4_HNAPT:
+ 		case PPE_PKT_TYPE_IPV4_DSLITE:
