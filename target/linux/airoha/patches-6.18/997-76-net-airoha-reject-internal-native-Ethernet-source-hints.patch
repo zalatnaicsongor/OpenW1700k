@@ -1,0 +1,15 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -46,6 +46,12 @@
+ 
+ 	if (peer)
+ 		return true;
++	/* The RX decoders alias QDMA pingpong (0/1) and NPU pingpong
++	 * (7) to GDM1 dev0 for normal host delivery. They, and an absent
++	 * wired SPORT, cannot attest a physical ingress for native L2.
++	 */
++	if (sport < 2 || sport == 7)
++		return false;
+ 	if (skb_is_nonlinear(skb) || skb_is_gso(skb))
+ 		return false;
+ 
