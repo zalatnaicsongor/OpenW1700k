@@ -1,0 +1,38 @@
+Subject: [PATCH] net: airoha: require the known AN7581 parser profile in native AP mode
+
+The current firmware initializes both PPE L2 config banks to 0x001d077f
+for HIR 0xe. Require the complete documented field profile before the
+explicit native AP experiment; a partial signature is not silicon key proof.
+No register programming, default forwarding or admission widening.
+
+--- a/drivers/net/ethernet/airoha/airoha_ppe_l2_classifier.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_l2_classifier.h
+@@ -20,7 +20,8 @@
+ #define AP_L2_ETYPE_EN(i)		(AP_L2_BASE(i) + 0x28c)
+ #define AP_L2_ETYPE_PAIR(i, p)		(AP_L2_BASE(i) + 0x2d0 + (p) * 4)
+ #define AP_L2_IP_SLOT_MASK		(BIT(3) | BIT(4))
+-#define AP_L2_CFG_EXPECT		(GENMASK(6, 0) | BIT(16))
++#define AP_L2_CFG_MASK			(GENMASK(20, 16) | GENMASK(11, 8) | GENMASK(6, 0))
++#define AP_L2_CFG_EXPECT		(GENMASK(20, 18) | BIT(16) | GENMASK(10, 8) | GENMASK(6, 0))
+ #define AP_L2_FLOW_EN			BIT(15)
+ 
+ /* Read-only: do not switch a running hardware table between classifiers. */
+@@ -40,12 +41,14 @@
+ {
+ 	u32 cfg = airoha_fe_rr(eth, AP_L2_CFG(i));
+ 
+-	/* Native table is enabled. Both MACs, tagged identity, source port,
+-	 * class and EtherType participate in the hardware key. The AP entry
+-	 * compiler separately rejects TLS, tagged frames and non-unicast.
++	/* TLB7.7.0.0_v08, HIR 0xe: init sets 0x0010077f, clears MC,
++	 * sets blacklist, no-IP and broadcast, giving 0x001d077f.
++	 * Match documented fields only. This is a firmware configuration
++	 * signature, not proof of the silicon VLAN/TPID comparator or UNI
++	 * mapping. The compiler still rejects tagged/TLS and non-unicast.
+ 	 */
+ 	return (airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(i)) & AP_L2_FLOW_EN) &&
+-	       (cfg & AP_L2_CFG_EXPECT) == AP_L2_CFG_EXPECT &&
++	       (cfg & AP_L2_CFG_MASK) == AP_L2_CFG_EXPECT &&
+ 	       (airoha_fe_rr(eth, AP_L2_ETYPE_PAIR(i, 1)) >> 16) == ETH_P_IP &&
+ 	       (airoha_fe_rr(eth, AP_L2_ETYPE_PAIR(i, 2)) & 0xffff) ==
+ 			ETH_P_IPV6;
