@@ -1,0 +1,40 @@
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -677,7 +677,7 @@
+ struct airoha_vlan_probe {
+ 	struct airoha_vlan_sample row[8];
+ 	siphash_key_t key;
+-	u64 seq, hints, native, other, dram, short_hdr;
++	u64 seq, hints, native, other, dram, short_hdr, ambiguous;
+ 	unsigned long next_sample;
+ 	bool enabled;
+ };
+--- a/drivers/net/ethernet/airoha/airoha_ppe_vlan_probe.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_vlan_probe.h
+@@ -51,6 +51,14 @@
+ 	 * not the four-bit UNI port in HSK or the egress PSE port number.
+ 	 */
+ 	obs->hints++;
++	/* The header belongs to the first descriptor, but the hint and
++	 * SPORT come from the final one. Do not correlate scattered frames
++	 * or LRO/GSO aggregates with a putative single packet key.
++	 */
++	if (skb_is_nonlinear(skb) || skb_is_gso(skb)) {
++		obs->ambiguous++;
++		return;
++	}
+ 	if (hash >= airoha_ppe_get_total_sram_num_entries(ppe)) {
+ 		obs->dram++;
+ 		return;
+@@ -98,9 +106,9 @@
+ 	unsigned int i;
+ 
+ 	spin_lock_bh(&ppe_lock);
+-	len = sysfs_emit(buf, "enabled=%u hints=%llu dram_skipped=%llu non_l2=%llu native_unbind=%llu short_header=%llu seq=%llu\n",
++	len = sysfs_emit(buf, "enabled=%u hints=%llu dram_skipped=%llu non_l2=%llu native_unbind=%llu short_header=%llu ambiguous_skipped=%llu seq=%llu\n",
+ 			 obs->enabled, obs->hints, obs->dram, obs->other,
+-			 obs->native, obs->short_hdr, obs->seq);
++			 obs->native, obs->short_hdr, obs->ambiguous, obs->seq);
+ 	for (i = 0; i < ARRAY_SIZE(obs->row); i++) {
+ 		const struct airoha_vlan_sample *s = &obs->row[i];
+ 

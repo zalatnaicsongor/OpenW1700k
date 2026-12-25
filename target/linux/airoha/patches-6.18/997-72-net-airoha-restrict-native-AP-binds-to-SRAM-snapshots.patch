@@ -1,0 +1,16 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -81,6 +81,13 @@
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 	ppe->ap_seen_native++;
++	/* Only the acknowledged SRAM register read provides a CPU-owned
++	 * snapshot under ppe_lock. DRAM rows are live FE DMA memory; the
++	 * key may change between validation and copying it for the bind.
++	 * Do not change the separate routed or software forwarding paths.
++	 */
++	if (hash >= airoha_ppe_get_total_sram_num_entries(ppe))
++		return;
+ 	if (peer && !skb->dev)
+ 		ppe->ap_rx_no_identity++;
+ 	if (ppe->ap_suspended || !skb_mac_header_was_set(skb) ||

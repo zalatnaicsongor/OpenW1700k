@@ -21,6 +21,14 @@ assert 'not-requested-VID' in a['rows'][4]['observations']
 assert 'not-IPv4/IPv6' in a['rows'][5]['observations']
 assert a['observable_aliases'] and a['expected_egress']['tags']==[]
 assert a['verdict'].startswith('not qualified')
+assert a['single_frame_filter'].startswith('legacy snapshot')
+current=analyze(fixture.replace('short_header=1', 'short_header=1 ambiguous_skipped=3'),10)
+assert current['single_frame_filter']=='nonlinear/GSO excluded'
+assert current['header']['ambiguous_skipped']==3 and current['rows']==a['rows']
+for invalid in ('-1','abc','0 extra=1'):
+    try: analyze(fixture.replace('short_header=1', 'short_header=1 ambiguous_skipped='+invalid),10)
+    except ValueError: pass
+    else: raise AssertionError('malformed new counter accepted')
 for text,vid in [(fixture,0),(fixture,4095),(fixture+row(1,0,0,0,0),10),('',10),
                  (hdr+'seq=bad\n',1),(hdr+row(9,1,0x8100,10,0x800),10)]:
     try: analyze(text,vid)
@@ -31,4 +39,4 @@ assert opaque['rows'][0]['wire']=='opaque-ethertype' and opaque['rows'][1]['wire
 assert opaque['observable_aliases']
 pri=analyze(hdr+row(1,1,0x8100,10,0x800)+row(2,1,0x8100,0xa00a,0x800),10)
 assert pri['observable_aliases']
-print('11 wire cases, 6 invalid inputs; full observed-wire collision and no-qualification verdict passed')
+print('11 wire cases, 9 invalid inputs; aggregate counter/legacy compatibility, full observed-wire collision and no-qualification verdict passed')

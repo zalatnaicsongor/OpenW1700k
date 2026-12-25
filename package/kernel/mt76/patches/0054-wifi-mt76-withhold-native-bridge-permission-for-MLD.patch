@@ -1,0 +1,16 @@
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -4925,7 +4925,13 @@
+ 	path->mtk_wdma.wcid = msta_link->wcid.idx;
+ #ifdef CONFIG_MT7996_NPU
+ 	ether_addr_copy(path->mtk_wdma.peer, sta->addr);
++	/* The native PPE action pins the reported WCID/BSS to deflink.
++	 * Firmware may use its own link (and TID link selection) for an
++	 * MLD, including a one-link MLD. Only withhold the native bridge
++	 * permission; the ordinary WDMA path and link fields are unchanged.
++	 */
+ 	path->mtk_wdma.native_bridge_ok =
++		!sta->mlo && !READ_ONCE(msta->peer_mld_links) &&
+ 		mt76_npu_device_active(&dev->mt76) && !mtk_wed_device_active(wed) &&
+ 		mt7996_native_bridge_peer(dev, msta_link, false) == ctx->dev;
+ #endif

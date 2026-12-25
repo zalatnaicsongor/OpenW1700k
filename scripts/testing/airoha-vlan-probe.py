@@ -25,7 +25,9 @@ def analyze(text, vid):
         raise ValueError('missing probe header')
     header = fields(lines[0])
     names = {'enabled','hints','dram_skipped','non_l2','native_unbind','short_header','seq'}
-    if names != set(header) or len(lines) > 9:
+    # Legacy firmware (997-69 alone) could capture ambiguous aggregates.
+    single_frame = 'ambiguous_skipped' in header
+    if set(header) not in (names, names | {'ambiguous_skipped'}) or len(lines) > 9:
         raise ValueError('not an ap_vlan_probe snapshot')
     header = {k:int(v) for k,v in header.items()}
     if any(v<0 for v in header.values()) or header['enabled'] not in (0,1):
@@ -74,6 +76,8 @@ def analyze(text, vid):
     aliases = [dict(rows=[r[0] for r in grp], reason='different visible TPID/TCI/payload-protocol tuples yielded same observed learned fields')
                for grp in groups.values() if len({(r[1],r[2]) for r in grp})>1]
     return dict(header=header,rows=sorted(rows,key=lambda x:x['seq']),observable_aliases=aliases,
+                single_frame_filter=('nonlinear/GSO excluded' if single_frame else
+                    'legacy snapshot: scattered or aggregated frames may be present'),
                 expected_egress=dict(device='direct authorized ordinary AP',tags=[],preserve_l2_addresses=True,
                     decrement_ttl=False,radio_identity='current station BSS/WCID, never ingress VID'),
                 verdict='not qualified: UNBIND samples cannot prove per-hit comparator, egress treatment or forwarding')

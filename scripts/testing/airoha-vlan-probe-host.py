@@ -32,10 +32,12 @@ static unsigned long jiffies;
 #define time_before(x,y) ((long)((x)-(y))<0)
 #define msecs_to_jiffies(x) (x)
 struct ethhdr {u8 h_dest[6],h_source[6]; __be16 h_proto;} __attribute__((packed));
-struct sk_buff {u8*head,*tail;u16 mac_header;bool meta;u16 tci;__be16 vlan_proto;};
+struct sk_buff {u8*head,*tail;u16 mac_header;bool meta,nonlinear,gso;u16 tci;__be16 vlan_proto;};
 #define eth_hdr(s) ((struct ethhdr*)((s)->head+(s)->mac_header))
 #define skb_mac_header_was_set(s) ((s)->mac_header!=65535)
 #define skb_tail_pointer(s) ((s)->tail)
+#define skb_is_nonlinear(s) ((s)->nonlinear)
+#define skb_is_gso(s) ((s)->gso)
 #define skb_vlan_tag_present(s) ((s)->meta)
 #define skb_vlan_tag_get(s) ((s)->tci)
 #define eth_type_vlan(x) ((x)==htons(0x8100)||(x)==htons(0x88a8))
@@ -78,7 +80,17 @@ int main(void){
  skb.mac_header=127;assert(!airoha_vlan_probe_wire(&skb,&untouched));
  skb.mac_header=0;skb.meta=false;memset(mem,0,sizeof(mem));be(mem+12,0x8100);be(mem+14,11);be(mem+16,0x800);
  for(unsigned i=0;i<32;i++)if(i!=0x18)airoha_vlan_probe_sample(&p,&skb,NULL,4,i);
- assert(!o->hints);airoha_vlan_probe_sample(&p,&skb,NULL,1024,0x18);assert(o->dram==1);
+ assert(!o->hints);
+ for(unsigned nl=0;nl<2;nl++)for(unsigned gso=0;gso<2;gso++){
+  if(!nl&&!gso)continue;
+  skb.nonlinear=nl;skb.gso=gso;
+  airoha_vlan_probe_sample(&p,&skb,NULL,4,0x18); /* no hwe access */
+  airoha_vlan_probe_sample(&p,&skb,NULL,1024,0x18);
+  assert(!o->seq&&!o->native&&!o->dram&&!o->other);
+ }
+ assert(o->ambiguous==6&&o->hints==6);
+ skb.nonlinear=skb.gso=false;
+ airoha_vlan_probe_sample(&p,&skb,NULL,1024,0x18);assert(o->dram==1);
  e.ib1=0;airoha_vlan_probe_sample(&p,&skb,&e,4,0x18);assert(o->other==1&&!o->seq);
  e.ib1=0x200;skb.tail=mem+16;airoha_vlan_probe_sample(&p,&skb,&e,4,0x18);assert(o->short_hdr==1&&!o->seq);
  skb.tail=mem+18;e.native_l2.hsk=0x08000097;e.native_l2.in_vlan=11;
@@ -88,7 +100,7 @@ int main(void){
  e.native_l2.smac_lo=1;jiffies+=100;airoha_vlan_probe_sample(&p,&skb,&e,4,0x18);
  assert(!o->row[(o->seq-1)%8].mac_eq);
  for(unsigned i=0;i<8;i++)assert(o->row[i].seq>=23&&o->row[i].seq<=30);
- printf("%u tag wire/metadata combinations and every truncated header, 31 non-target SPORTs, nullable skipped DRAM, ring wrap/rate/addresses: OK\n",cases);
+ printf("%u tag wire/metadata combinations and every truncated header, 31 non-target SPORTs, skipped aggregate/DRAM without key access, ring wrap/rate/addresses: OK\n",cases);
 }
 '''
 with tempfile.TemporaryDirectory() as d:
