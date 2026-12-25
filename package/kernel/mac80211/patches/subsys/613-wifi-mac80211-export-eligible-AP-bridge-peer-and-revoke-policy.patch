@@ -3,18 +3,19 @@ Subject: [PATCH] wifi: mac80211: expose the actual eligible AP station port
 
 --- a/include/net/mac80211.h
 +++ b/include/net/mac80211.h
-@@ -4805,8 +4805,8 @@
+@@ -4805,8 +4805,9 @@
   *	This callback may sleep.
   * @sta_set_4addr: Called to notify the driver when a station starts/stops using
   *	4-address mode
 - * @sta_vlan_changed: Invalidate forwarding state after a station changes its
 - *	AP VLAN interface. This callback may sleep.
-+ * @sta_forwarding_changed: Invalidate forwarding state after a station changes
-+ *	AP VLAN or its AP forwarding policy changes. This callback may sleep.
++ * @sta_forwarding_changed: Synchronously revoke forwarding state before a
++ *	station changes AP VLAN or its AP forwarding policy changes. Bridge
++ *	path lookup is frozen throughout the change. This callback may sleep.
   * @set_sar_specs: Update the SAR (TX power) settings.
   * @sta_set_decap_offload: Called to notify the driver when a station is allowed
   *	to use rx decapsulation offload
-@@ -5353,7 +5353,7 @@
+@@ -5353,7 +5354,7 @@
  				   struct ieee80211_vif *vif);
  	void (*sta_set_4addr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  			      struct ieee80211_sta *sta, bool enabled);
@@ -23,7 +24,7 @@ Subject: [PATCH] wifi: mac80211: expose the actual eligible AP station port
  				 struct ieee80211_sta *sta);
  	int (*set_sar_specs)(struct ieee80211_hw *hw,
  			     const struct cfg80211_sar_specs *sar);
-@@ -7205,6 +7205,16 @@
+@@ -7205,6 +7206,16 @@
  					 const u8 *addr);
  
  /**
@@ -42,15 +43,21 @@ Subject: [PATCH] wifi: mac80211: expose the actual eligible AP station port
   * @pubsta: the station the flow is sent to
 --- a/net/mac80211/rx.c
 +++ b/net/mac80211/rx.c
-@@ -5089,6 +5089,25 @@
+@@ -5089,6 +5089,31 @@
  		kfree_rcu(old, rcu_head);
  }
  
 +struct net_device *ieee80211_sta_ap_bridge_dev(struct ieee80211_sta *pubsta, bool rx)
 +{
 +	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
-+	struct ieee80211_fast_rx *fast = rcu_dereference(sta->fast_rx);
-+	struct ieee80211_sub_if_data *sdata = READ_ONCE(sta->sdata);
++	struct ieee80211_sub_if_data *sdata;
++	struct ieee80211_fast_rx *fast;
++
++	if (smp_load_acquire(&sta->bridge_policy_changing))
++		return NULL;
++
++	fast = rcu_dereference(sta->fast_rx);
++	sdata = READ_ONCE(sta->sdata);
 +
 +	if (!fast || (rx && fast->key) || fast->vif_type != NL80211_IFTYPE_AP ||
 +	    !fast->internal_forward ||
@@ -70,38 +77,103 @@ Subject: [PATCH] wifi: mac80211: expose the actual eligible AP station port
  	struct ieee80211_fast_rx *old;
 --- a/net/mac80211/cfg.c
 +++ b/net/mac80211/cfg.c
-@@ -3311,8 +3311,8 @@
+@@ -3233,6 +3233,26 @@
+ 	return 0;
+ }
+ 
++static void ieee80211_sta_bridge_policy_freeze(struct sta_info *sta)
++{
++	struct ieee80211_local *local = sta->local;
++
++	lockdep_assert_wiphy(local->hw.wiphy);
++	if (!sta->uploaded || !local->ops->sta_forwarding_changed)
++		return;
++
++	/* No new hardware rules while the old rules drain. Keep the
++	 * original port/policy visible until the driver finishes revoking.
++	 */
++	WRITE_ONCE(sta->bridge_policy_changing, true);
++	local->ops->sta_forwarding_changed(&local->hw, &sta->sta);
++}
++
++static void ieee80211_sta_bridge_policy_thaw(struct sta_info *sta)
++{
++	smp_store_release(&sta->bridge_policy_changing, false);
++}
++
+ static int ieee80211_change_station(struct wiphy *wiphy,
+ 				    struct wireless_dev *wdev, const u8 *mac,
+ 				    struct station_parameters *params)
+@@ -3293,12 +3313,14 @@
+ 
+ 	if (params->vlan && params->vlan != sta->sdata->dev) {
+ 		vlansdata = IEEE80211_DEV_TO_SUB_IF(params->vlan);
++		ieee80211_sta_bridge_policy_freeze(sta);
+ 
+ 		if (params->vlan->ieee80211_ptr->use_4addr) {
+ 			err = ieee80211_set_sta_4addr(local, vlansdata, sta);
+-			if (err)
++			if (err) {
++				ieee80211_sta_bridge_policy_thaw(sta);
+ 				return err;
+-
++			}
+ 		}
+ 
+ 		if (sta->sdata->vif.type == NL80211_IFTYPE_AP_VLAN &&
+@@ -3311,8 +3333,7 @@
  		sta->sdata = vlansdata;
  		ieee80211_check_fast_rx(sta);
  		ieee80211_check_fast_xmit(sta);
 -		if (sta->uploaded && local->ops->sta_vlan_changed)
 -			local->ops->sta_vlan_changed(&local->hw, &sta->sta);
-+		if (sta->uploaded && local->ops->sta_forwarding_changed)
-+			local->ops->sta_forwarding_changed(&local->hw, &sta->sta);
++		ieee80211_sta_bridge_policy_thaw(sta);
  
  		if (test_sta_flag(sta, WLAN_STA_AUTHORIZED)) {
  			ieee80211_vif_inc_num_mcast(sta->sdata);
-@@ -3840,11 +3840,23 @@
+@@ -3840,11 +3861,26 @@
  	}
  
  	if (params->ap_isolate >= 0) {
 +		bool was_isolated = sdata->flags & IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
 +		struct ieee80211_local *local = sdata->local;
 +		struct sta_info *sta;
++		bool revoke = was_isolated != !!params->ap_isolate &&
++			      local->ops->sta_forwarding_changed;
++
++		if (revoke)
++			list_for_each_entry(sta, &local->sta_list, list)
++				if (sta->sdata == sdata)
++					ieee80211_sta_bridge_policy_freeze(sta);
 +
  		if (params->ap_isolate)
  			sdata->flags |= IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
  		else
  			sdata->flags &= ~IEEE80211_SDATA_DONT_BRIDGE_PACKETS;
  		ieee80211_check_fast_rx_iface(sdata);
-+		if (was_isolated != !!params->ap_isolate &&
-+		    local->ops->sta_forwarding_changed) {
-+			/* Called with the wiphy mutex; the notification may sleep. */
++		if (revoke)
 +			list_for_each_entry(sta, &local->sta_list, list)
-+				if (sta->sdata == sdata && sta->uploaded)
-+					local->ops->sta_forwarding_changed(&local->hw,
-+								   &sta->sta);
-+		}
++				if (sta->sdata == sdata)
++					ieee80211_sta_bridge_policy_thaw(sta);
  	}
  
  	if (params->ht_opmode >= 0) {
+--- a/net/mac80211/sta_info.h
++++ b/net/mac80211/sta_info.h
+@@ -784,6 +784,8 @@
+  * @debugfs_dir: debug filesystem directory dentry
+  * @dead: set to true when sta is unlinked
+  * @removed: set to true when sta is being removed from sta_list
++ * @bridge_policy_changing: exclude hardware bridge lookup until a new AP
++ *	policy or station interface has been published
+  * @uploaded: set to true when sta is uploaded to the driver
+  * @sta: station information we share with the driver
+  * @sta_state: duplicates information about station state (for debug)
+@@ -859,6 +861,7 @@
+ 	bool removed;
+ 
+ 	bool uploaded;
++	bool bridge_policy_changing;
+ 
+ 	enum ieee80211_sta_state sta_state;
+ 
