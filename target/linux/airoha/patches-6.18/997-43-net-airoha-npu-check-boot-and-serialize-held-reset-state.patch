@@ -1,0 +1,50 @@
+Subject: [PATCH] net: airoha: npu: serialize held reset and reject failed boot
+
+A recovery worker can temporarily hold reset before later deasserting it. Only trust the held-reset flag after cancel_delayed_work_sync, and clear the flag before each attempted assertion. Do not publish ONLINE if initial firmware version verification fails; the guarded probe unwind stops the cluster or retains its mailbox memory.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 00a4527..692e711 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -464,6 +464,7 @@ static int airoha_npu_assert_reset(struct airoha_npu *npu)
+ 
+ 	if (!npu->reset)
+ 		return -EOPNOTSUPP;
++	npu->cluster_stopped = false;
+ 	err = reset_control_assert(npu->reset);
+ 	if (err)
+ 		return err;
+@@ -1121,8 +1122,6 @@ static void airoha_npu_stop(struct airoha_npu *npu)
+ 
+ 	atomic_long_or(AIROHA_NPU_STOPPING, &npu->state);
+ 	wake_up_all(&npu->recovery_wait);
+-	if (npu->cluster_stopped)
+-		return;
+ 	/* Wait for senders and the running recovery to finish before holding
+ 	 * the cluster in reset. No new mailbox sends or pollers may start.
+ 	 */
+@@ -1133,6 +1132,11 @@ static void airoha_npu_stop(struct airoha_npu *npu)
+ 		synchronize_irq(npu->cores[i].irq);
+ 	cancel_delayed_work_sync(&npu->recovery_work);
+ 	synchronize_rcu();
++	/* A concurrent recovery could have been inside assert/deassert.
++	 * Only trust the held-reset flag after that worker has finished.
++	 */
++	if (npu->cluster_stopped)
++		return;
+ 	airoha_npu_mask_wlan_irqs(npu);
+ 
+ 	err = airoha_npu_assert_reset(npu);
+@@ -1287,8 +1291,10 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 		return err;
+ 
+ 	WRITE_ONCE(npu->recovery_task, current);
+-	airoha_npu_check_firmware(npu);
++	err = airoha_npu_check_firmware(npu);
+ 	WRITE_ONCE(npu->recovery_task, NULL);
++	if (err)
++		return dev_err_probe(dev, err, "NPU firmware did not respond at boot\n");
+ 	atomic_long_or(AIROHA_NPU_ONLINE, &npu->state);
+ 
+ 	platform_set_drvdata(pdev, npu);
