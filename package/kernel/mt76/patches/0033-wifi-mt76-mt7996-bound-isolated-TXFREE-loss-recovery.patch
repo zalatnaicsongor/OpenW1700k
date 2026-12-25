@@ -1,0 +1,98 @@
+Subject: [PATCH] wifi: mt76: mt7996: bound isolated TXFREE loss recovery
+
+Firmware can discard TXFREE events under host event-ring pressure, so a
+small persistent loss can remain pinned indefinitely below the existing
+pressure thresholds. Preserve the normal short-stall and multicast
+pressure criteria, but request the existing coordinated radio recovery
+after an isolated continuously overdue token reaches a long grace
+period. Keep the peer power-save and restart cooldown rules.
+
+Expose the oldest stale token age for diagnosis. No age-based token
+release or DMA unmap: only a real completion or quiesced reset can
+retire the DMA mapping.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -24,6 +24,7 @@
+ #define MT7996_AIRTIME_MISSED_MAX	4
+ #define MT7996_TOKEN_TIMEOUT		(30 * HZ)
+ #define MT7996_TOKEN_COOLDOWN		(120 * HZ)
++#define MT7996_TOKEN_STALE_GRACE	(600 * HZ)
+ #define MT7996_TOKEN_STALL_LIMIT	8
+ #define MT7996_TOKEN_MC_STALL_LIMIT	2
+ #define MT7996_RESET_TIMEOUT		(30 * HZ)
+@@ -749,6 +750,7 @@
+ 	u32 token_stalls[2];
+ 	u32 token_stale[2];
+ 	u32 token_stale_mc;
++	unsigned long token_stale_oldest;
+ 
+ 	/* protects coredump data */
+ 	struct mutex dump_mutex;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2530,6 +2530,7 @@
+ 	dev->token_stale[0] = 0;
+ 	dev->token_stale[1] = 0;
+ 	dev->token_stale_mc = 0;
++	dev->token_stale_oldest = 0;
+ 	spin_unlock_bh(&dev->mt76.token_lock);
+ 	idr_destroy(&dev->mt76.token);
+ 
+@@ -3605,6 +3606,7 @@
+ 	struct mt76_txwi_cache *t;
+ 	unsigned long now = jiffies;
+ 	unsigned int stale[2] = {}, mc = 0;
++	unsigned long oldest = 0;
+ 	bool recover;
+ 	int id;
+ 
+@@ -3636,19 +3638,24 @@
+ 
+ 		stale[state == MT7996_TOKEN_TRACKED]++;
+ 		mc += t->token_mc_aql;
++		oldest = max(oldest, now - t->token_time);
+ 	}
+ 
+ 	dev->token_stale[0] = stale[0];
+ 	dev->token_stale[1] = stale[1];
+ 	dev->token_stale_mc = mc;
++	dev->token_stale_oldest = oldest;
+ 
+ 	/* Leave isolated losses pinned. Multicast AQL is shared and can
+-	 * stop all group TXQs well before the token pool fills up.
++	 * stop all group TXQs well before the token pool fills up. A
++	 * continuously overdue token eventually requests quiesced recovery
++	 * even without pool pressure; age never transfers DMA ownership.
+ 	 */
+ 	recover = (stale[0] || stale[1]) &&
+ 		  (mdev->phy.q_tx[0]->blocked ||
+ 		   stale[0] + stale[1] >= MT7996_TOKEN_STALL_LIMIT ||
+-		   mc >= MT7996_TOKEN_MC_STALL_LIMIT);
++		   mc >= MT7996_TOKEN_MC_STALL_LIMIT ||
++		   oldest >= MT7996_TOKEN_STALE_GRACE);
+ 	if (dev->token_retry && time_before(now, dev->token_retry)) {
+ 		recover = false;
+ 	} else if (recover) {
+@@ -3670,8 +3677,8 @@
+ 	    !test_bit(MT76_MCU_RESET, &mdev->phy.state) &&
+ 	    !test_bit(MT76_RESET, &mdev->phy.state)) {
+ 		dev_warn(mdev->dev,
+-			 "NPU TXFREE timeout (%u untracked, %u tracked), restarting radio\n",
+-			 stale[0], stale[1]);
++			 "NPU TXFREE timeout (%u untracked, %u tracked, oldest %lus), restarting radio\n",
++			 stale[0], stale[1], oldest / HZ);
+ 		mt7996_mac_full_reset_queue(dev);
+ 	}
+ 	spin_unlock_bh(&mdev->lock);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1282,6 +1282,8 @@
+ 		   dev->token_stalls[0], dev->token_stalls[1]);
+ 	seq_printf(s, "  stale_now:       %u untracked, %u tracked (%u multicast AQL)\n",
+ 		   dev->token_stale[0], dev->token_stale[1], dev->token_stale_mc);
++	seq_printf(s, "  stale_oldest:    %lu s\n",
++		   dev->token_stale_oldest / HZ);
+ 	seq_printf(s, "  wed_token_count: %u\n", mdev->wed_token_count);
+ 	spin_unlock_bh(&mdev->token_lock);
+ 
