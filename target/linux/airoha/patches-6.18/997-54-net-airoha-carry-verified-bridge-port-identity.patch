@@ -1,0 +1,56 @@
+From: W1700K builders <noreply@localhost>
+Subject: [PATCH] net: airoha: carry the bound clsact port and verified Wi-Fi path
+
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -913,6 +913,7 @@
+ 			u8 bss;
+ 			u8 amsdu;
+ 			u8 peer[ETH_ALEN];
++			bool native_bridge_ok; /* validated three-address AP TX peer */
+ 		} mtk_wdma;
+ 	};
+ };
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -20,6 +20,9 @@
+ 	struct {
+ 		int (*setup_tc_block_cb)(struct airoha_ppe_dev *dev,
+ 					 void *type_data);
++		int (*setup_tc_block_dev)(struct airoha_ppe_dev *dev,
++					  void *type_data,
++					  struct net_device *in);
+ 		void (*check_skb)(struct airoha_ppe_dev *dev,
+ 				  struct sk_buff *skb, u16 hash,
+ 				  const u8 *peer);
+@@ -76,6 +79,18 @@
+ }
+ #endif
+ 
++/* The block's bound port is independent of the flower's claimed META key. */
++static inline int
++airoha_ppe_dev_setup_tc_block_dev(struct airoha_ppe_dev *dev, void *type_data,
++				  struct net_device *in)
++{
++	if (!dev)
++		return -EOPNOTSUPP;
++	if (dev->ops.setup_tc_block_dev)
++		return dev->ops.setup_tc_block_dev(dev, type_data, in);
++	return airoha_ppe_dev_setup_tc_block_cb(dev, type_data);
++}
++
+ #define NPU_NUM_CORES		8
+ #define NPU_NUM_IRQ		6
+ #define NPU_RX0_DESC_NUM	512
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3605,7 +3605,8 @@
+ 
+ 	switch (type) {
+ 	case TC_SETUP_CLSFLOWER:
+-		return airoha_ppe_setup_tc_block_cb(&eth->ppe->dev, type_data);
++		return airoha_ppe_dev_setup_tc_block_dev(&eth->ppe->dev,
++							 type_data, netdev);
+ 	case TC_SETUP_CLSMATCHALL:
+ 		return airoha_dev_tc_matchall(netdev, type_data);
+ 	default:
