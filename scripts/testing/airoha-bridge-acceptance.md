@@ -7,7 +7,13 @@ two applications talking to the same host's own address are not a bridge test.
 
 ## Endpoints and the first pass
 
-Put one computer directly on a W1700K Ethernet port and one on its Wi-Fi.
+First use the directly attached `lan2` (GDM4) on a spare W1700K, not a
+DSA user port whose hardware callback has not been demonstrated. Put one
+computer on this port and one on the AP Wi-Fi. All running wireless/GDM
+endpoints, including WAN if up, must belong to the same trusted bridge;
+otherwise leave the feature off rather than repurposing a serving WAN port.
+Custom kernels with `CONFIG_NET_AIROHA_FLOW_STATS=y` are excluded from
+native mode; do not turn off other services on a live AP to force eligibility.
 Both should use the same subnet, without a gateway hop. Make sure a second
 Ethernet/Wi-Fi route, mesh, WAN, or VPN cannot carry the traffic. Record the
 board build, configuration, physical LAN port, transmitting station and BSS,
@@ -58,7 +64,11 @@ the required ancillary data.
    a different hardware key even for the same IP tuple. Never infer actual
    packets/bytes from the array index; native accounting is unavailable.
    `ap_bridge_stats` reports armed/owned templates, hints, binds and revokes;
-   none of these count payload hits. Keep snapshots private; they include
+   none of these count payload hits. Track `owned_lan_to_wifi` and
+   `owned_wifi_to_lan` independently; `wifi_rx_unattested` means the
+   radio hint could not be tied to a trusted ingress. The normal protected
+   AP test is wired→Wi-Fi candidate with Wi-Fi→wired software fallback;
+   do not require or imply both directions accelerate. Keep snapshots private; they include
    other clients' addresses. Don't poll raw debugfs or read hardware registers.
    Never read mt76 `token_info` here.
 2. On two distinct test endpoints capture ingress/egress (e.g. `tcpdump -eni
@@ -100,7 +110,7 @@ fall back, not silently use a stale or broader hardware action.
 | Stop the feature or tear down its flowtable | All bridge-only bindings are gone before changing topology or reusing a test address. Normal routing, wired switch forwarding and station connectivity still work. |
 
 This is a fixed, trusted lab network, not an inline policy enforcement point.
-**Stop before** attaching XDP/TC/BPF programs, changing qdiscs, firewall or
+**Stop before** attaching XDP/TC/BPF programs, changing qdiscs, firewall, BSS isolation, per-station VLAN, or
 netifd configuration, or introducing a VLAN, guest SSID, or namespace. A
 startup preflight is not a lock against later administrative changes. Do
 not assume automatic rearm after a station/FDB move, policy or recovery event.
