@@ -137,18 +137,31 @@ replay still fails. Ask for another NPU recovery if replay cannot finish.
  		struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev,
 --- a/mt7996/mt7996.h
 +++ b/mt7996/mt7996.h
-@@ -678,6 +678,10 @@
- };
- 
+@@ -680,8 +680,13 @@
  struct mt7996_dev {
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+ 		struct mt76_phy mphy;
+ 	};
++
 +#ifdef CONFIG_MT7996_NPU
 +	struct notifier_block npu_watchdog;
 +	bool npu_watchdog_registered;
 +#endif
- 	union { /* must be first */
- 		struct mt76_dev mt76;
- 		struct mt76_phy mphy;
-@@ -1440,6 +1444,11 @@
+ 
+ 	struct mt7996_phy *radio_phy[MT7996_MAX_RADIOS];
+ 	struct wiphy_radio radios[MT7996_MAX_RADIOS];
+@@ -832,6 +837,9 @@
+ 	bool vow_atf_en;
+ };
+ 
++/* mt76 allocates the generic private data at the device base. */
++static_assert(offsetof(struct mt7996_dev, mt76) == 0);
++
+ enum {
+ 	WFDMA0 = 0x0,
+ 	WFDMA1,
+@@ -1440,6 +1448,11 @@
  int mt7996_npu_hw_stop(struct mt7996_dev *dev);
  void mt7996_npu_hw_shutdown(struct mt7996_dev *dev);
  int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
@@ -160,7 +173,7 @@ replay still fails. Ask for another NPU recovery if replay cannot finish.
  #else
  static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
  {
-@@ -1464,6 +1473,29 @@
+@@ -1464,6 +1477,29 @@
  {
  	return 0;
  }
