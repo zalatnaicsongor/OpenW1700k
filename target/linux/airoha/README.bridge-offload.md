@@ -143,3 +143,27 @@ Success means transparent bridge packet headers and policies are preserved,
 and genuine routing still works. There must be no requirement for bridge
 PPE BND entries. This change is source-reviewed and compile/render tested;
 wire captures and throughput on W1700K were not performed.
+
+## PPE teardown failure containment
+
+The FE's programmed FOE DRAM base and the optional firmware-visible
+statistics DMA buffer are tracked independently from Linux's publication
+of the NPU handle. If PPE initialization timed out, either DMA address
+may already have been exposed. On Ethernet removal the driver blocks new
+binds, unregisters callbacks/debugfs and retires software rules. For an
+attempted PPE initialization it disables table lookups, requests
+`PPE_DEINIT` from the linked NPU supplier, then verifies table-disable
+readback and polls the existing FE PPE busy status bit with a bounded
+wait for each engine. It rechecks table enables once idle. It does not
+reset the shared NPU from the Ethernet driver.
+
+If the supplier is unavailable, the command fails, either PPE remains
+busy, or the lookup enable cannot be verified clear, exposed coherent
+buffers are retained until reboot rather than freed to potentially active
+DMA. Allocations that were never exposed can still be freed. This can
+intentionally retain memory on repeated unbind/rebind following a failed
+stop; fix the power/reset fault and reboot rather than repeatedly
+unbinding the driver. This is a conservative ACK/status-based source
+contract, not proof of on-silicon DMA drain timing. AN7581's default
+configuration leaves `CONFIG_NET_AIROHA_FLOW_STATS` disabled, so the
+statistics-buffer hazard is conditional on a different configuration.
