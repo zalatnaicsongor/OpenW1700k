@@ -1,0 +1,22 @@
+Subject: [PATCH] net: airoha: skip the QDMA RX path on zero NAPI budget
+
+NAPI can call poll with zero budget for TX reclamation. RX-specific
+page pool functions are not allowed in that case, but the RX poll's
+process helper refills the ring even when no descriptors are consumed.
+Return immediately without refilling or completing RX NAPI.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index beaba1a..8654640 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1054,6 +1054,9 @@ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+ 	int cur, done = 0;
+ 
++	if (!budget)
++		return 0;
++
+ 	do {
+ 		cur = airoha_qdma_rx_process(q, budget - done);
+ 		done += cur;
