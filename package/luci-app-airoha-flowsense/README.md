@@ -47,8 +47,7 @@ Poll interval: **5 seconds** (all RPC calls made in parallel).
 
 | Path | Purpose |
 |------|---------|
-| `/sys/kernel/debug/ppe/entries` | Unbound PPE flow entries |
-| `/sys/kernel/debug/ppe/bind` | Bound (hardware-offloaded) PPE flows |
+| `/sys/kernel/debug/ppe/entries` (shared snapshot helper) | Bound/unbound PPE flow entries, sampled at most once per minute |
 | `/sys/kernel/debug/ieee80211/phy0/mt76/token_info` | MT7996 WiFi token/queue info |
 | `/sys/kernel/debug/ieee80211/phy0/mt76/tx_stats` | Per-band TX statistics |
 | `/sys/kernel/debug/clk/npu/clk_rate` | NPU clock frequency |
@@ -167,3 +166,6 @@ old form as `npu-monitor.@jitter[0].target`.
 ## Bugs
 
 Report bugs at: https://github.com/Gilly1970/Gemtek-W1700K-6.18/issues
+### PPE snapshot freshness
+
+PPE flow counts and rows are sampled at most once every 60 seconds by a shared snapshot cache. The page labels the age or unavailability; other counters continue to update normally. No dashboard poll reads the separate hardware bind table.

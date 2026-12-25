@@ -409,7 +409,7 @@ function buildTachoInner(ppe, cs, mode) {
 	var offPct = total > 0 ? Math.round(bndTot / total * 100) : (cs.npuActive ? 100 : 0);
 
 	var modeText   = mode === 'ap' ? 'AP MODE' : 'ROUTER';
-	var statusText = cs.npuActive ? 'HW ACCELERATED' : (cs.hwEnabled ? 'NPU IDLE' : 'CPU PATH');
+	var statusText = !cs.hwEnabled ? 'CPU PATH' : !cs.ppeKnown ? 'PPE UNKNOWN' : cs.npuActive ? 'HW SNAPSHOT' : 'IDLE SNAPSHOT';
 	var statusCol  = cs.npuActive ? '#00c8ff' : (cs.hwEnabled ? '#888' : '#ff6b35');
 	var bndColor   = bndTot > 0 ? '#00c8ff' : 'var(--soc-muted)';
 	var unbColor   = unbTot > 0 ? '#ff9800' : 'var(--soc-muted)';
@@ -579,6 +579,15 @@ function buildPpeTerminalBody(ppe) {
 	return s;
 }
 
+function ppeSnapshotLabel(ppe) {
+	var age = ppe && ppe.snapshot_age;
+	if (typeof age !== 'number' || age < 0)
+		return _('PPE snapshot unavailable; flow counts are not live.');
+	if (age >= 60)
+		return _('PPE snapshot stale (%s seconds old); refresh delayed.').format(age);
+	return _('PPE snapshot age: %s seconds (hardware read at most once per minute).').format(age);
+}
+
 function renderPpeTerminal(ppe) {
 	var bar = E('div', { 'class': 'ppe-terminal-bar' }, [
 		E('span', { 'class': 'ppe-terminal-title' }, 'ppe_monitor  —  root@OpenWrt:~')
@@ -737,7 +746,7 @@ function compassState(bypass, hwBuf, jitter, wan, wifi, bridge, mode) {
 		          :                      '#00cc44';
 	}
 	return {
-		npuActive:npuActive, hwEnabled:hwEnabled, cpuPct:cpuPct, wanMbps:wanMbps,
+		npuActive:npuActive, hwEnabled:hwEnabled, ppeKnown:bypass.path !== 'unknown' && typeof bypass.ppe_snapshot_age === 'number' && bypass.ppe_snapshot_age >= 0 && bypass.ppe_snapshot_age < 60, cpuPct:cpuPct, wanMbps:wanMbps,
 		hwBuf:hwBuf, mode:mode,
 		latMs:latMs, errCount:errCount, eastAlarm:eastAlarm,
 		wbDelta:wbDelta, worstSignal:worstSignal,
@@ -1015,7 +1024,7 @@ function _wifiBandHealth(ws) {
 // fills L→R with retry% (red at the top end); one solid cyan BND bar at the bottom (compass
 // NPU-PATH style) glows when flows are bound; inner cyan HW-ACCELERATED ring breathes when
 // accelerated and fires a one-shot pulse when this band gains a bound flow.
-function buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount) {
+function buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount, ppeKnown) {
 	ws = ws || {};
 	var info = bandInfo[bandIdx] || { name: 'Band '+bandIdx, gaugeCol: '#888', sMax: 1000, sStep: 200, sDiv: 1, sCap: 'MBPS' };
 	var col  = info.gaugeCol || '#888';
@@ -1096,7 +1105,7 @@ function buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount) {
 	// band name + HW-accel status
 	p.push('<text x="150" y="118" text-anchor="middle" font-family="monospace" font-size="10" font-weight="700" letter-spacing="1" fill="' + col + '">' + info.name.toUpperCase() + '</text>');
 	var hwCol = hwOn ? '#00c8ff' : '#666';
-	p.push('<text x="150" y="140" text-anchor="middle" font-family="monospace" font-size="7" letter-spacing="1" fill="' + hwCol + '">' + (hwOn ? 'HW ACCELERATED' : (npu ? 'NPU IDLE' : 'CPU PATH')) + '</text>');
+	p.push('<text x="150" y="140" text-anchor="middle" font-family="monospace" font-size="7" letter-spacing="1" fill="' + hwCol + '">' + (!npu ? 'CPU PATH' : !ppeKnown ? 'PPE UNKNOWN' : hwOn ? 'HW SNAPSHOT' : 'IDLE SNAPSHOT') + '</text>');
 
 	// needle + hub
 	var nth = theta(mbps), tip = pt(96, nth), a = nth * Math.PI / 180, dx = Math.cos(a), dy = Math.sin(a), px = -dy, py = dx;
@@ -1132,7 +1141,7 @@ function buildWifiBandSVG(bandIdx, ws, qType, ppe) {
 	'<filter id="f-wbnd-'+idx+'" x="-70%" y="-70%" width="240%" height="240%"><feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge></filter>' +
 	'</defs>' +
 	'<circle cx="150" cy="150" r="108" fill="url(#f-wface-'+idx+')" stroke="var(--soc-border)" stroke-width="1"/>' +
-	'<g id="wifi-tacho-'+idx+'">'+buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount)+'</g>' +
+	'<g id="wifi-tacho-'+idx+'">'+buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount, !!(ppe && typeof ppe.snapshot_age === 'number' && ppe.snapshot_age >= 0 && ppe.snapshot_age < 60))+'</g>' +
 	'<circle cx="150" cy="150" r="109" fill="none" stroke="#222222" stroke-width="2.5"/>' +
 	'</svg>';
 }
@@ -1141,7 +1150,7 @@ function updateWifiBandSVG(bandIdx, ws, qType, ppe) {
 	var tg       = document.getElementById('wifi-tacho-'+bandIdx);
 	var bndCount = (ppe && ppe.bnd && Array.isArray(ppe.bnd.band_bnd)) ? (ppe.bnd.band_bnd[bandIdx] || 0) : 0;
 	var unbCount = (ppe && ppe.unb && Array.isArray(ppe.unb.band_unb)) ? (ppe.unb.band_unb[bandIdx] || 0) : 0;
-	if (tg) tg.innerHTML = buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount);
+	if (tg) tg.innerHTML = buildWifiBandTacho(bandIdx, ws, qType, bndCount, unbCount, !!(ppe && typeof ppe.snapshot_age === 'number' && ppe.snapshot_age >= 0 && ppe.snapshot_age < 60));
 	// MLO frames banana (only present in the DOM when MLO built it)
 	var bw = document.getElementById('wifi-banana-wrap-'+bandIdx);
 	if (bw) bw.innerHTML = buildWifiFramesBanana(bandIdx, ws);
@@ -1352,7 +1361,7 @@ function renderCompassCards(cs, bypass, jitter, wan, wifi, bridge, mode) {
 	var rawBridgeDrops = bridge.tx_dropped || 0;
 	var bridgeDelta = (_prevBridgeDrops !== null && rawBridgeDrops >= _prevBridgeDrops) ? (rawBridgeDrops - _prevBridgeDrops) : 0;
 	_prevBridgeDrops = rawBridgeDrops;
-	var northVal   = cs.npuActive ? 'ACTIVE' : (cs.hwEnabled ? 'IDLE' : 'CPU PATH');
+	var northVal   = !cs.hwEnabled ? 'CPU PATH' : !cs.ppeKnown ? 'PPE UNKNOWN' : cs.npuActive ? 'ACTIVE SNAPSHOT' : 'IDLE SNAPSHOT';
 	var northColor = cs.npuActive ? '#00c8ff' : (cs.hwEnabled ? '#888' : '#ff6b35');
 	var northSub   = mode === 'ap'
 		? 'CPU: '+cs.cpuPct+'%  |  Bridge drops Δ: '+bridgeDelta
@@ -1423,7 +1432,7 @@ function updateCompassCards(cs, bypass, jitter, wan, wifi, bridge, mode) {
 	var bridgeDelta2 = (_prevBridgeDrops !== null && rawBridgeDrops2 >= _prevBridgeDrops) ? (rawBridgeDrops2 - _prevBridgeDrops) : 0;
 	_prevBridgeDrops = rawBridgeDrops2;
 
-	setCard(divs[0], cs.npuActive?'ACTIVE':(cs.hwEnabled?'IDLE':'CPU PATH'),
+	setCard(divs[0], !cs.hwEnabled?'CPU PATH':!cs.ppeKnown?'PPE UNKNOWN':cs.npuActive?'ACTIVE SNAPSHOT':'IDLE SNAPSHOT',
 		cs.npuActive?'#00c8ff':(cs.hwEnabled?'#888':'#ff6b35'),
 		mode==='ap'
 			?'CPU: '+cs.cpuPct+'%  |  Bridge drops Δ: '+bridgeDelta2
@@ -1506,6 +1515,7 @@ return view.extend({
 
 		var view = E('div',{'class':'cbi-map'},[
 			E('h2',{},_('Airoha FlowSense')),
+			E('p',{'id':'ppe-snapshot-label','class':'soc-muted'},ppeSnapshotLabel(ppe)),
 
 			// Conflict alerts
 			renderConflictAlerts(alertData),
@@ -1602,6 +1612,8 @@ return view.extend({
 				});
 
 				// PPE terminal
+				var snapLabel = document.getElementById('ppe-snapshot-label');
+				if (snapLabel) snapLabel.textContent = ppeSnapshotLabel(ppe);
 				var tb = document.getElementById('ppe-terminal-body');
 				if (tb) tb.innerHTML = buildPpeTerminalBody(ppe);
 			},this));
