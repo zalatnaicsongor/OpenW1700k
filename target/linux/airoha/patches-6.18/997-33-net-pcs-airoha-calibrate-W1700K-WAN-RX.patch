@@ -1,0 +1,52 @@
+Subject: [PATCH] net: pcs: airoha: enable manual RX calibration on W1700K WAN
+
+The W1700K wires GDM2 to the AN7581 PON PCS for its USXGMII WAN port.
+The 2.2.2R SDK enables software RX PR calibration on this SerDes,
+and 2.2.5R similarly enables the early-silicon software calibration
+instead of the optional E2 hardware path. Linux currently applies
+manual calibration and the subsequent FBCK-lock retry only to the
+Ethernet PCS.
+
+Use the existing early-silicon calibration/retry path for this board's
+PON PCS too. Restrict the change to W1700K and the already established
+E1/E2 silicon threshold; don't change the calibration policy of other
+PON users or add a new TXPCS reset on link-up.
+
+---
+diff --git a/drivers/net/pcs/airoha/pcs-airoha-common.c b/drivers/net/pcs/airoha/pcs-airoha-common.c
+index 9460955..28651f2 100644
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -1403,11 +1403,13 @@ static int airoha_pcs_probe(struct platform_device *pdev)
+ 	if (IS_ERR(priv->xfi_rst))
+ 		return dev_err_probe(dev, PTR_ERR(priv->xfi_rst), "failed to get xfi reset lines\n");
+ 
+-	/* For Ethernet PCS, read the AN7581 SoC revision to check if
+-	 * manual rx calibration is needed. Extend the manual-calibration
+-	 * threshold to include E2 silicon.
++	/* On AN7581 E1/E2, Ethernet PCS may need manual RX calibration.
++	 * W1700K also uses its PON SerDes as an Ethernet USXGMII port.
++	 * The SDK enables the same software calibration on that lane.
+ 	 */
+-	if (device_is_compatible(dev, "airoha,an7581-pcs-eth")) {
++	if (device_is_compatible(dev, "airoha,an7581-pcs-eth") ||
++	    (device_is_compatible(dev, "airoha,an7581-pcs-pon") &&
++	     of_machine_is_compatible("gemtek,w1700k-ubi"))) {
+ 		u32 val;
+ 
+ 		ret = regmap_read(priv->scu, AIROHA_SCU_PDIDR, &val);
+diff --git a/drivers/net/pcs/airoha/pcs-an7581.c b/drivers/net/pcs/airoha/pcs-an7581.c
+index f884ce5..40f56f6 100644
+--- a/drivers/net/pcs/airoha/pcs-an7581.c
++++ b/drivers/net/pcs/airoha/pcs-an7581.c
+@@ -1755,9 +1755,7 @@ retry_calibration:
+ 
+ 	an7581_pcs_cdr_reset(priv, index, interface, false);
+ 
+-	/* Manual RX calibration is required only for SoC before E2
+-	 * revision. E2+ SoC autocalibrate RX and only CDR reset is needed.
+-	 */
++	/* The auto-calibration path only needs the CDR reset above. */
+ 	if (!priv->manual_rx_calib)
+ 		return 0;
+ 
