@@ -1,0 +1,79 @@
+Subject: [PATCH] wifi: mt76: publish NPU RX buffers before clearing DONE
+
+NPU firmware checks RX descriptor ownership independently of the host
+ring cursor. Publish the buffer address and descriptor metadata before
+clearing DONE, matching the stock refill order.
+
+Start with DONE set on empty slots and restore it during RX cleanup
+so unposted descriptors stay unavailable after allocation or reset.
+---
+diff --git a/dma.c b/dma.c
+index 23a5f85..d9eb0fc 100644
+--- a/dma.c
++++ b/dma.c
+@@ -866,6 +866,16 @@ mt76_dma_alloc_queue(struct mt76_dev *dev, struct mt76_queue *q,
+ 	if (!q->desc)
+ 		return -ENOMEM;
+ 
++	if (mt76_queue_is_npu_rx(q)) {
++		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++		int i;
++
++		/* Keep empty descriptors unavailable until refill posts them. */
++		for (i = 0; i < q->ndesc; i++)
++			desc[i].ctrl = NPU_RX_DMA_DESC_DONE_MASK;
++		dma_wmb();
++	}
++
+ 	mt76_dma_queue_magic_cnt_init(dev, q);
+ 	size = q->ndesc * sizeof(*q->entry);
+ 	q->entry = devm_kzalloc(dev->dev, size, GFP_KERNEL);
+diff --git a/npu.c b/npu.c
+index 32c1dc3..b4dcc56 100644
+--- a/npu.c
++++ b/npu.c
+@@ -64,12 +64,13 @@ static void mt76_npu_free_coherent(struct mt76_dev *dev)
+ 
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *ring = (void *)q->desc;
+ 	int nframes = 0;
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+ 	while (q->queued < q->ndesc - 1) {
+-		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++		struct airoha_npu_rx_dma_desc *desc = &ring[q->head];
+ 		struct mt76_queue_entry *e = &q->entry[q->head];
+ 		struct page *page;
+ 		int offset;
+@@ -82,8 +83,13 @@ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 		page = virt_to_head_page(e->buf);
+ 		e->dma_addr[0] = page_pool_get_dma_addr(page) + offset;
+ 
+-		memset(&desc[q->head], 0, sizeof(*desc));
+-		desc[q->head].addr = e->dma_addr[0];
++		desc->info = 0;
++		desc->data = 0;
++		desc->addr = e->dma_addr[0];
++		desc->rsv = 0;
++		/* The NPU can observe DONE before we write the ring index. */
++		dma_wmb();
++		WRITE_ONCE(desc->ctrl, 0);
+ 
+ 		q->head = (q->head + 1) % q->ndesc;
+ 		q->queued++;
+@@ -100,10 +106,13 @@ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ 
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++
+ 	spin_lock_bh(&q->lock);
+ 	while (q->queued > 0) {
+ 		struct mt76_queue_entry *e = &q->entry[q->tail];
+ 
++		WRITE_ONCE(desc[q->tail].ctrl, NPU_RX_DMA_DESC_DONE_MASK);
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
