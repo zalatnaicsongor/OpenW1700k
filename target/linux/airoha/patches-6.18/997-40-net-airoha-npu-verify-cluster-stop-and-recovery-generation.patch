@@ -1,0 +1,296 @@
+Subject: [PATCH] net: airoha: npu: verify reset before reuse and detach
+
+Reuse the reset-controller assert/status/deassert sequence from existing watchdog recovery before fresh firmware setup. Leave reset asserted on remove/shutdown and forbid new mailbox ISR MMIO during shutdown. Mailbox allocations must survive failed stop even during probe unwind, so explicitly release them only after a verified reset or before any boot attempt. Keep the reserved DMA pool assigned if stop is unproven. Expose a bounded wait for a new successful recovery generation to consumers whose STOP acknowledgement timed out.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 80b76e8..e125181 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -371,6 +371,9 @@ static irqreturn_t airoha_npu_mbox_handler(int irq, void *npu_instance)
+ {
+ 	struct airoha_npu *npu = npu_instance;
+ 
++	if (atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING)
++		return IRQ_NONE;
++
+ 	/* clear mbox interrupt status */
+ 	regmap_write(npu->regmap, REG_CR_MBOX_INT_STATUS,
+ 		     MBOX_INT_STATUS_MASK);
+@@ -408,6 +411,9 @@ static int airoha_npu_boot(struct airoha_npu *npu)
+ 	u32 addr = npu->code_addr;
+ 	int i, err;
+ 
++	/* A failed boot may still leave a running core. */
++	npu->boot_attempted = true;
++	npu->cluster_stopped = false;
+ 	err = airoha_npu_run_firmware(npu);
+ 	if (err)
+ 		return err;
+@@ -450,10 +456,12 @@ static int airoha_npu_check_firmware(struct airoha_npu *npu)
+ 	return 0;
+ }
+ 
+-static int airoha_npu_reset_cluster(struct airoha_npu *npu)
++static int airoha_npu_assert_reset(struct airoha_npu *npu)
+ {
+ 	int err;
+ 
++	if (!npu->reset)
++		return -EOPNOTSUPP;
+ 	err = reset_control_assert(npu->reset);
+ 	if (err)
+ 		return err;
+@@ -462,6 +470,16 @@ static int airoha_npu_reset_cluster(struct airoha_npu *npu)
+ 		return err < 0 ? err : -EIO;
+ 
+ 	usleep_range(1000, 2000);
++	npu->cluster_stopped = true;
++	return 0;
++}
++
++static int airoha_npu_deassert_reset(struct airoha_npu *npu)
++{
++	int err;
++
++	/* An unsuccessful deassertion/status read is not proof of reset. */
++	npu->cluster_stopped = false;
+ 	err = reset_control_deassert(npu->reset);
+ 	if (err)
+ 		return err;
+@@ -473,6 +491,13 @@ static int airoha_npu_reset_cluster(struct airoha_npu *npu)
+ 	return 0;
+ }
+ 
++static int airoha_npu_reset_cluster(struct airoha_npu *npu)
++{
++	int err = airoha_npu_assert_reset(npu);
++
++	return err ?: airoha_npu_deassert_reset(npu);
++}
++
+ static int airoha_npu_reset_and_boot(struct airoha_npu *npu)
+ {
+ 	int i, err;
+@@ -545,6 +570,7 @@ static void airoha_npu_wdt_work(struct work_struct *work)
+ 	err = airoha_npu_reset_and_boot(npu);
+ 	if (!err) {
+ 		WRITE_ONCE(npu->generation, npu->generation + 1);
++		wake_up_all(&npu->recovery_wait);
+ 		srcu_notifier_call_chain(&npu->recovery_chain, AIROHA_NPU_RESTORE_PPE, npu);
+ 		if (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)
+ 			err = -EIO;
+@@ -576,6 +602,27 @@ void airoha_npu_retry_recovery(struct airoha_npu *npu)
+ }
+ EXPORT_SYMBOL_GPL(airoha_npu_retry_recovery);
+ 
++/* A detach may need the same verified reset/boot sequence as the watchdog.
++ * Do not synchronously call notifier consumers while holding their mutexes.
++ */
++int airoha_npu_wait_recovery(struct airoha_npu *npu, u32 generation)
++{
++	if (READ_ONCE(npu->generation) != generation)
++		return 0;
++	if (!npu->reset)
++		return -EOPNOTSUPP;
++	if (atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING)
++		return -ESHUTDOWN;
++
++	airoha_npu_queue_recovery(npu, 0);
++	wait_event_timeout(npu->recovery_wait,
++			   READ_ONCE(npu->generation) != generation ||
++			   (atomic_long_read(&npu->state) & AIROHA_NPU_STOPPING),
++			   msecs_to_jiffies(2 * NPU_RECOVERY_RETRY_MS));
++	return READ_ONCE(npu->generation) != generation ? 0 : -ETIMEDOUT;
++}
++EXPORT_SYMBOL_GPL(airoha_npu_wait_recovery);
++
+ static irqreturn_t airoha_npu_wdt_handler(int irq, void *core_instance)
+ {
+ 	struct airoha_npu_core *core = core_instance;
+@@ -1001,11 +1048,16 @@ static const struct regmap_config regmap_config = {
+ 
+ static void airoha_npu_release_dma_pool(void *data)
+ {
+-	of_reserved_mem_device_release(data);
++	struct airoha_npu *npu = data;
++
++	/* An unproven stop must not recycle a reserved DMA pool. */
++	if (!npu->boot_attempted || npu->cluster_stopped)
++		of_reserved_mem_device_release(npu->dev);
+ }
+ 
+-static int airoha_npu_attach_dma_pool(struct device *dev)
++static int airoha_npu_attach_dma_pool(struct airoha_npu *npu)
+ {
++	struct device *dev = npu->dev;
+ 	struct device_node *np = dev->of_node;
+ 	struct device_node *target;
+ 	struct resource pool;
+@@ -1037,7 +1089,7 @@ static int airoha_npu_attach_dma_pool(struct device *dev)
+ 	if (err)
+ 		return dev_err_probe(dev, err, "cannot attach NPU DMA pool\n");
+ 
+-	return devm_add_action_or_reset(dev, airoha_npu_release_dma_pool, dev);
++	return devm_add_action_or_reset(dev, airoha_npu_release_dma_pool, npu);
+ }
+ 
+ static void airoha_npu_recovery_cleanup(void *data)
+@@ -1047,6 +1099,50 @@ static void airoha_npu_recovery_cleanup(void *data)
+ 	srcu_cleanup_notifier_head(&npu->recovery_chain);
+ }
+ 
++static void airoha_npu_stop(struct airoha_npu *npu)
++{
++	int i, err;
++
++	atomic_long_or(AIROHA_NPU_STOPPING, &npu->state);
++	wake_up_all(&npu->recovery_wait);
++	if (npu->cluster_stopped)
++		return;
++	/* Wait for senders and the running recovery to finish before holding
++	 * the cluster in reset. No new mailbox sends or pollers may start.
++	 */
++	spin_lock_bh(&npu->cores[0].lock);
++	spin_unlock_bh(&npu->cores[0].lock);
++	synchronize_irq(npu->mbox_irq);
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
++		synchronize_irq(npu->cores[i].irq);
++	cancel_delayed_work_sync(&npu->recovery_work);
++	synchronize_rcu();
++	airoha_npu_mask_wlan_irqs(npu);
++
++	err = airoha_npu_assert_reset(npu);
++	if (err)
++		dev_err(npu->dev, "cannot prove NPU stopped; retaining DMA memory: %d\n", err);
++}
++
++static void airoha_npu_release_mailboxes(void *data)
++{
++	struct airoha_npu *npu = data;
++	int i;
++
++	if (npu->boot_attempted && !npu->cluster_stopped)
++		airoha_npu_stop(npu);
++	if (npu->boot_attempted && !npu->cluster_stopped)
++		return;
++
++	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
++		struct airoha_npu_core *core = &npu->cores[i];
++
++		if (core->buf)
++			dma_free_coherent(npu->dev, AIROHA_NPU_MBOX_SIZE,
++					  core->buf, core->addr);
++	}
++}
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1069,7 +1165,18 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (IS_ERR(npu->reset))
+ 		return dev_err_probe(dev, PTR_ERR(npu->reset), "cannot get NPU reset\n");
+ 
++	/* On warm rebind, stop the old firmware before allocating or
++	 * writing any new mailbox and firmware memory. As in recovery,
++	 * deassert the reset before accessing NPU registers or IRQs.
++	 */
++	if (npu->reset) {
++		err = airoha_npu_reset_cluster(npu);
++		if (err)
++			return dev_err_probe(dev, err, "cannot stop previous NPU firmware\n");
++	}
++
+ 	INIT_DELAYED_WORK(&npu->recovery_work, airoha_npu_wdt_work);
++	init_waitqueue_head(&npu->recovery_wait);
+ 	srcu_init_notifier_head(&npu->recovery_chain);
+ 	err = devm_add_action_or_reset(dev, airoha_npu_recovery_cleanup, npu);
+ 	if (err)
+@@ -1142,14 +1249,18 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 	if (err)
+ 		return err;
+ 
+-	err = airoha_npu_attach_dma_pool(dev);
++	err = airoha_npu_attach_dma_pool(npu);
++	if (err)
++		return err;
++
++	err = devm_add_action_or_reset(dev, airoha_npu_release_mailboxes, npu);
+ 	if (err)
+ 		return err;
+ 
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
+-		core->buf = dmam_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
++		core->buf = dma_alloc_coherent(dev, AIROHA_NPU_MBOX_SIZE,
+ 						&core->addr, GFP_KERNEL);
+ 		if (!core->buf)
+ 			return -ENOMEM;
+@@ -1173,27 +1284,18 @@ static int airoha_npu_probe(struct platform_device *pdev)
+ 
+ static void airoha_npu_remove(struct platform_device *pdev)
+ {
+-	struct airoha_npu *npu = platform_get_drvdata(pdev);
+-	int err, i;
+-
+-	atomic_long_or(AIROHA_NPU_STOPPING, &npu->state);
+-	/* Wait for a sender which could still be queuing recovery. */
+-	spin_lock_bh(&npu->cores[0].lock);
+-	spin_unlock_bh(&npu->cores[0].lock);
+-	for (i = 0; i < ARRAY_SIZE(npu->cores); i++)
+-		synchronize_irq(npu->cores[i].irq);
+-	cancel_delayed_work_sync(&npu->recovery_work);
++	airoha_npu_stop(platform_get_drvdata(pdev));
++}
+ 
+-	if (npu->reset && (atomic_long_read(&npu->state) & AIROHA_NPU_MBOX_STALLED)) {
+-		err = airoha_npu_reset_cluster(npu);
+-		if (err)
+-			dev_err(npu->dev, "cannot stop stalled NPU mailbox: %d\n", err);
+-	}
++static void airoha_npu_shutdown(struct platform_device *pdev)
++{
++	airoha_npu_stop(platform_get_drvdata(pdev));
+ }
+ 
+ static struct platform_driver airoha_npu_driver = {
+ 	.probe = airoha_npu_probe,
+ 	.remove = airoha_npu_remove,
++	.shutdown = airoha_npu_shutdown,
+ 	.driver = {
+ 		.name = "airoha-npu",
+ 		.of_match_table = of_airoha_npu_match,
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+index 1e84fcc..1187610 100644
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -10,6 +10,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
++#include <linux/wait.h>
+ 
+ enum {
+ 	PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED = 0x0f,
+@@ -194,9 +195,12 @@ struct airoha_npu {
+ 	struct reset_control *reset;
+ 	struct srcu_notifier_head recovery_chain;
+ 	struct delayed_work recovery_work;
++	wait_queue_head_t recovery_wait;
+ 	struct task_struct *recovery_task;
+ 	atomic_long_t state;
+ 	unsigned int generation;
++	bool boot_attempted;
++	bool cluster_stopped;
+ 	void __iomem *sram;
+ 	void __iomem *code;
+ 	u32 code_addr;
+@@ -250,6 +254,7 @@ struct airoha_npu {
+ struct airoha_npu *airoha_npu_get(struct device *dev);
+ void airoha_npu_put(struct airoha_npu *npu);
+ void airoha_npu_retry_recovery(struct airoha_npu *npu);
++int airoha_npu_wait_recovery(struct airoha_npu *npu, u32 generation);
+ 
+ static inline bool airoha_npu_is_online(struct airoha_npu *npu)
+ {
