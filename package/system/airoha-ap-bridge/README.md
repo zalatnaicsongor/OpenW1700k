@@ -1,7 +1,8 @@
 # Airoha AP bridge: one explicit endpoint pair
 
-This manual helper is **off by default**, including after sysupgrade, reboot or a
-firewall reload. There is no boot service, discovery daemon or auto-rearm.
+This manual helper is **off by default**, including after reboot or sysupgrade.
+There is no boot service, firewall-reload handler, discovery daemon or auto-rearm.
+A firewall reload is **not** a substitute for explicitly stopping an active session.
 It targets the W1700K native L2 PPE experiment, not general-purpose
 nftables/conntrack acceleration. It does not configure or flash the router.
 
