@@ -1,0 +1,36 @@
+Subject: [PATCH] wifi: mt76: mt7996: verify DMA disabled before first queue publication
+
+Check both host DMA engines enabled/busy bits and the existing FIFO busy indication before programming any ring bases. This also covers early allocation failures before the NPU receive-queue initialization could set its DMA-ownership flag.
+
+---
+diff --git a/mt7996/dma.c b/mt7996/dma.c
+index 0580759..c9935d8 100644
+--- a/mt7996/dma.c
++++ b/mt7996/dma.c
+@@ -384,7 +384,9 @@ void mt7996_dma_start(struct mt7996_dev *dev, bool reset, bool wed_reset)
+ static u32 mt7996_dma_busy(struct mt7996_dev *dev)
+ {
+ 	u32 mask = MT_WFDMA0_GLO_CFG_TX_DMA_BUSY |
+-		   MT_WFDMA0_GLO_CFG_RX_DMA_BUSY;
++		   MT_WFDMA0_GLO_CFG_RX_DMA_BUSY |
++		   MT_WFDMA0_GLO_CFG_TX_DMA_EN |
++		   MT_WFDMA0_GLO_CFG_RX_DMA_EN;
+ 	u32 busy = mt76_rr(dev, MT_WFDMA_EXT_CSR_HIF_MISC) &
+ 		   MT_WFDMA_EXT_CSR_HIF_MISC_BUSY;
+ 
+@@ -732,6 +734,15 @@ int mt7996_dma_init(struct mt7996_dev *dev)
+ 		hif1_ofs = MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0);
+ 
+ 	mt7996_dma_disable(dev, true);
++	/* Do not publish even the first queue base until both host DMA
++	 * engines are disabled and idle. An early allocation failure must
++	 * not reclaim descriptors which a previous radio instance can see.
++	 */
++	if (mt76_npu_device_active(&dev->mt76)) {
++		ret = mt7996_dma_wait_idle(dev);
++		if (ret)
++			return ret;
++	}
+ 
+ 	/* init tx queue */
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
