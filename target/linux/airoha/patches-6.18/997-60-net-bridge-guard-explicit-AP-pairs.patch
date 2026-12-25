@@ -57,17 +57,17 @@ index 4cee470..ccf8155 100644
  void brioctl_set(int (*hook)(struct net *net, unsigned int cmd,
  			     void __user *uarg));
 diff --git a/include/linux/netfilter.h b/include/linux/netfilter.h
-index be85d8f..3f55853 100644
+index be85d8f..8c88315 100644
 --- a/include/linux/netfilter.h
 +++ b/include/linux/netfilter.h
-@@ -68,6 +68,7 @@ static inline void nf_inet_addr_mask(const union nf_inet_addr *a1,
- }
- 
+@@ -70,6 +70,7 @@ static inline void nf_inet_addr_mask(const union nf_inet_addr *a1,
  struct nf_br_utils {
-+	void (*ap_change)(struct net *net, bool begin);
  	bool (*fdb_valid_dst)(const struct net_device *dev,
  			      const unsigned char *addr, u16 vid);
++	void (*ap_change)(struct net *net, bool begin);
  };
+ 
+ extern const struct nf_br_utils __rcu *nf_br_utils_hook;
 diff --git a/net/bridge/br.c b/net/bridge/br.c
 index 7265360..ef12faa 100644
 --- a/net/bridge/br.c
@@ -478,17 +478,17 @@ index 7de4cc6..2f877ae 100644
 +	synchronize_rcu();
  }
 diff --git a/net/bridge/br_private.h b/net/bridge/br_private.h
-index 9ad0ee7..e24b6b3 100644
+index 9ad0ee7..94c1fd8 100644
 --- a/net/bridge/br_private.h
 +++ b/net/bridge/br_private.h
-@@ -496,6 +496,7 @@ enum net_bridge_opts {
+@@ -587,6 +587,7 @@ struct net_bridge {
+ #if IS_ENABLED(CONFIG_BRIDGE_CFM)
+ 	struct hlist_head		mep_list;
+ #endif
++	atomic_t			ap_path_changes;
  };
  
- struct net_bridge {
-+	atomic_t			ap_path_changes;
- 	spinlock_t			lock;
- 	spinlock_t			hash_lock;
- 	struct net_device		*dev;
+ struct br_input_skb_cb {
 @@ -774,6 +775,9 @@ int br_boolopt_multi_toggle(struct net_bridge *br,
  void br_boolopt_multi_get(const struct net_bridge *br,
  			  struct br_boolopt_multi *bm);
@@ -500,7 +500,7 @@ index 9ad0ee7..e24b6b3 100644
  #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
  static inline void br_tc_skb_miss_set(struct sk_buff *skb, bool miss)
 diff --git a/net/bridge/br_stp.c b/net/bridge/br_stp.c
-index be872a1..ac2c6bb 100644
+index be872a1..ab1b94d 100644
 --- a/net/bridge/br_stp.c
 +++ b/net/bridge/br_stp.c
 @@ -42,7 +42,11 @@ void br_set_state(struct net_bridge_port *p, unsigned int state)
@@ -516,6 +516,27 @@ index be872a1..ac2c6bb 100644
  	if (br_opt_get(p->br, BROPT_MST_ENABLED)) {
  		err = br_mst_set_state(p, 0, state, NULL);
  		if (err)
+@@ -632,14 +636,19 @@ int br_set_ageing_time(struct net_bridge *br, clock_t ageing_time)
+ 	unsigned long t = clock_t_to_jiffies(ageing_time);
+ 	int err;
+ 
++	/* Shortening FDB lifetime changes which known pairs are valid. */
++	br_ap_change_begin(br, NULL);
+ 	err = __set_ageing_time(br->dev, t);
+-	if (err)
++	if (err) {
++		br_ap_change_end(br);
+ 		return err;
++	}
+ 
+ 	spin_lock_bh(&br->lock);
+ 	br->bridge_ageing_time = t;
+ 	br->ageing_time = t;
+ 	spin_unlock_bh(&br->lock);
++	br_ap_change_end(br);
+ 
+ 	mod_delayed_work(system_long_wq, &br->gc_work, 0);
+ 
 diff --git a/net/bridge/br_stp_if.c b/net/bridge/br_stp_if.c
 index c20a41b..885794e 100644
 --- a/net/bridge/br_stp_if.c
