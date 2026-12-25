@@ -1,0 +1,49 @@
+Subject: [PATCH] net: airoha: refuse unverified native L2 FOE entries
+
+The AN7581 SDK has two L2 layouts. Its active binding path uses
+_l2_bridge32 with the information block 2 at byte 44; the current
+Linux L2 overlay uses byte 16. The active NPU firmware ABI for native
+L2 entries has not been established. A bridge family flowtable normally
+creates IP five-tuple entries, so forcing the native L2 type is not a
+transparent bridge fix.
+
+Do not admit native L2 flower templates, and leave hardware-learned
+L2 entries unbound before interpreting their payload. Preserve normal
+IPv4/IPv6 routed PPE offload and native DSA switching.
+---
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1100,6 +1100,13 @@
+ 			airoha_ppe_foe_remove_flow(ppe, e);
+ 	}
+ 
++	/* The native L2 entry layout is not established for AN7581.
++	 * Do not interpret or bind such entries using the IPv4 overlay.
++	 */
++	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
++	    PPE_PKT_TYPE_BRIDGE)
++		goto unlock;
++
+ 	index = airoha_ppe_foe_get_entry_hash(ppe, hwe);
+ 	hlist_for_each_entry(e, &ppe->foe_flow[index], list) {
+ 		if (!airoha_ppe_foe_compare_entry(e, hwe))
+@@ -1342,17 +1349,8 @@
+ 
+ 	switch (addr_type) {
+ 	case 0:
+-		offload_type = PPE_PKT_TYPE_BRIDGE;
+-		if (flow_rule_match_key(rule, FLOW_DISSECTOR_KEY_ETH_ADDRS)) {
+-			struct flow_match_eth_addrs match;
+-
+-			flow_rule_match_eth_addrs(rule, &match);
+-			memcpy(data.eth.h_dest, match.key->dst, ETH_ALEN);
+-			memcpy(data.eth.h_source, match.key->src, ETH_ALEN);
+-		} else {
+-			return -EOPNOTSUPP;
+-		}
+-		break;
++		/* Do not admit native L2 templates without a proven PPE ABI. */
++		return -EOPNOTSUPP;
+ 	case FLOW_DISSECTOR_KEY_IPV4_ADDRS:
+ 		offload_type = PPE_PKT_TYPE_IPV4_HNAPT;
+ 		break;
