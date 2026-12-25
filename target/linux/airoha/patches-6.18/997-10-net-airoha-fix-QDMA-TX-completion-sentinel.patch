@@ -1,0 +1,151 @@
+Subject: [PATCH] net: airoha: fix QDMA TX completion marker handling
+
+The TX completion queue contains 32-bit entries and initialises them to
+all ones, but the poller tests and restores only 0xff. This value also
+encodes a valid ring 0, descriptor 255 completion.
+
+Use the SDK's full-width empty marker consistently. Sample an apparently
+empty head a bounded number of times, since the producer's MMIO count can
+lead its coherent memory write. Acknowledge only the ready prefix; if the
+head remains empty, retry via NAPI after one jiffy instead of spinning or
+depending on a new interrupt. Keep the retry timer tied to the queue's
+existing NAPI lifetime.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -1230,12 +1230,39 @@
+ 	e->dma_type = AIROHA_DMA_UNMAPPED;
+ }
+ 
++#define AIROHA_QDMA_TX_IRQ_EMPTY U32_MAX
++
++static u32 airoha_qdma_tx_irq_read(u32 *entry)
++{
++	int retries = 5;
++	u32 val;
++
++	/* The IRQ status register may be updated before the DMA entry. */
++	do {
++		val = READ_ONCE(*entry);
++		if (val != AIROHA_QDMA_TX_IRQ_EMPTY)
++			break;
++
++		cpu_relax();
++	} while (--retries);
++
++	return val;
++}
++
++static void airoha_qdma_tx_irq_retry(struct timer_list *t)
++{
++	struct airoha_tx_irq_queue *irq_q = timer_container_of(irq_q, t, retry);
++
++	napi_schedule(&irq_q->napi);
++}
++
+ static int airoha_qdma_tx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct airoha_tx_irq_queue *irq_q;
+ 	int id, done = 0, irq_queued;
+ 	struct airoha_qdma *qdma;
+ 	struct airoha_eth *eth;
++	bool retry = false;
+ 	u32 status, head;
+ 
+ 	irq_q = container_of(napi, struct airoha_tx_irq_queue, napi);
+@@ -1249,17 +1276,21 @@
+ 	irq_queued = FIELD_GET(IRQ_ENTRY_LEN_MASK, status);
+ 
+ 	while (irq_queued > 0 && done < budget) {
+-		u32 qid, val = irq_q->q[head];
++		u32 qid, val = airoha_qdma_tx_irq_read(&irq_q->q[head]);
+ 		struct airoha_qdma_desc *desc;
+ 		struct airoha_queue_entry *e;
+ 		struct airoha_queue *q;
+ 		u32 index, desc_ctrl;
+ 		struct sk_buff *skb;
+ 
+-		if (val == 0xff)
++		if (val == AIROHA_QDMA_TX_IRQ_EMPTY) {
++			retry = true;
+ 			break;
++		}
+ 
+-		irq_q->q[head] = 0xff; /* mark as done */
++		/* Read the completed descriptor after the completion entry. */
++		dma_rmb();
++		WRITE_ONCE(irq_q->q[head], AIROHA_QDMA_TX_IRQ_EMPTY);
+ 		head = (head + 1) % irq_q->size;
+ 		irq_queued--;
+ 		done++;
+@@ -1282,7 +1313,7 @@
+ 			goto unlock;
+ 
+ 		desc = &q->desc[index];
+-		desc_ctrl = le32_to_cpu(desc->ctrl);
++		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+ 
+ 		if (!(desc_ctrl & QDMA_DESC_DONE_MASK) &&
+ 		    !(desc_ctrl & QDMA_DESC_DROP_MASK))
+@@ -1339,7 +1370,17 @@
+ 				IRQ_CLEAR_LEN_MASK, (done & 0x7f));
+ 	}
+ 
+-	if (done < budget && napi_complete(napi))
++	/* No further interrupt is guaranteed if the producer has not yet
++	 * published the head entry. Retry via NAPI, without consuming it
++	 * or spinning indefinitely.
++	 */
++	if (retry) {
++		airoha_qdma_irq_disable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
++					TX_DONE_INT_MASK(id));
++		timer_reduce(&irq_q->retry, jiffies + 1);
++	}
++
++	if (done < budget && napi_complete(napi) && !retry)
+ 		airoha_qdma_irq_enable(&qdma->irq_banks[0], QDMA_INT_REG_IDX0,
+ 				       TX_DONE_INT_MASK(id));
+ 
+@@ -1401,9 +1442,10 @@
+ 	if (!irq_q->q)
+ 		return -ENOMEM;
+ 
+-	memset(irq_q->q, 0xff, size * sizeof(u32));
++	memset32(irq_q->q, AIROHA_QDMA_TX_IRQ_EMPTY, size);
+ 	irq_q->size = size;
+ 	irq_q->qdma = qdma;
++	timer_setup(&irq_q->retry, airoha_qdma_tx_irq_retry, 0);
+ 
+ 	netif_napi_add_tx(eth->napi_dev, &irq_q->napi,
+ 			  airoha_qdma_tx_napi_poll);
+@@ -1867,6 +1909,7 @@
+ 		if (!qdma->q_tx_irq[i].size)
+ 			continue;
+ 
++		timer_shutdown_sync(&qdma->q_tx_irq[i].retry);
+ 		netif_napi_del(&qdma->q_tx_irq[i].napi);
+ 	}
+ 
+@@ -1950,8 +1993,10 @@
+ {
+ 	int i;
+ 
+-	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++)
++	for (i = 0; i < ARRAY_SIZE(qdma->q_tx_irq); i++) {
+ 		napi_disable(&qdma->q_tx_irq[i].napi);
++		timer_delete_sync(&qdma->q_tx_irq[i].retry);
++	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(qdma->q_rx); i++) {
+ 		if (!qdma->q_rx[i].ndesc)
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -236,6 +236,7 @@
+ 	struct airoha_qdma *qdma;
+ 
+ 	struct napi_struct napi;
++	struct timer_list retry;
+ 
+ 	int size;
+ 	u32 *q;
