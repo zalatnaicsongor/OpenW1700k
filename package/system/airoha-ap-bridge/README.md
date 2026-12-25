@@ -100,3 +100,9 @@ standard OpenWrt alternatives path; the helper invokes its exact binary.
 A host-only regression can be run with `python3 tests/test_provision.py`
 (Linux, flock, ucode with fs module). It exercises the real installed script
 and JSON checks against mocked kernel/network commands without an AP.
+
+## Protected uplink experiment
+
+For the optional host-side Wi-Fi→LAN2 microbatch and rollback procedure, see
+[the NPU RX A/B guide](../../../scripts/testing/airoha-npu-rx-batch.md).
+It does not require this helper and does not enable native hardware RX binding.
