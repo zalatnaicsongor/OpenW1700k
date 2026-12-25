@@ -82,7 +82,7 @@ struct mt76_queue {int head,queued,ndesc,npu;void *desc;
  struct {bool skip_buf0,skip_buf1;void *txwi,*skb;int wcid;} entry[4];};
 static unsigned char payload[4096];
 static struct mt76_txwi_cache *cache,*token;
-static bool mapped,body_mapped,allocfail,mapfail,payloadfail,linfail,prep_fail,body_fail;
+static bool mapped,body_mapped,allocfail,mapfail,payloadfail,linfail,prep_fail;
 static int maps,unmaps,sync_cpu,sync_dev,bodymaps,bodyunmaps,submits,prepared,reported;
 static void *meta;
 static void *kzalloc(size_t n,int flags){(void)flags; return allocfail?NULL:calloc(1,n);}
@@ -129,7 +129,7 @@ static void run(struct mt76_phy*phy,struct mt76_queue*q,struct sk_buff*s,int mod
  s->len=err==6?20000:887;
  int rc=mt76_dma_tx_queue_skb(phy,q,BE,s,NULL,NULL);
  bool rejected=err && !(err==2 && !mode) && !(err==6 && !mode);
- assert((rc<0)==rejected);assert(reported==rep+rejected);assert(!body_fail);
+ assert((rc<0)==rejected);assert(reported==rep+rejected);
  assert(sync_cpu-cp==(mode!=1)*(prepared-in));assert(sync_dev-dv==sync_cpu-cp);
  if(!rejected){assert(body_mapped && token);assert(token->txwi_mapped==(mode!=1));
   if(mode){struct airoha_npu_tx_dma_desc *desc=q->desc;
