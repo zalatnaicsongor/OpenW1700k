@@ -1,0 +1,226 @@
+Subject: [PATCH] wifi: mt76: validate EN7581 NPU RX scatter chains
+
+Follow the EN7581 host adapter's length, one-based sequence, final marker
+and byte-count checks before consuming a packet. Keep the first descriptor's
+metadata and retry unfinished chains through the existing NAPI timer.
+After a bad or expired chain, return only the tail buffer to the pool so
+that a following packet can still be received.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -260,7 +260,6 @@
+ 	int ndesc;
+ 	int queued;
+ 	int buf_size;
+-	int pending;
+ 	bool stopped;
+ 	bool blocked;
+ 
+@@ -280,6 +279,7 @@
+ #ifdef CONFIG_MT76_NPU
+ 	struct timer_list rx_retry;
+ 	unsigned long rx_retry_delay;
++	unsigned long rx_chain_deadline;
+ 	u32 rx_refill_failures;
+ 	u32 rx_skb_failures;
+ #endif
+--- a/npu.c
++++ b/npu.c
+@@ -124,90 +124,135 @@
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+ 	}
+-	q->pending = 0;
++	q->rx_chain_deadline = 0;
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
++#define MT76_NPU_RX_MAX_SEGS 7
++
++/* Validate the entire chain before handing any page to the stack. A
++ * normal frame has equal lengths. For scatter, EN7581 numbers segments
++ * from one and supplies the packet count in the first descriptor.
++ */
++static int mt76_npu_rx_check(struct mt76_queue *q, u16 *lens, u32 *info)
++{
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++	int i, count = 1, total = 0, sum = 0, idx = q->tail;
++
++	for (i = 0; i < count; i++, idx = (idx + 1) % q->ndesc) {
++		u32 ctrl, meta;
++		int len, pkt_len;
++		bool last;
++
++		if (i >= q->queued)
++			return i ? -EAGAIN : -EBUSY;
++
++		ctrl = READ_ONCE(desc[idx].ctrl);
++		if (!(ctrl & NPU_RX_DMA_DESC_DONE_MASK))
++			return i ? -EAGAIN : -EBUSY;
++
++		dma_rmb();
++		meta = READ_ONCE(desc[idx].info);
++		len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
++		pkt_len = FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl);
++		if (!len || len > q->entry[idx].dma_len[0])
++			return -EINVAL;
++
++		lens[i] = len;
++		if (!i) {
++			*info = meta;
++			if (len == pkt_len)
++				return 1;
++
++			total = pkt_len;
++			count = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, meta);
++			if (count < 2 || count > MT76_NPU_RX_MAX_SEGS ||
++			    count > MAX_SKB_FRAGS + 1)
++				return -EINVAL;
++		}
++
++		last = i == count - 1;
++		sum += len;
++		if (pkt_len != total ||
++		    FIELD_GET(NPU_RX_DMA_PKT_ID_MASK, meta) != i + 1 ||
++		    !!(ctrl & NPU_RX_DMA_DESC_LAST_MASK) != last ||
++		    (last ? sum != total : sum >= total))
++			return -EINVAL;
++	}
++
++	return count;
++}
++
+ static int mt76_npu_rx_process_entry(struct napi_struct *napi)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
+ 	struct mt76_queue *q = &dev->q_rx[qid];
+-	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
+-	int nframes, ret = 0;
+-	struct sk_buff *skb;
++	u16 lens[MT76_NPU_RX_MAX_SEGS];
++	struct sk_buff *skb = NULL;
++	int i, count, ret = 0;
+ 	u32 info = 0;
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+-	nframes = q->pending;
+-	do {
+-		struct mt76_queue_entry *e = &q->entry[q->tail];
+-		u32 ctrl = READ_ONCE(desc[q->tail].ctrl);
+-		int len;
+-
+-		if (!q->queued) {
+-			q->pending = nframes;
+-			ret = -EBUSY;
+-			goto error_unlock;
+-		}
+-
+-		if (!FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, ctrl)) {
+-			q->pending = nframes;
+-			ret = -EBUSY;
+-			goto error_unlock;
++	count = mt76_npu_rx_check(q, lens, &info);
++	if (count == -EAGAIN) {
++		/* A short chain can finish without another interrupt. */
++		if (!q->rx_chain_deadline)
++			q->rx_chain_deadline = jiffies + msecs_to_jiffies(100);
++		if (time_before(jiffies, q->rx_chain_deadline)) {
++			ret = -EAGAIN;
++			goto out;
+ 		}
++		count = -EINVAL;
++	}
++	q->rx_chain_deadline = 0;
++	if (count == -EBUSY) {
++		ret = -EBUSY;
++		goto out;
++	}
+ 
+-		dma_rmb();
+-		len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
+-		info = desc[q->tail].info;
+-		if (nframes == q->pending && !nframes) {
+-			nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, info);
+-			nframes = max_t(int, nframes, 1);
+-		}
++	for (i = 0; i < max(count, 1); i++) {
++		struct mt76_queue_entry *e = &q->entry[q->tail];
+ 
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 
+-		if (!q->rx_head) {
+-			q->rx_head = napi_build_skb(e->buf, q->buf_size);
+-			if (!q->rx_head) {
++		if (count < 0) {
++			/* Charge one drop to NAPI. The following descriptor
++			 * may already be the start of the next packet.
++			 */
++			mt76_put_page_pool_buf(e->buf, false);
++		} else if (!i) {
++			skb = napi_build_skb(e->buf, q->buf_size);
++			if (!skb) {
+ 				ret = -ENOMEM;
+-				goto error_unlock;
++				goto out;
+ 			}
+ 
+-			__skb_put(q->rx_head, len);
+-			skb_reset_mac_header(q->rx_head);
+-			skb_mark_for_recycle(q->rx_head);
++			__skb_put(skb, lens[i]);
++			skb_reset_mac_header(skb);
++			skb_mark_for_recycle(skb);
+ 		} else {
+-			struct skb_shared_info *shinfo = skb_shinfo(q->rx_head);
+ 			struct page *page = virt_to_head_page(e->buf);
+-			int nr_frags = shinfo->nr_frags;
+ 
+-			if (nr_frags < ARRAY_SIZE(shinfo->frags))
+-				skb_add_rx_frag(q->rx_head, nr_frags, page,
+-						e->buf - page_address(page),
+-						len, q->buf_size);
++			skb_add_rx_frag(skb, i - 1, page,
++					e->buf - page_address(page),
++					lens[i], q->buf_size);
+ 		}
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+-	} while (--nframes > 0);
+-
+-	skb = q->rx_head;
+-	q->rx_head = NULL;
+-	q->pending = 0;
++	}
+ 
++out:
+ 	spin_unlock_bh(&q->lock);
++	if (skb) {
++		dev->drv->rx_skb(dev, qid, skb, &info);
++		mt76_rx_poll_complete(dev, qid, napi);
++	}
+ 
+-	dev->drv->rx_skb(dev, qid, skb, &info);
+-	mt76_rx_poll_complete(dev, qid, napi);
+-
+-	return 0;
+-
+-error_unlock:
+-	spin_unlock_bh(&q->lock);
+ 	return ret;
+ }
+ 
+@@ -314,7 +359,7 @@
+ 	/* The completed tail can still need an skb after its interrupt
+ 	 * was acknowledged. A depleted ring cannot signal a new packet.
+ 	 */
+-	if (ret == -ENOMEM || q->queued < q->ndesc - 1) {
++	if (ret == -ENOMEM || ret == -EAGAIN || q->queued < q->ndesc - 1) {
+ 		if (ret == -ENOMEM)
+ 			q->rx_skb_failures++;
+ 		if (q->queued < q->ndesc - 1)
