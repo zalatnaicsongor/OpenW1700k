@@ -1,0 +1,18 @@
+Subject: [PATCH] net: airoha: npu: drain recovery before releasing mailbox memory
+
+Always execute the idempotent stop/drain when firmware boot was attempted, so no transient held-reset flag can bypass recovery worker cancellation during release.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_npu.c b/drivers/net/ethernet/airoha/airoha_npu.c
+index 692e711..768d6cc 100644
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -1149,7 +1149,7 @@ static void airoha_npu_release_mailboxes(void *data)
+ 	struct airoha_npu *npu = data;
+ 	int i;
+ 
+-	if (npu->boot_attempted && !npu->cluster_stopped)
++	if (npu->boot_attempted)
+ 		airoha_npu_stop(npu);
+ 	if (npu->boot_attempted && !npu->cluster_stopped)
+ 		return;
