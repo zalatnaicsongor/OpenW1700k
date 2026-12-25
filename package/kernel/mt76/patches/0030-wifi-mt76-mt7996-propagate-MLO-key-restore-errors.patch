@@ -1,0 +1,176 @@
+Subject: [PATCH] wifi: mt76: mt7996: fail dynamic link key restoration closed
+
+The key iteration callback logged failed firmware key installation but
+the caller went on to authorize newly resumed/added station links.
+Propagate the first returned error to the existing link rollback path,
+before sending any authorization commands for the new links.
+
+Track the per-link firmware authorization result for NPU forwarding,
+as an already authorized peer does not imply authorization of a new link.
+
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -291,6 +291,7 @@
+ 
+ 	struct mt7996_sta *sta;
+ 	bool connected;
++	bool port_secure;
+ 	bool sta_rec_active;
+ 	bool sta_rec_reserved;
+ 	bool bf_active;
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -410,6 +410,7 @@
+ }
+ 
+ struct mt7996_key_iter_data {
++	int err;
+ 	enum set_key_cmd cmd;
+ 	unsigned int link_id;
+ 	struct mt7996_vif_link *link;
+@@ -432,6 +433,8 @@
+ 
+ 	err = mt7996_vif_link_set_key(hw, it->cmd, vif, sta, it->link_id,
+ 				      it->link, key);
++	if (err && !it->err)
++		it->err = err;
+ 	WARN(err, "key %d not installed on link %u: %d\n", key->keyidx,
+ 	     it->link_id, err);
+ }
+@@ -1967,6 +1970,7 @@
+ 	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
+ 	msta_link->sta = msta;
+ 	msta_link->connected = false;
++	msta_link->port_secure = false;
+ 	msta_link->wcid.tx_info = 0;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+@@ -2157,6 +2161,7 @@
+ 		return;
+ 
+ 	/* Stop advertising this WCID before it can be reused. */
++	WRITE_ONCE(msta_link->port_secure, false);
+ 	WRITE_ONCE(msta_link->connected, false);
+ 	mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, msta_link->wcid.idx);
+ 
+@@ -2735,6 +2740,7 @@
+ 
+ 		switch (ev) {
+ 		case MT76_STA_EVENT_ASSOC:
++			WRITE_ONCE(msta_link->port_secure, false);
+ 			msta_link->wcid.sta = 1;
+ 			msta_link->wcid.sta_disabled = 0;
+ 
+@@ -2759,8 +2765,10 @@
+ 						 CONN_STATE_PORT_SECURE, false);
+ 			if (err)
+ 				return err;
++			WRITE_ONCE(msta_link->port_secure, true);
+ 			break;
+ 		case MT76_STA_EVENT_DISASSOC:
++			WRITE_ONCE(msta_link->port_secure, false);
+ 			for (i = 0; i < ARRAY_SIZE(msta_link->twt.flow); i++)
+ 				mt7996_mac_twt_teardown_flow(dev, link,
+ 							     msta_link, i);
+@@ -2911,7 +2919,7 @@
+ 	return err;
+ }
+ 
+-static void
++static int
+ mt7996_mac_sta_links_set_keys(struct mt7996_dev *dev,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta, unsigned long links)
+@@ -2927,10 +2935,14 @@
+ 		};
+ 
+ 		if (!it.link)
+-			continue;
++			return -EINVAL;
+ 
+ 		ieee80211_iter_keys(mt76_hw(dev), vif, mt7996_key_iter, &it);
++		if (it.err)
++			return it.err;
+ 	}
++
++	return 0;
+ }
+ 
+ static bool
+@@ -3081,7 +3093,10 @@
+ 		msta_link->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 	}
+ 
+-	mt7996_mac_sta_links_set_keys(dev, vif, sta, links & add);
++	/* Don't authorize the new links if hardware key restoration failed. */
++	err = mt7996_mac_sta_links_set_keys(dev, vif, sta, links & add);
++	if (err)
++		return err;
+ 
+ 	updated = new_links;
+ 	if (msta->conn_state == CONN_STATE_PORT_SECURE) {
+@@ -3138,6 +3153,7 @@
+ 		}
+ 
+ 		msta_link->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
++		WRITE_ONCE(msta_link->port_secure, false);
+ 		/* the firmware entry of a pair member keeps its key */
+ 		if (!mt7996_sta_pair_link(msta, link_id))
+ 			msta_link->wcid.hw_key_idx = -1;
+@@ -3326,9 +3342,17 @@
+ 	if (old_state == IEEE80211_STA_AUTHORIZED &&
+ 	    new_state == IEEE80211_STA_ASSOC) {
+ 		struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++		unsigned int i;
+ 
+ 		mutex_lock(&dev->mt76.mutex);
+ 		WRITE_ONCE(msta->conn_state, CONN_STATE_CONNECT);
++		for (i = 0; i < ARRAY_SIZE(msta->link); i++) {
++			struct mt7996_sta_link *link;
++
++			link = mt7996_sta_link_protected(dev, msta, i);
++			if (link)
++				WRITE_ONCE(link->port_secure, false);
++		}
+ 		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
+ 		mt7996_sta_scs_sync(dev, sta);
+ 		mutex_unlock(&dev->mt76.mutex);
+@@ -4780,7 +4804,8 @@
+ 	    (test_bit(MT76_RESET, &dev->mphy.state) ||
+ 	     test_bit(MT76_RESTART, &dev->mphy.state) ||
+ 	     READ_ONCE(msta->conn_state) != CONN_STATE_PORT_SECURE ||
+-	     !READ_ONCE(msta_link->connected)))
++	     !READ_ONCE(msta_link->connected) ||
++	     !READ_ONCE(msta_link->port_secure)))
+ 		return -EAGAIN;
+ 
+ 	if (!mtk_wed_device_active(wed) &&
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -369,6 +369,7 @@
+ 	int idx;
+ 	u8 hw_aggr = false;
+ 	struct mt7996_sta *msta = NULL;
++	struct mt7996_sta_link *msta_link = NULL;
+ 
+ 	hw_aggr = status->aggr;
+ 	memset(status, 0, sizeof(*status));
+@@ -405,8 +406,6 @@
+ 	status->wcid = mt7996_rx_get_wcid(dev, idx, band_idx);
+ 
+ 	if (status->wcid) {
+-		struct mt7996_sta_link *msta_link;
+-
+ 		msta_link = container_of(status->wcid, struct mt7996_sta_link,
+ 					 wcid);
+ 		msta = msta_link->sta;
+@@ -633,6 +632,9 @@
+ 				     *info);
+ 		if (mt76_queue_is_npu_rx(&dev->mt76.q_rx[q]) && msta &&
+ 		    READ_ONCE(msta->conn_state) == CONN_STATE_PORT_SECURE &&
++		    READ_ONCE(msta_link->connected) &&
++		    READ_ONCE(msta_link->port_secure) &&
++		    !test_bit(MT76_RESTART, &dev->mphy.state) &&
+ 		    !test_bit(MT76_RESET, &mphy->state))
+ 			mt76_npu_check_ppe(&dev->mt76, skb, *info);
+ 	}
