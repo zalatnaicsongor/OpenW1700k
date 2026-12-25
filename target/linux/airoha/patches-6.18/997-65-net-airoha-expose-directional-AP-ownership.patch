@@ -1,0 +1,70 @@
+Subject: [PATCH] net: airoha: expose directional AP flow ownership
+
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -679,6 +679,7 @@
+ 	struct notifier_block ap_nb;
+ 	struct hlist_head ap_rules;
+ 	u64 ap_seen_native, ap_seen_other, ap_key_mismatch, ap_binds, ap_revokes;
++	u64 ap_rx_no_identity;
+ 	u32 ap_ifindex;
+ 	u8 ap_l2_classifier_owned;
+ 	bool ap_suspended, ap_registered;
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -51,6 +51,9 @@
+ 	int ingress;
+ 
+ 	lockdep_assert_held(&ppe_lock);
++	ppe->ap_seen_native++;
++	if (peer && !skb->dev)
++		ppe->ap_rx_no_identity++;
+ 	if (ppe->ap_suspended || !skb_mac_header_was_set(skb) ||
+ 	    skb_vlan_tag_present(skb) || !skb->dev ||
+ 	    !net_eq(dev_net(skb->dev), &init_net))
+@@ -62,7 +65,6 @@
+ 	    (eh->h_proto != htons(ETH_P_IP) && eh->h_proto != htons(ETH_P_IPV6)))
+ 		return;
+ 
+-	ppe->ap_seen_native++;
+ 	if (!airoha_ap_hw_key(hw, eh)) {
+ 		ppe->ap_key_mismatch++;
+ 		return;
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_mode.h
+@@ -40,17 +40,20 @@
+ 	struct airoha_eth *eth = dev_get_drvdata(device);
+ 	struct airoha_ppe *ppe = eth->ppe;
+ 	struct airoha_flow_table_entry *e;
+-	unsigned int armed = 0, owned = 0;
+-	u64 native, other, mismatch, binds, revokes;
++	unsigned int armed = 0, owned = 0, uplink = 0;
++	u64 native, other, mismatch, binds, revokes, no_identity;
+ 	bool suspended, quarantine;
+ 
+ 	spin_lock_bh(&ppe_lock);
+ 	hlist_for_each_entry(e, &ppe->ap_rules, list) {
+ 		armed++;
+-		if (e->hash != AIROHA_FOE_INVALID_HASH)
++		if (e->hash != AIROHA_FOE_INVALID_HASH) {
+ 			owned++;
++			uplink += e->wifi_rx;
++		}
+ 	}
+ 	native = ppe->ap_seen_native;
++	no_identity = ppe->ap_rx_no_identity;
+ 	other = ppe->ap_seen_other;
+ 	mismatch = ppe->ap_key_mismatch;
+ 	binds = ppe->ap_binds;
+@@ -59,8 +62,9 @@
+ 	quarantine = ppe->lookup_quarantined;
+ 	spin_unlock_bh(&ppe_lock);
+ 	return sysfs_emit(buf,
+-		"armed=%u owned=%u native_hints=%llu other_hints=%llu key_mismatch=%llu binds=%llu revokes=%llu suspended=%u quarantined=%u\n",
+-		armed, owned, native, other, mismatch, binds, revokes, suspended, quarantine);
++		"armed=%u owned=%u native_hints=%llu other_hints=%llu key_mismatch=%llu binds=%llu revokes=%llu suspended=%u quarantined=%u owned_wifi_to_lan=%u owned_lan_to_wifi=%u wifi_rx_unattested=%llu\n",
++		armed, owned, native, other, mismatch, binds, revokes, suspended, quarantine,
++		uplink, owned - uplink, no_identity);
+ }
+ static DEVICE_ATTR_RO(ap_bridge_stats);
+ 
