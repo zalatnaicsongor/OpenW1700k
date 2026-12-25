@@ -1,0 +1,154 @@
+Subject: [PATCH] net: airoha: drop overflowed RX frames and drain their scatter chains
+
+The SDK's QDMA receive path discards descriptors with the RX overflow
+bit set. Linux currently checks the length but ignores this bit, and
+its failure path may treat the next buffer of a failed scatter chain as
+a new packet. This can deliver a truncated or corrupted frame.
+
+Remember discard state until the final descriptor, even across NAPI
+poll boundaries. When discarding, recycle each current buffer exactly
+once and free any accumulated skb. The LRO failure path transfers page
+ownership to the skb first, so it must not also recycle that page.
+Account one drop for each failed frame where the ingress device can be
+identified. Handle invalid lengths, including short initial Ethernet
+headers and lengths above the descriptor's posted DMA capacity, with
+the same drain path.
+
+Charge every consumed descriptor against the NAPI budget, including
+unsuccessful and non-final descriptors, to bound work under a stream of
+bad chains. Free any unfinished skb and clear discard state at queue
+teardown.
+
+---
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.c b/drivers/net/ethernet/airoha/airoha_eth.c
+index 1238cc7..da4cb23 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -910,8 +910,9 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+ 		u32 hash, reason, msg1, desc_ctrl;
+ 		struct airoha_gdm_dev *dev;
+-		struct net_device *netdev;
+-		int data_len, len;
++		struct net_device *netdev = NULL;
++		bool more;
++		int len;
+ 		struct page *page;
+ 
+ 		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+@@ -922,22 +923,33 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
++		/* Count consumed descriptors, not just delivered packets, so
++		 * a malformed scatter chain cannot evade the NAPI budget.
++		 */
++		done++;
+ 
+ 		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
+ 					dir);
+ 
+ 		page = virt_to_head_page(e->buf);
+-		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
+-		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
+-		if (!len || data_len < len)
+-			goto free_frag;
++		more = desc_ctrl & QDMA_DESC_MORE_MASK;
++		if (q->rx_discard) {
++			q->rx_discard = more;
++			page_pool_put_full_page(q->page_pool, page, true);
++			continue;
++		}
+ 
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
++		netdev = netdev_from_priv(dev);
++
++		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
++		if ((desc_ctrl & QDMA_DESC_DROP_MASK) || !len ||
++		    len > e->dma_len || (!q->skb && len < ETH_HLEN))
++			goto free_frag;
+ 
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+-		netdev = netdev_from_priv(dev);
+ 
+ 		if (!q->skb) { /* first buffer */
+ 			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
+@@ -959,12 +971,9 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 			skb_record_rx_queue(q->skb, qid);
+ 
+-			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
+-				dev_core_stats_rx_dropped_inc(netdev);
+-				dev_kfree_skb(q->skb);
+-				q->skb = NULL;
+-				continue;
+-			}
++			/* The skb owns this descriptor's page at this point. */
++			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len))
++				goto free_skb;
+ 
+ 			q->skb->protocol = eth_type_trans(q->skb, netdev);
+ 		} else { /* scattered frame */
+@@ -979,7 +988,7 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 					q->buf_size);
+ 		}
+ 
+-		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
++		if (more)
+ 			continue;
+ 
+ 		if (netdev_uses_dsa(netdev)) {
+@@ -1009,16 +1018,24 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+ 					     NULL);
+ 
+-		done++;
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+ 		continue;
+ free_frag:
++		page_pool_put_full_page(q->page_pool, page, true);
++free_skb:
+ 		if (q->skb) {
++			netdev = q->skb->dev;
+ 			dev_kfree_skb(q->skb);
+ 			q->skb = NULL;
+ 		}
+-		page_pool_put_full_page(q->page_pool, page, true);
++		if (netdev)
++			dev_core_stats_rx_dropped_inc(netdev);
++
++		/* A failed descriptor invalidates the entire frame. Discard
++		 * any remaining buffers, including across NAPI invocations.
++		 */
++		q->rx_discard = more;
+ 	}
+ 	airoha_qdma_fill_rx_queue(q);
+ 
+@@ -1145,6 +1162,12 @@ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qid = q - &qdma->q_rx[0];
+ 
++	if (q->skb) {
++		dev_kfree_skb_any(q->skb);
++		q->skb = NULL;
++	}
++	q->rx_discard = false;
++
+ 	while (q->queued) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+index aa20995..b612e1c 100644
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -228,6 +228,7 @@ struct airoha_queue {
+ 	unsigned long rx_retry_delay;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
++	bool rx_discard;
+ 
+ 	struct list_head tx_list;
+ };
