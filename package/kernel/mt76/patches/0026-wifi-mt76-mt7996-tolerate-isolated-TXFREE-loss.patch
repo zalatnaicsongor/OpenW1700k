@@ -1,0 +1,127 @@
+Subject: [PATCH] wifi: mt76: mt7996: tolerate isolated NPU TXFREE loss
+
+Keep isolated stale DMA mappings pinned and report the latest watchdog
+sample separately from cumulative recovery counts. Escalate when the
+pool is blocked with an expired token, eight completions are overdue,
+or two expired frames charge the shared multicast airtime budget.
+Use the multicast accounting marker from mac80211 subsys/320 before
+the TX status path can clear the airtime estimate.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -514,6 +514,7 @@
+ 	u8 phy_idx;
+ 	u16 token_wcid;
+ 	u8 token_state;
++	bool token_mc_aql;
+ 	unsigned long token_time;
+ };
+ 
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -24,6 +24,8 @@
+ #define MT7996_AIRTIME_MISSED_MAX	4
+ #define MT7996_TOKEN_TIMEOUT		(30 * HZ)
+ #define MT7996_TOKEN_COOLDOWN		(120 * HZ)
++#define MT7996_TOKEN_STALL_LIMIT	8
++#define MT7996_TOKEN_MC_STALL_LIMIT	2
+ #define MT7996_RESET_TIMEOUT		(30 * HZ)
+ #define MT7996_TSF_READ_TRIES		3
+ #define MT7996_TSF_READ_SPAN_US		1000
+@@ -743,6 +745,8 @@
+ 	/* Protected by token_lock. */
+ 	unsigned long token_retry;
+ 	u32 token_stalls[2];
++	u32 token_stale[2];
++	u32 token_stale_mc;
+ 
+ 	/* protects coredump data */
+ 	struct mutex dump_mutex;
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -1323,6 +1323,8 @@
+ 	t->skb = tx_info->skb;
+ 	t->token_state = MT7996_TOKEN_PREPARING;
+ 	t->token_wcid = tx_wcid->idx;
++	/* Capture the exact airtime charge before status processing. */
++	t->token_mc_aql = info->tx_time_mc && info->tx_time_est;
+ 	t->token_time = jiffies;
+ 
+ 	id = mt76_token_consume(mdev, &t);
+@@ -2523,6 +2525,9 @@
+ 		mt7996_txwi_free(dev, txwi, NULL, NULL, NULL);
+ 		dev->mt76.token_count--;
+ 	}
++	dev->token_stale[0] = 0;
++	dev->token_stale[1] = 0;
++	dev->token_stale_mc = 0;
+ 	spin_unlock_bh(&dev->mt76.token_lock);
+ 	idr_destroy(&dev->mt76.token);
+ 
+@@ -3593,7 +3598,8 @@
+ 	struct mt76_dev *mdev = &dev->mt76;
+ 	struct mt76_txwi_cache *t;
+ 	unsigned long now = jiffies;
+-	unsigned int stale[2] = {};
++	unsigned int stale[2] = {}, mc = 0;
++	bool recover;
+ 	int id;
+ 
+ 	mt7996_tx_token_wake(mdev);
+@@ -3619,17 +3625,27 @@
+ 			continue;
+ 		}
+ 
+-		if (time_after_eq(now, t->token_time + MT7996_TOKEN_TIMEOUT))
+-			stale[state == MT7996_TOKEN_TRACKED]++;
+-	}
++		if (time_before(now, t->token_time + MT7996_TOKEN_TIMEOUT))
++			continue;
+ 
+-	if (dev->token_retry && time_before(now, dev->token_retry)) {
+-		spin_unlock_bh(&mdev->token_lock);
+-		rcu_read_unlock();
+-		return;
++		stale[state == MT7996_TOKEN_TRACKED]++;
++		mc += t->token_mc_aql;
+ 	}
+ 
+-	if (stale[0] || stale[1]) {
++	dev->token_stale[0] = stale[0];
++	dev->token_stale[1] = stale[1];
++	dev->token_stale_mc = mc;
++
++	/* Leave isolated losses pinned. Multicast AQL is shared and can
++	 * stop all group TXQs well before the token pool fills up.
++	 */
++	recover = (stale[0] || stale[1]) &&
++		  (mdev->phy.q_tx[0]->blocked ||
++		   stale[0] + stale[1] >= MT7996_TOKEN_STALL_LIMIT ||
++		   mc >= MT7996_TOKEN_MC_STALL_LIMIT);
++	if (dev->token_retry && time_before(now, dev->token_retry)) {
++		recover = false;
++	} else if (recover) {
+ 		dev->token_retry = now + MT7996_TOKEN_COOLDOWN;
+ 		dev->token_stalls[0] += stale[0];
+ 		dev->token_stalls[1] += stale[1];
+@@ -3639,7 +3655,7 @@
+ 	spin_unlock_bh(&mdev->token_lock);
+ 	rcu_read_unlock();
+ 
+-	if (!stale[0] && !stale[1])
++	if (!recover)
+ 		return;
+ 
+ 	spin_lock_bh(&mdev->lock);
+--- a/mt7996/debugfs.c
++++ b/mt7996/debugfs.c
+@@ -1280,6 +1280,8 @@
+ 		   mdev->phy.q_tx[0] && mdev->phy.q_tx[0]->blocked);
+ 	seq_printf(s, "  stalled_tokens:  %u untracked, %u tracked\n",
+ 		   dev->token_stalls[0], dev->token_stalls[1]);
++	seq_printf(s, "  stale_now:       %u untracked, %u tracked (%u multicast AQL)\n",
++		   dev->token_stale[0], dev->token_stale[1], dev->token_stale_mc);
+ 	seq_printf(s, "  wed_token_count: %u\n", mdev->wed_token_count);
+ 	spin_unlock_bh(&mdev->token_lock);
+ 
