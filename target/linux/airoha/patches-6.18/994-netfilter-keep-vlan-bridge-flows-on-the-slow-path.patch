@@ -1,0 +1,251 @@
+Subject: [PATCH] netfilter: keep Airoha VLAN bridge flows on the slow path
+
+The bridge fast path can reconstruct only one tag and loses its priority
+bits. The Airoha PPE bind path cannot reliably distinguish ingress VLAN
+domains for IP flows. Reject these connections before publishing either
+tuple or queuing either hardware rule.
+
+The vendor PPE validates packet encapsulation before binding and keeps
+ingress VLAN information separate from egress tag actions. Follow that
+admission rule here: require observations in both directions and reject
+VLAN context seen on either packet or on either device path. This includes
+untagged ports on a VLAN-filtering bridge, where ingress PVID and egress
+tag policy can both affect forwarding.
+
+Pass VLAN-dependent packets to the normal bridge at ingress. If one
+reveals VLAN dependence for a previously admitted connection, reuse the
+bridge flowtable GC path to retire both directions. Check both ingress
+ports during GC as well so enabling VLAN filtering retires idle flows.
+---
+--- a/include/net/netfilter/nf_conntrack_brxing.h
++++ b/include/net/netfilter/nf_conntrack_brxing.h
+@@ -2,6 +2,8 @@
+ #ifndef _NF_CONNTRACK_BRXING_H
+ #define _NF_CONNTRACK_BRXING_H
+ 
++#include <linux/if_bridge.h>
++#include <linux/if_vlan.h>
+ #include <linux/netfilter/nf_conntrack_tuple_common.h>
+ #include <net/netfilter/nf_conntrack_extend.h>
+ 
+@@ -21,6 +23,7 @@
+ struct nf_conn_brxing {
+ 	int	iif[IP_CT_DIR_MAX];
+ 	bool	multi;
++	bool	vlan;
+ };
+ 
+ static inline struct nf_conn_brxing *nf_conn_brxing_find(const struct nf_conn *ct)
+@@ -32,4 +35,28 @@
+ #endif
+ }
+ 
++/* The caller holds RCU. PVID classification can apply to untagged skbs. */
++static inline bool nf_flow_bridge_port_uses_vlan(struct net_device *in)
++{
++	struct net_device *br = in;
++
++	if (is_vlan_dev(in))
++		return true;
++
++	if (!IS_REACHABLE(CONFIG_BRIDGE))
++		return false;
++
++	if (netif_is_bridge_port(in))
++		br = netdev_master_upper_dev_get_rcu(in);
++
++	return br && netif_is_bridge_master(br) && br_vlan_enabled(br);
++}
++
++static inline bool nf_flow_bridge_uses_vlan(const struct sk_buff *skb,
++					    struct net_device *in)
++{
++	return skb_vlan_tag_present(skb) || eth_type_vlan(skb->protocol) ||
++	       nf_flow_bridge_port_uses_vlan(in);
++}
++
+ #endif /* _NF_CONNTRACK_BRXING_H */
+--- a/net/netfilter/nf_flow_table_inet.c
++++ b/net/netfilter/nf_flow_table_inet.c
+@@ -43,6 +43,16 @@
+ 	return NF_ACCEPT;
+ }
+ 
++static unsigned int
++nf_flow_offload_bridge_hook(void *priv, struct sk_buff *skb,
++			    const struct nf_hook_state *state)
++{
++	if (nf_flow_bridge_uses_vlan(skb, state->in))
++		return NF_ACCEPT;
++
++	return nf_flow_offload_inet_hook(priv, skb, state);
++}
++
+ static int nf_flow_rule_route_inet(struct net *net,
+ 				   struct flow_offload *flow,
+ 				   enum flow_offload_tuple_dir dir,
+@@ -77,14 +87,33 @@
+ };
+ 
+ 
+-/* Tear down a bridge flow once its connection turned out to cross the
+- * bridge more than once, see struct nf_conn_brxing.
+- */
+ static bool nf_flow_bridge_gc(const struct flow_offload *flow)
+ {
+ 	const struct nf_conn_brxing *rec = nf_conn_brxing_find(flow->ct);
++	struct net *net = nf_ct_net(flow->ct);
++	bool teardown = false;
++	int dir;
+ 
+-	return rec && READ_ONCE(rec->multi);
++	if (!rec)
++		return false;
++
++	if (READ_ONCE(rec->multi) || READ_ONCE(rec->vlan))
++		return true;
++
++	/* Bridge VLAN filtering can be enabled while a flow is idle. */
++	rcu_read_lock();
++	for (dir = 0; dir < IP_CT_DIR_MAX; dir++) {
++		struct net_device *in;
++
++		in = dev_get_by_index_rcu(net, READ_ONCE(rec->iif[dir]));
++		if (!in || nf_flow_bridge_port_uses_vlan(in)) {
++			teardown = true;
++			break;
++		}
++	}
++	rcu_read_unlock();
++
++	return teardown;
+ }
+ 
+ static struct nf_flowtable_type flowtable_bridge;
+@@ -113,6 +142,7 @@
+ {
+ 	flowtable_bridge = flowtable_inet; flowtable_bridge.family = NFPROTO_BRIDGE;
+ 	flowtable_bridge.gc = nf_flow_bridge_gc;
++	flowtable_bridge.hook = nf_flow_offload_bridge_hook;
+ 
+ 	nft_register_flowtable_type(&flowtable_ipv4);
+ 	nft_register_flowtable_type(&flowtable_ipv6);
+--- a/net/netfilter/nf_flow_table_path.c
++++ b/net/netfilter/nf_flow_table_path.c
+@@ -103,6 +103,7 @@
+ 			     struct nft_forward_info *info,
+ 			     unsigned char *ha, struct nf_flowtable *flowtable)
+ {
++	bool bridge_flow = flowtable->type->family == NFPROTO_BRIDGE;
+ 	const struct net_device_path *path;
+ 	int i, n;
+ 
+@@ -112,10 +113,13 @@
+ 		path = &stack->path[i];
+ 		info->indev = path->dev;
+ 		switch (path->type) {
++		case DEV_PATH_VLAN:
++			if (bridge_flow)
++				return -EOPNOTSUPP;
++			fallthrough;
+ 		case DEV_PATH_ETHERNET:
+ 		case DEV_PATH_IEEE80211:
+ 		case DEV_PATH_DSA:
+-		case DEV_PATH_VLAN:
+ 		case DEV_PATH_PPPOE:
+ 			if (is_zero_ether_addr(info->h_source))
+ 				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
+@@ -143,6 +147,11 @@
+ 				memcpy(info->h_dest, path->encap.h_dest, ETH_ALEN);
+ 			break;
+ 		case DEV_PATH_BRIDGE:
++			if (bridge_flow &&
++			    (br_vlan_enabled(path->dev) || path->bridge.vlan_id ||
++			     path->bridge.vlan_mode != DEV_PATH_BR_VLAN_KEEP))
++				return -EOPNOTSUPP;
++
+ 			if (is_zero_ether_addr(info->h_source))
+ 				memcpy(info->h_source, path->dev->dev_addr, ETH_ALEN);
+ 
+@@ -327,6 +336,9 @@
+ 
+ 	if (this_dst)
+ 		goto skip_l3;
++
++	if (ft->data.type->family == NFPROTO_BRIDGE)
++		return -ENOENT;
+ 
+ 	this_dst = skb_dst(pkt->skb);
+ 	if (!this_dst)
+--- a/net/netfilter/nft_flow_offload.c
++++ b/net/netfilter/nft_flow_offload.c
+@@ -84,7 +84,11 @@
+ 	struct nf_conn_brxing *rec;
+ 	int iif, old;
+ 
+-	if ((proto != IPPROTO_TCP && proto != IPPROTO_UDP) || !nft_in(pkt))
++	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP &&
++	    !(IS_ENABLED(CONFIG_NF_CT_PROTO_GRE) && proto == IPPROTO_GRE))
++		return;
++
++	if (!nft_in(pkt) || !nft_out(pkt))
+ 		return;
+ 
+ 	iif = nft_in(pkt)->ifindex;
+@@ -101,37 +105,44 @@
+ 			return;
+ 	}
+ 
++	/* The bridge can remove the tag before this hook. Inspect the
++	 * ingress bridge and the actual egress device as well as the skb.
++	 */
++	if (READ_ONCE(rec->vlan))
++		return;
++	if (nf_flow_bridge_uses_vlan(pkt->skb, pkt->state->in) ||
++	    is_vlan_dev(nft_out(pkt))) {
++		WRITE_ONCE(rec->vlan, true);
++		goto schedule_gc;
++	}
++
+ 	old = cmpxchg(&rec->iif[dir], 0, iif);
+ 	if (!old || old == iif || READ_ONCE(rec->multi))
+ 		return;
+ 
+ 	WRITE_ONCE(rec->multi, true);
+ 
+-	/* Offloaded before the other crossing was seen (e.g. UDP with both
+-	 * ends sending at once): let the flowtable GC tear it down now, see
+-	 * nf_flow_bridge_gc().
+-	 */
++schedule_gc:
++	/* A later packet can invalidate the path used for both directions. */
+ 	if (test_bit(IPS_OFFLOAD_BIT, &ct->status))
+ 		mod_delayed_work(system_power_efficient_wq,
+ 				 &flowtable->gc_work, 0);
+ }
+ 
+-/* Offload a bridged connection only if it crossed the bridge once. For UDP,
+- * wait for a reply: by then the first packet has made all its crossings.
+- * For TCP the handshake has, as offload requires an established connection.
++/* Require an observed ingress in both directions. Either direction can
++ * identify a second bridge crossing or depend on a VLAN.
+  */
+ static bool nft_flow_offload_bridge_ok(const struct nf_conn *ct)
+ {
+ 	const struct nf_conn_brxing *rec = nf_conn_brxing_find(ct);
+ 	u8 proto = ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.dst.protonum;
+ 
+-	if (proto != IPPROTO_TCP && proto != IPPROTO_UDP)
+-		return true;
+-
+-	if (!rec || READ_ONCE(rec->multi))
++	if (!rec || !READ_ONCE(rec->iif[IP_CT_DIR_ORIGINAL]) ||
++	    !READ_ONCE(rec->iif[IP_CT_DIR_REPLY]) || READ_ONCE(rec->multi) ||
++	    READ_ONCE(rec->vlan))
+ 		return false;
+ 
+-	if (proto == IPPROTO_UDP &&
++	if (proto != IPPROTO_TCP &&
+ 	    !test_bit(IPS_SEEN_REPLY_BIT, &ct->status))
+ 		return false;
+ 

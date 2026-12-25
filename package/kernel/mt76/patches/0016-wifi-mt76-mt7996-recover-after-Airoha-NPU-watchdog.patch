@@ -1,0 +1,425 @@
+Subject: [PATCH] wifi: mt76: mt7996: recover after the Airoha NPU watchdog
+
+Keep the radio's NPU queues and IRQs quiesced until the provider has
+reset and loaded fresh firmware. Run the existing full radio restart
+under the driver's recovery locks. Re-register reserved memory, DMA
+rings and reorder state before restoring traffic.
+
+A confirmed NPU reset already stopped the old firmware's DMA. Skip the
+old stop handshake for that generation and keep the radio stopped if
+replay still fails. Ask for another NPU recovery if replay cannot finish.
+---
+--- a/dma.h
++++ b/dma.h
+@@ -65,7 +65,7 @@
+ 		*val = 0;
+ 		rcu_read_lock();
+ 		npu = rcu_dereference(q->dev->mmio.npu);
+-		if (npu)
++		if (npu && airoha_npu_is_online(npu))
+ 			regmap_read(npu->regmap, q->wed_regs + offset, val);
+ 		rcu_read_unlock();
+ 
+@@ -92,7 +92,7 @@
+ 
+ 		rcu_read_lock();
+ 		npu = rcu_dereference(q->dev->mmio.npu);
+-		if (npu)
++		if (npu && airoha_npu_is_online(npu))
+ 			regmap_write(npu->regmap, q->wed_regs + offset, val);
+ 		rcu_read_unlock();
+ 
+--- a/mt76.h
++++ b/mt76.h
+@@ -1070,6 +1070,9 @@
+ #ifdef CONFIG_MT76_NPU
+ 	struct list_head npu_dma_buffers;
+ 	bool npu_dma_busy;
++	bool npu_paused;
++	bool npu_reinit;
++	u32 npu_generation;
+ #endif
+ 
+ 	struct mt76_mcu mcu;
+@@ -1979,6 +1982,15 @@
+ }
+ #endif /* CONFIG_MT76_NPU */
+ 
++static inline bool mt76_npu_paused(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	return READ_ONCE(dev->npu_paused);
++#else
++	return false;
++#endif
++}
++
+ static inline bool mt76_npu_device_active(struct mt76_dev *dev)
+ {
+ 	return mt76_is_mmio(dev) && !!rcu_access_pointer(dev->mmio.npu);
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -2064,6 +2064,12 @@
+ 	if (ret)
+ 		goto unregister;
+ 
++	ret = mt7996_npu_watchdog_register(dev);
++	if (ret) {
++		mt7996_coredump_unregister(dev);
++		goto unregister;
++	}
++
+ 	return 0;
+ 
+ unregister:
+@@ -2082,6 +2088,7 @@
+ void mt7996_unregister_device(struct mt7996_dev *dev)
+ {
+ 	mt7996_set_hw_init_done(dev, false);
++	mt7996_npu_watchdog_unregister(dev);
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->wed_rro.work);
+ 	cancel_work_sync(&dev->reset_work);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2554,6 +2554,10 @@
+ 		set_bit(MT76_RESET, &phy->mt76->state);
+ 	wake_up(&mdev->mcu.wait);
+ 
++	ret = mt7996_npu_restart_begin(dev);
++	if (ret)
++		return ret;
++
+ 	/* The NPU must stop polling PCIe rings before we reset the chip. */
+ 	ret = mt7996_npu_hw_stop(dev);
+ 	if (ret) {
+@@ -2699,6 +2703,7 @@
+ 			goto out;
+ 	}
+ 
++	ret = mt7996_npu_restart_done(dev);
+ out:
+ 	if (ret && mt76_npu_device_active(mdev)) {
+ 		set_bit(MT76_MCU_RESET, &dev->mphy.state);
+@@ -2905,7 +2910,8 @@
+ 	if (i == 10) {
+ 		dev_err(dev->mt76.dev, "chip full reset failed\n");
+ 		if (mt76_npu_device_active(&dev->mt76)) {
+-			/* Keep the queues stopped until both devices can recover. */
++			/* A failed replay can require another NPU reset. */
++			mt7996_npu_restart_retry(dev);
+ 			mutex_unlock(&dev->mt76.mutex);
+ 			mt7996_for_each_phy(dev, phy)
+ 				cancel_delayed_work_sync(&phy->mt76->mac_work);
+@@ -3031,8 +3037,10 @@
+ 	dev = container_of(work, struct mt7996_dev, reset_work);
+ 	hw = mt76_hw(dev);
+ 
+-	/* chip full reset */
+-	if (dev->recovery.restart) {
++	/* The NPU replay request persists even if a radio reset already
++	 * running on this work item clears its own restart flag.
++	 */
++	if (READ_ONCE(dev->recovery.restart) || mt76_npu_paused(&dev->mt76)) {
+ 		/* disable WA/WM WDT */
+ 		mt76_clear(dev, MT_WFDMA0_MCU_HOST_INT_ENA,
+ 			   MT_MCU_CMD_WDT_MASK);
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -743,7 +743,7 @@
+ 		struct airoha_npu *npu;
+ 
+ 		npu = rcu_dereference(mdev->mmio.npu);
+-		if (npu)
++		if (npu && !mt76_npu_paused(mdev))
+ 			airoha_npu_wlan_enable_irq(npu, q - MT_RXQ_NPU0);
+ 	} else {
+ 		struct mt7996_dev *dev = container_of(mdev, struct mt7996_dev,
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -678,6 +678,10 @@
+ };
+ 
+ struct mt7996_dev {
++#ifdef CONFIG_MT7996_NPU
++	struct notifier_block npu_watchdog;
++	bool npu_watchdog_registered;
++#endif
+ 	union { /* must be first */
+ 		struct mt76_dev mt76;
+ 		struct mt76_phy mphy;
+@@ -1440,6 +1444,11 @@
+ int mt7996_npu_hw_stop(struct mt7996_dev *dev);
+ void mt7996_npu_hw_shutdown(struct mt7996_dev *dev);
+ int mt7996_npu_rx_queues_init(struct mt7996_dev *dev);
++int mt7996_npu_watchdog_register(struct mt7996_dev *dev);
++void mt7996_npu_watchdog_unregister(struct mt7996_dev *dev);
++int mt7996_npu_restart_begin(struct mt7996_dev *dev);
++int mt7996_npu_restart_done(struct mt7996_dev *dev);
++void mt7996_npu_restart_retry(struct mt7996_dev *dev);
+ #else
+ static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
+ {
+@@ -1464,6 +1473,29 @@
+ {
+ 	return 0;
+ }
++
++static inline int mt7996_npu_watchdog_register(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline void mt7996_npu_watchdog_unregister(struct mt7996_dev *dev)
++{
++}
++
++static inline int mt7996_npu_restart_begin(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline int mt7996_npu_restart_done(struct mt7996_dev *dev)
++{
++	return 0;
++}
++
++static inline void mt7996_npu_restart_retry(struct mt7996_dev *dev)
++{
++}
+ #endif /* CONFIG_MT7996_NPU */
+ 
+ #endif
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -552,8 +552,9 @@
+ 	if (err)
+ 		return err;
+ 
+-	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++)
+-		airoha_npu_wlan_enable_irq(npu, i - MT_RXQ_NPU0);
++	if (!mt76_npu_paused(&dev->mt76))
++		for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++)
++			airoha_npu_wlan_enable_irq(npu, i - MT_RXQ_NPU0);
+ 
+ 	return 0;
+ }
+@@ -601,7 +602,7 @@
+ 	u32 info;
+ 
+ 	npu = mt76_dereference(dev->mt76.mmio.npu, &dev->mt76);
+-	if (!npu)
++	if (!npu || !dev->mt76.npu_dma_busy)
+ 		return 0;
+ 
+ 	err = mt76_npu_send_msg(npu, 4, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+@@ -626,6 +627,143 @@
+ 		dev->mt76.npu_dma_busy = false;
+ 
+ 	return err;
++}
++
++static void mt7996_npu_pause(struct mt7996_dev *dev)
++{
++	struct mt7996_phy *phy;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++
++	WRITE_ONCE(dev->mt76.npu_paused, true);
++	set_bit(MT76_MCU_RESET, &dev->mphy.state);
++	mt7996_for_each_phy(dev, phy)
++		set_bit(MT76_RESET, &phy->mt76->state);
++	wake_up(&dev->mt76.mcu.wait);
++	ieee80211_stop_queues(mt76_hw(dev));
++}
++
++static int mt7996_npu_watchdog_event(struct notifier_block *nb,
++				     unsigned long event, void *data)
++{
++	struct mt7996_dev *dev = container_of(nb, struct mt7996_dev, npu_watchdog);
++	struct mt76_dev *mdev = &dev->mt76;
++	struct airoha_npu *npu = data;
++	u32 generation;
++
++	if (event == AIROHA_NPU_RESTORE_PPE)
++		return NOTIFY_DONE;
++
++	mutex_lock(&mdev->mutex);
++	if (!READ_ONCE(dev->recovery.hw_init_done))
++		goto unlock;
++
++	switch (event) {
++	case AIROHA_NPU_QUIESCE:
++		if (!airoha_npu_is_online(npu))
++			mt7996_npu_pause(dev);
++		break;
++	case AIROHA_NPU_READY:
++		generation = READ_ONCE(npu->generation);
++		if (!airoha_npu_is_online(npu) || mdev->npu_generation == generation)
++			break;
++
++		mt7996_npu_pause(dev);
++		/* The reset controller stopped the old firmware's DMA. The
++		 * new firmware has no rings to stop or acknowledge yet.
++		 */
++		mdev->npu_dma_busy = false;
++		mdev->npu_reinit = true;
++		mdev->npu_generation = generation;
++		spin_lock_bh(&mdev->lock);
++		if (dev->recovery.hw_init_done)
++			mt7996_mac_full_reset_queue(dev);
++		spin_unlock_bh(&mdev->lock);
++		break;
++	default:
++		break;
++	}
++unlock:
++	mutex_unlock(&mdev->mutex);
++
++	return NOTIFY_DONE;
++}
++
++int mt7996_npu_watchdog_register(struct mt7996_dev *dev)
++{
++	struct airoha_npu *npu = rcu_access_pointer(dev->mt76.mmio.npu);
++	int err;
++
++	if (!npu || !npu->reset)
++		return 0;
++
++	/* Gate Wi-Fi first, even if PPE subsequently refuses the reset. */
++	dev->npu_watchdog.priority = 1;
++	dev->npu_watchdog.notifier_call = mt7996_npu_watchdog_event;
++	err = srcu_notifier_chain_register(&npu->recovery_chain, &dev->npu_watchdog);
++	if (err)
++		return err;
++
++	dev->npu_watchdog_registered = true;
++	/* A watchdog may have fired before the radio finished probing. */
++	mt7996_npu_watchdog_event(&dev->npu_watchdog, airoha_npu_is_online(npu) ?
++				  AIROHA_NPU_READY : AIROHA_NPU_QUIESCE, npu);
++
++	return 0;
++}
++
++void mt7996_npu_watchdog_unregister(struct mt7996_dev *dev)
++{
++	struct airoha_npu *npu = rcu_access_pointer(dev->mt76.mmio.npu);
++
++	if (dev->npu_watchdog_registered) {
++		srcu_notifier_chain_unregister(&npu->recovery_chain, &dev->npu_watchdog);
++		dev->npu_watchdog_registered = false;
++	}
++}
++
++int mt7996_npu_restart_begin(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	struct airoha_npu *npu = mt76_dereference(mdev->mmio.npu, mdev);
++	int err;
++
++	if (!npu)
++		return 0;
++
++	if (!airoha_npu_is_online(npu) || mdev->npu_generation != READ_ONCE(npu->generation))
++		return -EAGAIN;
++
++	if (!mdev->npu_reinit)
++		return 0;
++
++	err = airoha_npu_wlan_init_reserved_memory(npu);
++	if (!err)
++		mdev->npu_reinit = false;
++
++	return err;
++}
++
++int mt7996_npu_restart_done(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	struct airoha_npu *npu = mt76_dereference(mdev->mmio.npu, mdev);
++
++	if (npu && (!airoha_npu_is_online(npu) ||
++		    mdev->npu_generation != READ_ONCE(npu->generation)))
++		return -EAGAIN;
++
++	WRITE_ONCE(mdev->npu_paused, false);
++	return 0;
++}
++
++void mt7996_npu_restart_retry(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	struct airoha_npu *npu = mt76_dereference(mdev->mmio.npu, mdev);
++
++	if (npu && mt76_npu_paused(mdev) && airoha_npu_is_online(npu))
++		airoha_npu_retry_recovery(npu);
+ }
+ 
+ void mt7996_npu_hw_shutdown(struct mt7996_dev *dev)
+--- a/npu.c
++++ b/npu.c
+@@ -114,8 +114,8 @@
+ 	if (q->rx_head) {
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+-		q->pending = 0;
+-	}
++	}
++	q->pending = 0;
+ 	spin_unlock_bh(&q->lock);
+ }
+ 
+@@ -258,7 +258,7 @@
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
++	if (!npu || mt76_npu_paused(dev) || !airoha_npu_is_online(npu))
+ 		goto out;
+ 
+ 	while (done < budget) {
+@@ -288,14 +288,15 @@
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
++	if (!npu || !airoha_npu_is_online(npu))
+ 		goto out;
+ 
+ 	status = airoha_npu_wlan_get_irq_status(npu, index);
+ 	airoha_npu_wlan_set_irq_status(npu, status);
+ 
+ 	airoha_npu_wlan_disable_irq(npu, index);
+-	napi_schedule(&dev->napi[qid]);
++	if (!mt76_npu_paused(dev))
++		napi_schedule(&dev->napi[qid]);
+ out:
+ 	rcu_read_unlock();
+ 
+@@ -541,6 +542,7 @@
+ 	struct airoha_ppe_dev *ppe_dev;
+ 	struct airoha_npu *npu;
+ 	int err = 0;
++	u32 generation;
+ 
+ 	mutex_lock(&dev->mutex);
+ 
+@@ -566,11 +568,17 @@
+ 		goto error_npu_put;
+ 	}
+ 
++	generation = READ_ONCE(npu->generation);
+ 	err = airoha_npu_wlan_init_reserved_memory(npu);
+ 	if (err)
+ 		goto error_ppe_put;
++	if (!airoha_npu_is_online(npu) || generation != READ_ONCE(npu->generation)) {
++		err = -EAGAIN;
++		goto error_ppe_put;
++	}
+ 
+ 	dev->dma_dev = npu->dev;
++	dev->npu_generation = generation;
+ 	INIT_LIST_HEAD(&dev->npu_dma_buffers);
+ 	dev->mmio.phy_addr = phy_addr;
+ 	dev->mmio.npu_type = type;

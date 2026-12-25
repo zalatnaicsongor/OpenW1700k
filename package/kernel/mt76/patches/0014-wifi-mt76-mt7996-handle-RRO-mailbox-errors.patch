@@ -1,0 +1,403 @@
+Subject: [PATCH] wifi: mt76: mt7996: handle RRO mailbox errors
+
+The vendor MT7990 driver clears the NPU reorder entries before freeing
+an RX BA session ID. Keep that order and require the NPU acknowledgment
+before telling radio firmware it can recycle an ID. If the radio release
+fails, its outcome can be ambiguous, so recover through a full firmware
+reset without replaying the per-session command.
+
+Reinitialize and register the NPU-visible reorder tables after a full
+reset, checking the same registrations at probe. Discard old deletion
+work at full reset and resume pending work after successful L1 recovery,
+which preserves existing sessions. A failed initialization continues
+through the existing reset retry and queue stop path.
+---
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1037,12 +1037,64 @@
+ 		MT_RRO_HOST_INT_ENA_HOST_RRO_DONE_ENA);
+ }
+ 
++static void mt7996_rro_clear_addr_elems(void *ptr, int count)
++{
++	struct mt7996_wed_rro_addr *addr = ptr;
++	__le32 signature = cpu_to_le32(FIELD_PREP(WED_RRO_ADDR_SIGNATURE_MASK,
++						  0xff));
++	int i;
++
++	for (i = 0; i < count; i++) {
++		addr[i].head_low = 0;
++		addr[i].data = signature;
++	}
++}
++
++int mt7996_rro_init_tables(struct mt7996_dev *dev)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	bool npu = is_mt7996(mdev) && mt76_npu_device_active(mdev);
++	int i, ret;
++
++	if (npu)
++		for (i = 0; i < ARRAY_SIZE(dev->wed_rro.ba_bitmap); i++)
++			memset(dev->wed_rro.ba_bitmap[i].ptr, 0,
++			       MT7996_RRO_BA_BITMAP_CR_SIZE);
++
++	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.addr_elem); i++) {
++		mt7996_rro_clear_addr_elems(dev->wed_rro.addr_elem[i].ptr,
++					    MT7996_RRO_WINDOW_MAX_SIZE);
++		if (!npu)
++			continue;
++
++		ret = mt76_npu_send_txrx_addr(mdev, 0, i,
++					      dev->wed_rro.addr_elem[i].phy_addr,
++					      0, 0);
++		if (ret) {
++			dev_err(mdev->dev, "NPU RRO address table %d setup failed: %d\n",
++				i, ret);
++			return ret;
++		}
++	}
++
++	mt7996_rro_clear_addr_elems(dev->wed_rro.session.ptr,
++				    MT7996_RRO_WINDOW_MAX_LEN);
++	if (!npu)
++		return 0;
++
++	ret = mt76_npu_send_txrx_addr(mdev, 1, 0, dev->wed_rro.session.phy_addr,
++				      0, 0);
++	if (ret)
++		dev_err(mdev->dev, "NPU RRO particular session setup failed: %d\n",
++			ret);
++
++	return ret;
++}
++
+ static int mt7996_wed_rro_init(struct mt7996_dev *dev)
+ {
+-	u32 val = FIELD_PREP(WED_RRO_ADDR_SIGNATURE_MASK, 0xff);
+-	struct mt7996_wed_rro_addr *addr;
+ 	void *ptr;
+-	int i;
++	int i, ret;
+ 
+ 	if (!mt7996_has_hwrro(dev))
+ 		return 0;
+@@ -1060,29 +1112,14 @@
+ 	}
+ 
+ 	for (i = 0; i < ARRAY_SIZE(dev->wed_rro.addr_elem); i++) {
+-		int j;
+-
+ 		ptr = mt76_dma_alloc_coherent(&dev->mt76,
+-					      MT7996_RRO_WINDOW_MAX_SIZE * sizeof(*addr),
++					     MT7996_RRO_WINDOW_MAX_SIZE *
++					     sizeof(struct mt7996_wed_rro_addr),
+ 					      &dev->wed_rro.addr_elem[i].phy_addr);
+ 		if (!ptr)
+ 			return -ENOMEM;
+ 
+ 		dev->wed_rro.addr_elem[i].ptr = ptr;
+-		memset(dev->wed_rro.addr_elem[i].ptr, 0,
+-		       MT7996_RRO_WINDOW_MAX_SIZE * sizeof(*addr));
+-
+-		addr = dev->wed_rro.addr_elem[i].ptr;
+-		for (j = 0; j < MT7996_RRO_WINDOW_MAX_SIZE; j++) {
+-			addr->data = cpu_to_le32(val);
+-			addr++;
+-		}
+-
+-		if (is_mt7996(&dev->mt76) &&
+-		    mt76_npu_device_active(&dev->mt76))
+-			mt76_npu_send_txrx_addr(&dev->mt76, 0, i,
+-					dev->wed_rro.addr_elem[i].phy_addr,
+-					0, 0);
+ 
+ #ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 		if (mtk_wed_device_active(&dev->mt76.mmio.wed) &&
+@@ -1128,21 +1165,16 @@
+ 	}
+ 
+ 	ptr = mt76_dma_alloc_coherent(&dev->mt76,
+-				      MT7996_RRO_WINDOW_MAX_LEN * sizeof(*addr),
++				      MT7996_RRO_WINDOW_MAX_LEN *
++				      sizeof(struct mt7996_wed_rro_addr),
+ 				      &dev->wed_rro.session.phy_addr);
+ 	if (!ptr)
+ 		return -ENOMEM;
+ 
+ 	dev->wed_rro.session.ptr = ptr;
+-	addr = dev->wed_rro.session.ptr;
+-	for (i = 0; i < MT7996_RRO_WINDOW_MAX_LEN; i++) {
+-		addr->data = cpu_to_le32(val);
+-		addr++;
+-	}
+-
+-	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76))
+-		mt76_npu_send_txrx_addr(&dev->mt76, 1, 0,
+-					dev->wed_rro.session.phy_addr, 0, 0);
++	ret = mt7996_rro_init_tables(dev);
++	if (ret)
++		return ret;
+ 
+ 	mt7996_rro_hw_init(dev);
+ 
+@@ -1210,6 +1242,67 @@
+ 			   dev->wed_rro.session.phy_addr);
+ }
+ 
++void mt7996_rro_queue_reset(struct mt7996_dev *dev)
++{
++	spin_lock_bh(&dev->mt76.lock);
++	if (dev->recovery.hw_init_done && !dev->recovery.restart)
++		mt7996_mac_full_reset_queue(dev);
++	spin_unlock_bh(&dev->mt76.lock);
++}
++
++void mt7996_rro_purge(struct mt7996_dev *dev)
++{
++	struct mt7996_wed_rro_session_id *entry, *tmp;
++	LIST_HEAD(list);
++
++	spin_lock_bh(&dev->wed_rro.lock);
++	list_splice_init(&dev->wed_rro.poll_list, &list);
++	spin_unlock_bh(&dev->wed_rro.lock);
++
++	list_for_each_entry_safe(entry, tmp, &list, list) {
++		list_del(&entry->list);
++		kfree(entry);
++	}
++}
++
++static int mt7996_npu_rro_reset_session(struct mt7996_dev *dev, u16 id)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	int ret;
++
++	if (is_mt7996(mdev)) {
++		if (id > MT7996_RRO_MAX_SESSION) {
++			dev_err_ratelimited(mdev->dev, "invalid NPU RRO session %u\n",
++					    id);
++			return -EINVAL;
++		}
++
++		ret = mt76_npu_send_txrx_addr(mdev, 3, id, 0, 0, 0);
++		if (ret) {
++			dev_err_ratelimited(mdev->dev,
++					    "failed to clear NPU RRO session %u: %d\n",
++					    id, ret);
++			return ret;
++		}
++	}
++
++	/* Firmware can recycle the session ID once we release it. */
++	ret = mt7996_mcu_wed_rro_reset_sessions(dev, id);
++	if (ret)
++		dev_err_ratelimited(mdev->dev,
++				    "failed to release RRO session %u: %d\n",
++				    id, ret);
++
++	return ret;
++}
++
++static bool mt7996_rro_work_blocked(struct mt7996_dev *dev)
++{
++	return !READ_ONCE(dev->recovery.hw_init_done) ||
++	       READ_ONCE(dev->recovery.restart) ||
++	       test_bit(MT76_MCU_RESET, &dev->mphy.state);
++}
++
+ static void mt7996_wed_rro_work(struct work_struct *work)
+ {
+ 	u32 val = FIELD_PREP(WED_RRO_ADDR_SIGNATURE_MASK, 0xff);
+@@ -1219,6 +1312,9 @@
+ 	dev = (struct mt7996_dev *)container_of(work, struct mt7996_dev,
+ 						wed_rro.work);
+ 
++	if (mt7996_rro_work_blocked(dev))
++		return;
++
+ 	spin_lock_bh(&dev->wed_rro.lock);
+ 	list_splice_init(&dev->wed_rro.poll_list, &list);
+ 	spin_unlock_bh(&dev->wed_rro.lock);
+@@ -1227,15 +1323,23 @@
+ 		struct mt7996_wed_rro_session_id *e;
+ 		int i;
+ 
++		if (mt7996_rro_work_blocked(dev))
++			break;
++
+ 		e = list_first_entry(&list, struct mt7996_wed_rro_session_id,
+ 				     list);
+ 		list_del_init(&e->list);
+ 
+ 		if (mt76_npu_device_active(&dev->mt76)) {
+-			if (is_mt7996(&dev->mt76))
+-				mt76_npu_send_txrx_addr(&dev->mt76, 3, e->id,
+-							0, 0, 0);
+-			goto reset_session;
++			int ret = mt7996_npu_rro_reset_session(dev, e->id);
++
++			kfree(e);
++			if (!ret)
++				continue;
++
++			/* A missing radio reply can mean the ID was already freed. */
++			mt7996_rro_queue_reset(dev);
++			break;
+ 		}
+ 
+ 		for (i = 0; i < MT7996_RRO_WINDOW_MAX_LEN; i++) {
+@@ -1258,11 +1362,15 @@
+ 			elem = ptr + elem_id * sizeof(*elem);
+ 			elem->data |= cpu_to_le32(val);
+ 		}
+-reset_session:
+ 		mt7996_mcu_wed_rro_reset_sessions(dev, e->id);
+ out:
+ 		kfree(e);
+ 	}
++
++	/* A successful L1 reset preserves sessions and resumes their work. */
++	spin_lock_bh(&dev->wed_rro.lock);
++	list_splice_init(&list, &dev->wed_rro.poll_list);
++	spin_unlock_bh(&dev->wed_rro.lock);
+ }
+ 
+ static int mt7996_variant_type_init(struct mt7996_dev *dev)
+@@ -1360,6 +1468,8 @@
+ 	cancel_work_sync(&dev->dump_work);
+ 	cancel_work_sync(&dev->reset_work);
+ 	mt7996_dma_rx_napi_disable(dev);
++	cancel_work_sync(&dev->wed_rro.work);
++	mt7996_rro_purge(dev);
+ 	mt7996_npu_hw_shutdown(dev);
+ 	mt7996_mcu_exit(dev);
+ 	cancel_work_sync(&dev->reconf_work);
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2659,6 +2659,12 @@
+ 	mt7996_mcu_set_dup_wtbl(dev);
+ 
+ 	if (mt76_npu_device_active(mdev)) {
++		if (is_mt7996(mdev)) {
++			/* A full reset discards the old radio and NPU sessions. */
++			ret = mt7996_rro_init_tables(dev);
++			if (ret)
++				goto out;
++		}
+ 		mt7996_rro_hw_init(dev);
+ 		npu_restart = true;
+ 		ret = __mt7996_npu_hw_init(dev);
+@@ -2865,7 +2871,6 @@
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
+-	LIST_HEAD(list);
+ 	int i;
+ 
+ 	dev->recovery.hw_full_reset = true;
+@@ -2891,6 +2896,7 @@
+ 		if (!mt7996_mac_restart(dev))
+ 			break;
+ 	}
++	mt7996_rro_purge(dev);
+ 
+ 	if (i == 10) {
+ 		dev_err(dev->mt76.dev, "chip full reset failed\n");
+@@ -2945,19 +2951,6 @@
+ 	dev->twt.btwt_mask = 0;
+ 	memset(dev->epcs_slot, 0, sizeof(dev->epcs_slot));
+ 
+-	spin_lock_bh(&dev->wed_rro.lock);
+-	list_splice_init(&dev->wed_rro.poll_list, &list);
+-	spin_unlock_bh(&dev->wed_rro.lock);
+-
+-	while (!list_empty(&list)) {
+-		struct mt7996_wed_rro_session_id *e;
+-
+-		e = list_first_entry(&list, struct mt7996_wed_rro_session_id,
+-				     list);
+-		list_del_init(&e->list);
+-		kfree(e);
+-	}
+-
+ 	mt7996_global_wcid_init(dev);
+ 	dev->recovery.hw_full_reset = false;
+ 
+@@ -3090,6 +3083,9 @@
+ 			napi_disable(&dev->mt76.napi[i]);
+ 	napi_disable(&dev->mt76.tx_napi);
+ 
++	if (READ_ONCE(dev->recovery.restart))
++		goto abort;
++
+ 	ret = mt7996_npu_hw_stop(dev);
+ 	if (ret) {
+ 		dev_err(dev->mt76.dev, "failed to stop NPU before L1 reset: %d\n",
+@@ -3146,7 +3142,13 @@
+ 		goto abort;
+ 	}
+ 
++	spin_lock_bh(&dev->mt76.lock);
++	if (dev->recovery.restart) {
++		spin_unlock_bh(&dev->mt76.lock);
++		goto abort;
++	}
+ 	clear_bit(MT76_MCU_RESET, &dev->mphy.state);
++	spin_unlock_bh(&dev->mt76.lock);
+ 	mt7996_for_each_phy(dev, phy)
+ 		clear_bit(MT76_RESET, &phy->mt76->state);
+ 
+@@ -3169,6 +3171,9 @@
+ 
+ 	mutex_unlock(&dev->mt76.mutex);
+ 	wiphy_unlock(hw->wiphy);
++
++	if (mt7996_has_hwrro(dev))
++		ieee80211_queue_work(hw, &dev->wed_rro.work);
+ 
+ 	mt7996_for_each_phy(dev, phy)
+ 		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1433,6 +1433,11 @@
+ 	if (!mt7996_has_hwrro(dev) || skb->len < sizeof(*event))
+ 		return;
+ 
++	if (!READ_ONCE(dev->recovery.hw_init_done) ||
++	    READ_ONCE(dev->recovery.restart) ||
++	    test_bit(MT76_RESTART, &dev->mphy.state))
++		return;
++
+ 	skb_pull(skb, sizeof(struct mt7996_mcu_rxd) + 4);
+ 
+ 	switch (le16_to_cpu(event->tag)) {
+@@ -1470,8 +1475,15 @@
+ 
+ 			e = (void *)skb->data;
+ 			session = kzalloc(sizeof(*session), GFP_ATOMIC);
+-			if (!session)
++			if (!session) {
++				if (mt76_npu_device_active(&dev->mt76)) {
++					dev_err_ratelimited(dev->mt76.dev,
++							    "failed to queue RRO session %u deletion\n",
++							    le16_to_cpu(e->session_id));
++					mt7996_rro_queue_reset(dev);
++				}
+ 				break;
++			}
+ 
+ 			session->id = le16_to_cpu(e->session_id);
+ 
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -1036,6 +1036,9 @@
+ struct mt7996_dev *mt7996_mmio_probe(struct device *pdev,
+ 				     void __iomem *mem_base, u32 device_id);
+ void mt7996_rro_hw_init(struct mt7996_dev *dev);
++int mt7996_rro_init_tables(struct mt7996_dev *dev);
++void mt7996_rro_queue_reset(struct mt7996_dev *dev);
++void mt7996_rro_purge(struct mt7996_dev *dev);
+ void mt7996_wfsys_reset(struct mt7996_dev *dev);
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);

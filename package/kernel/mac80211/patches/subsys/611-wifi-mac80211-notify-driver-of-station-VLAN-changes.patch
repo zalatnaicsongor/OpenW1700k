@@ -1,0 +1,37 @@
+Subject: [PATCH] wifi: mac80211: notify the driver of station VLAN changes
+
+Changing a live AP station's VLAN interface does not go through station
+removal or reassociation. Notify drivers after mac80211 updates the
+assignment so packet offload can retire the old path.
+---
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -4670,6 +4670,8 @@
+  *	This callback may sleep.
+  * @sta_set_4addr: Called to notify the driver when a station starts/stops using
+  *	4-address mode
++ * @sta_vlan_changed: Invalidate forwarding state after a station changes its
++ *	AP VLAN interface. This callback may sleep.
+  * @set_sar_specs: Update the SAR (TX power) settings.
+  * @sta_set_decap_offload: Called to notify the driver when a station is allowed
+  *	to use rx decapsulation offload
+@@ -5082,6 +5084,8 @@
+ 				   struct ieee80211_vif *vif);
+ 	void (*sta_set_4addr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta, bool enabled);
++	void (*sta_vlan_changed)(struct ieee80211_hw *hw,
++				 struct ieee80211_sta *sta);
+ 	int (*set_sar_specs)(struct ieee80211_hw *hw,
+ 			     const struct cfg80211_sar_specs *sar);
+ 	void (*sta_set_decap_offload)(struct ieee80211_hw *hw,
+--- a/net/mac80211/cfg.c
++++ b/net/mac80211/cfg.c
+@@ -2862,6 +2862,8 @@
+ 		sta->sdata = vlansdata;
+ 		ieee80211_check_fast_rx(sta);
+ 		ieee80211_check_fast_xmit(sta);
++		if (sta->uploaded && local->ops->sta_vlan_changed)
++			local->ops->sta_vlan_changed(&local->hw, &sta->sta);
+ 
+ 		if (test_sta_flag(sta, WLAN_STA_AUTHORIZED)) {
+ 			ieee80211_vif_inc_num_mcast(sta->sdata);

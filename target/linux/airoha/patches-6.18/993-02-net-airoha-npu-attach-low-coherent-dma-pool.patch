@@ -1,0 +1,84 @@
+Subject: [PATCH] net: airoha: npu: attach a low coherent DMA pool
+
+The EN7581 NPU only addresses the first 1 GiB of DRAM. The existing
+coherent mailbox allocations and mt76 ring allocations can otherwise
+land outside that window on a W1700K with 2 GiB.
+
+Backport the optional named coherent pool to the local driver. Check
+that the pool fits the NPU window before attaching it and register its
+release before allocating the mailboxes. The coherent pool controls
+these allocations independently of the streaming DMA configuration.
+
+Link: https://lists.openwall.net/netdev/2026/12/07/424
+---
+--- a/drivers/net/ethernet/airoha/airoha_npu.c
++++ b/drivers/net/ethernet/airoha/airoha_npu.c
+@@ -30,6 +30,9 @@
+  * is 16 bytes (INODE_TXRX_REG_ADDR). Keep headroom for future commands.
+  */
+ #define AIROHA_NPU_MBOX_SIZE			256
++
++#define EN7581_NPU_DMA_START			0x80000000ULL
++#define EN7581_NPU_DMA_END			0xc0000000ULL
+ 
+ #define REG_NPU_LOCAL_SRAM		0x0
+ 
+@@ -743,6 +746,47 @@
+ 	.disable_locking	= true,
+ };
+ 
++static void airoha_npu_release_dma_pool(void *data)
++{
++	of_reserved_mem_device_release(data);
++}
++
++static int airoha_npu_attach_dma_pool(struct device *dev)
++{
++	struct device_node *np = dev->of_node;
++	struct device_node *target;
++	struct resource pool;
++	int index, err;
++	bool coherent;
++
++	index = of_property_match_string(np, "memory-region-names", "dma");
++	if (index < 0)
++		return 0;
++
++	err = of_reserved_mem_region_to_resource(np, index, &pool);
++	if (err)
++		return dev_err_probe(dev, err, "cannot find NPU DMA pool\n");
++
++	if (pool.start < EN7581_NPU_DMA_START ||
++	    pool.end >= EN7581_NPU_DMA_END)
++		return dev_err_probe(dev, -EINVAL, "NPU DMA pool outside DRAM window: %pr\n",
++				     &pool);
++
++	target = of_parse_phandle(np, "memory-region", index);
++	coherent = of_device_is_compatible(target, "shared-dma-pool") &&
++		   of_property_read_bool(target, "no-map");
++	of_node_put(target);
++	if (!coherent)
++		return dev_err_probe(dev, -EINVAL,
++				     "NPU DMA pool must be a no-map shared-dma-pool\n");
++
++	err = of_reserved_mem_device_init_by_idx(dev, np, index);
++	if (err)
++		return dev_err_probe(dev, err, "cannot attach NPU DMA pool\n");
++
++	return devm_add_action_or_reset(dev, airoha_npu_release_dma_pool, dev);
++}
++
+ static int airoha_npu_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -826,6 +870,10 @@
+ 	if (err)
+ 		return err;
+ 
++	err = airoha_npu_attach_dma_pool(dev);
++	if (err)
++		return err;
++
+ 	for (i = 0; i < ARRAY_SIZE(npu->cores); i++) {
+ 		struct airoha_npu_core *core = &npu->cores[i];
+ 
