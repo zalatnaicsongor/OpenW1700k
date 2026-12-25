@@ -1,0 +1,67 @@
+--- a/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
++++ b/drivers/net/ethernet/airoha/airoha_ppe_ap_bind.h
+@@ -26,6 +26,35 @@
+ 	       key->smac_lo == get_unaligned_be16(eh->h_source + 4);
+ }
+ 
++/* For direct external AN7581 GDM4 (W1700K LAN2), the MAC and HSK
++ * are not sufficient to attest the Linux ingress. The stock hsgmii_lan
++ * driver and the SoC RX decoder both identify external Ethernet by
++ * the five-bit QDMA SPORT 0x18. This is not the four-bit HSK UNI ID.
++ * Do not infer the physical source from the netdev alias alone: SPORT
++ * 0x4 also maps to device 0 of GDM4. Leave other SoCs and legacy paths
++ * unchanged. A scattered skb got its netdev from the first descriptor,
++ * whereas the hint carries the final descriptor's SPORT; neither that
++ * nor an LRO aggregate provides the single-frame witness we require.
++ */
++static bool airoha_ap_gdm4_hint_ok(struct airoha_ppe *ppe,
++				   const struct sk_buff *skb, u32 ingress,
++				   const u8 *peer, int sport)
++{
++	struct airoha_gdm_dev *dev;
++
++	if (peer || !airoha_is_7581(ppe->eth) ||
++	    ingress != skb->dev->ifindex || netdev_uses_dsa(skb->dev))
++		return true;
++
++	dev = netdev_priv(skb->dev);
++	if (!airoha_is_valid_gdm_dev(ppe->eth, dev) ||
++	    dev->port->id != AIROHA_GDM4_IDX || dev->port->devs[0] != dev)
++		return true;
++
++	return sport == HSGMII_LAN_7581_ETH_SRCPORT &&
++	       !skb_is_nonlinear(skb) && !skb_is_gso(skb);
++}
++
+ static bool airoha_ap_path_current(struct airoha_ppe *ppe,
+ 				   struct airoha_flow_table_entry *e)
+ {
+@@ -43,7 +72,7 @@
+ 
+ static void airoha_ap_bind(struct airoha_ppe *ppe, struct sk_buff *skb,
+ 			   const struct airoha_foe_entry *hw, u32 hash,
+-			   const u8 *peer)
++			   const u8 *peer, int sport)
+ {
+ 	struct airoha_flow_table_entry *e;
+ 	struct airoha_foe_entry entry;
+@@ -70,6 +99,8 @@
+ 		return;
+ 	}
+ 	ingress = airoha_ppe_foe_ingress(skb);
++	if (!airoha_ap_gdm4_hint_ok(ppe, skb, ingress, peer, sport))
++		return;
+ 	rcu_read_lock();
+ 	hlist_for_each_entry(e, &ppe->ap_rules, list) {
+ 		if (e->ap_proto != eh->h_proto || ingress != e->ingress_dev_idx ||
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1158,7 +1158,7 @@
+ 	if (FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, hwe->ib1) ==
+ 	    PPE_PKT_TYPE_BRIDGE) {
+ 		if (ppe->ap_ifindex)
+-			airoha_ap_bind(ppe, skb, hwe, hash, peer);
++			airoha_ap_bind(ppe, skb, hwe, hash, peer, sport);
+ 		goto unlock;
+ 	}
+ 	if (ppe->ap_ifindex) {
