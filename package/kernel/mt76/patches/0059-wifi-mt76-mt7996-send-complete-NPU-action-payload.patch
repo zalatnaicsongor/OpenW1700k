@@ -1,0 +1,67 @@
+--- a/mt7996/npu.c
++++ b/mt7996/npu.c
+@@ -493,6 +493,26 @@
+ 	return err;
+ }
+ 
++/* The EN7581 MT7996 SET24 handler reads all four payload words even
++ * for its argument-less init/stop selectors. Publish a complete zeroed
++ * action payload for this profile instead of leaving a stale mailbox tail.
++ * Other firmware variants retain the existing action message size.
++ */
++static int mt7996_npu_inode_action(struct mt7996_dev *dev,
++				   struct airoha_npu *npu, int ifindex)
++{
++	u32 payload[4] = {};
++
++	if (!mt76_npu_uses_en7581_mt7996_fw(&dev->mt76, npu))
++		return mt76_npu_send_msg(npu, ifindex,
++					 WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
++					 0, GFP_KERNEL);
++
++	return airoha_npu_wlan_send_msg(npu, ifindex,
++				       WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
++				       payload, sizeof(payload), GFP_KERNEL);
++}
++
+ static int mt7996_npu_tx_done_init(struct mt7996_dev *dev,
+ 				   struct airoha_npu *npu)
+ {
+@@ -507,15 +527,13 @@
+ 		return err;
+ 	}
+ 
+-	err = mt76_npu_send_msg(npu, 2, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+-				0, GFP_KERNEL);
++	err = mt7996_npu_inode_action(dev, npu, 2);
+ 	if (err) {
+ 		dev_warn(dev->mt76.dev, "failed setting NPU wlan txrx addr2\n");
+ 		return err;
+ 	}
+ 
+-	err = mt76_npu_send_msg(npu, 7, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+-				0, GFP_KERNEL);
++	err = mt7996_npu_inode_action(dev, npu, 7);
+ 	if (err)
+ 		dev_warn(dev->mt76.dev, "failed setting NPU wlan txrx addr7\n");
+ 
+@@ -630,8 +648,7 @@
+ 	if (!npu || !dev->mt76.npu_dma_busy)
+ 		return 0;
+ 
+-	err = mt76_npu_send_msg(npu, 4, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+-				0, GFP_KERNEL);
++	err = mt7996_npu_inode_action(dev, npu, 4);
+ 	if (err)
+ 		return err;
+ 
+@@ -646,8 +663,7 @@
+ 	if (i == 10)
+ 		return -ETIMEDOUT;
+ 
+-	err = mt76_npu_send_msg(npu, 6, WLAN_FUNC_SET_WAIT_INODE_TXRX_REG_ADDR,
+-				0, GFP_KERNEL);
++	err = mt7996_npu_inode_action(dev, npu, 6);
+ 	if (!err)
+ 		dev->mt76.npu_dma_busy = false;
+ 
