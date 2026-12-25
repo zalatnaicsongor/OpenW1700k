@@ -1,0 +1,63 @@
+Subject: [PATCH] wifi: mt76: mt7996: report NPU probe failure and fallback
+
+Don't silently configure a different ring layout when a declared NPU
+supplier or the secondary PCI function is unavailable. Log why the
+radio proceeds without NPU offload, preserving the existing software
+(or platform WED) fallback instead of converting live rings later.
+
+Only attempt NPU initialization on devices declaring it, and prevent
+simultaneous NPU and WED ownership if both facilities are compiled in.
+
+--- a/mt7996/pci.c
++++ b/mt7996/pci.c
+@@ -147,18 +147,27 @@
+ 	/* The MT7996 NPU uses rings on both functions. Keep the second
+ 	 * function bound while its BAR is used for queue MMIO.
+ 	 */
+-	if (IS_ENABLED(CONFIG_MT76_NPU) && is_mt7996(mdev) &&
+-	    device_property_present(&pdev->dev, "airoha,npu")) {
+-		if (hif2 && device_link_add(&pdev->dev, dev->hif2_dev,
+-					    DL_FLAG_AUTOREMOVE_CONSUMER))
+-			mdev->mmio.regs_hif2 = hif2->regs;
+-		else
+-			dev_warn(&pdev->dev, "NPU offload requires the second PCI function\n");
+-	}
++	if (device_property_present(&pdev->dev, "airoha,npu")) {
++		if (!IS_ENABLED(CONFIG_MT76_NPU)) {
++			dev_warn(&pdev->dev,
++				 "NPU offload not compiled in; using radio DMA path\n");
++		} else if (is_mt7996(mdev) &&
++			   (!hif2 || !device_link_add(&pdev->dev, dev->hif2_dev,
++						     DL_FLAG_AUTOREMOVE_CONSUMER))) {
++			dev_warn(&pdev->dev,
++				 "NPU offload requires the second PCI function; using radio DMA path\n");
++		} else {
++			if (is_mt7996(mdev))
++				mdev->mmio.regs_hif2 = hif2->regs;
+ 
+-	if (!is_mt7996(mdev) || mdev->mmio.regs_hif2)
+-		mt76_npu_init(mdev, pci_resource_start(pdev, 0),
+-			      pci_domain_nr(pdev->bus) ? 3 : 2);
++			ret = mt76_npu_init(mdev, pci_resource_start(pdev, 0),
++					    pci_domain_nr(pdev->bus) ? 3 : 2);
++			if (ret)
++				dev_warn(&pdev->dev,
++					 "NPU init failed: %d; using radio DMA path\n",
++					 ret);
++		}
++	}
+ 
+ 	ret = mt7996_mmio_wed_init(dev, pdev, false, &irq);
+ 	if (ret < 0)
+--- a/mt7996/mmio.c
++++ b/mt7996/mmio.c
+@@ -505,7 +505,8 @@
+ 	struct pci_dev *pci_dev = pdev_ptr;
+ 	u32 hif1_ofs;
+ 
+-	if (!wed_enable)
++	/* NPU and WED cannot both own the same WLAN DMA rings. */
++	if (!wed_enable || mt76_npu_device_active(&dev->mt76))
+ 		return 0;
+ 
+ 	hif1_ofs = dev->hif2 ? MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) : 0;
