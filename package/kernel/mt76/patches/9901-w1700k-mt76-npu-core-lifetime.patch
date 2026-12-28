@@ -1,0 +1,1368 @@
+--- a/airoha_offload.h
++++ b/airoha_offload.h
+@@ -6,6 +6,7 @@
+ #ifndef AIROHA_OFFLOAD_H
+ #define AIROHA_OFFLOAD_H
+ 
++#include <linux/build_bug.h>
+ #include <linux/skbuff.h>
+ #include <linux/spinlock.h>
+ #include <linux/workqueue.h>
+@@ -76,11 +77,14 @@
+ #define NPU_RX_DMA_DESC_CUR_LEN_MASK	GENMASK(14, 1)
+ #define NPU_RX_DMA_DESC_DONE_MASK	BIT(0)
+ /* INFO */
+-#define NPU_RX_DMA_PKT_COUNT_MASK	GENMASK(31, 28)
++/* Firmware pkt_idx encodes the segment count above the three-bit ordinal. */
++#define NPU_RX_DMA_PKT_COUNT_MASK	GENMASK(31, 29)
+ #define NPU_RX_DMA_PKT_ID_MASK		GENMASK(28, 26)
+ #define NPU_RX_DMA_SRC_PORT_MASK	GENMASK(25, 21)
+ #define NPU_RX_DMA_CRSN_MASK		GENMASK(20, 16)
+ #define NPU_RX_DMA_FOE_ID_MASK		GENMASK(15, 0)
++
++static_assert(!(NPU_RX_DMA_PKT_COUNT_MASK & NPU_RX_DMA_PKT_ID_MASK));
+ /* DATA */
+ #define NPU_RX_DMA_SID_MASK		GENMASK(31, 16)
+ #define NPU_RX_DMA_FRAG_TYPE_MASK	GENMASK(15, 14)
+--- a/dma.c
++++ b/dma.c
+@@ -12,26 +12,14 @@
+ mt76_alloc_txwi(struct mt76_dev *dev)
+ {
+ 	struct mt76_txwi_cache *t;
+-	dma_addr_t addr;
++	int size = dev->drv->txwi_size;
+ 	u8 *txwi;
+-	int size;
+-
+-	size = L1_CACHE_ALIGN(dev->drv->txwi_size + sizeof(*t));
+-	txwi = kzalloc(size, GFP_ATOMIC);
++
++	txwi = kzalloc(L1_CACHE_ALIGN(size + sizeof(*t)), GFP_ATOMIC);
+ 	if (!txwi)
+ 		return NULL;
+ 
+-	addr = dma_map_single(dev->dma_dev, txwi, dev->drv->txwi_size,
+-			      DMA_TO_DEVICE);
+-	if (unlikely(dma_mapping_error(dev->dma_dev, addr))) {
+-		kfree(txwi);
+-		return NULL;
+-	}
+-
+-	t = (struct mt76_txwi_cache *)(txwi + dev->drv->txwi_size);
+-	t->dma_addr = addr;
+-
+-	return t;
++	return (struct mt76_txwi_cache *)(txwi + size);
+ }
+ 
+ static struct mt76_txwi_cache *
+@@ -80,14 +68,38 @@
+ }
+ 
+ static struct mt76_txwi_cache *
+-mt76_get_txwi(struct mt76_dev *dev)
++mt76_get_txwi(struct mt76_dev *dev, bool inline_txwi)
+ {
+ 	struct mt76_txwi_cache *t = __mt76_get_txwi(dev);
+-
+-	if (t)
+-		return t;
+-
+-	return mt76_alloc_txwi(dev);
++	int size = dev->drv->txwi_size;
++	void *txwi;
++
++	if (!t) {
++		t = mt76_alloc_txwi(dev);
++		if (!t)
++			return NULL;
++	}
++
++	/* The Airoha ring carries the TXWI inline. The source copy stays
++	 * host-owned through TXFREE; only the separately mapped payload
++	 * and the coherent ring are read by hardware. Do not mix the
++	 * inline and pointer descriptor contracts when recycling a TXWI.
++	 */
++	txwi = mt76_get_txwi_ptr(dev, t);
++	if (inline_txwi && t->txwi_mapped) {
++		dma_unmap_single(dev->dma_dev, t->dma_addr, size, DMA_TO_DEVICE);
++		t->txwi_mapped = false;
++		t->dma_addr = 0;
++	} else if (!inline_txwi && !t->txwi_mapped) {
++		t->dma_addr = dma_map_single(dev->dma_dev, txwi, size, DMA_TO_DEVICE);
++		if (dma_mapping_error(dev->dma_dev, t->dma_addr)) {
++			kfree(txwi);
++			return NULL;
++		}
++		t->txwi_mapped = true;
++	}
++
++	return t;
+ }
+ 
+ struct mt76_txwi_cache *
+@@ -133,8 +145,9 @@
+ 
+ 	local_bh_disable();
+ 	while ((t = __mt76_get_txwi(dev)) != NULL) {
+-		dma_unmap_single(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
+-				 DMA_TO_DEVICE);
++		if (t->txwi_mapped)
++			dma_unmap_single(dev->dma_dev, t->dma_addr,
++					 dev->drv->txwi_size, DMA_TO_DEVICE);
+ 		kfree(mt76_get_txwi_ptr(dev, t));
+ 	}
+ 	local_bh_enable();
+@@ -679,6 +692,8 @@
+ 		.skb = skb,
+ 	};
+ 	struct mt76_dev *dev = phy->dev;
++	bool npu = mt76_npu_device_active(dev);
++	bool inline_txwi = npu && is_mt7996(dev) && mt76_queue_is_npu_tx(q);
+ 	struct ieee80211_hw *hw;
+ 	int len, n = 0, ret = -ENOMEM;
+ 	struct mt76_txwi_cache *t;
+@@ -690,10 +705,10 @@
+ 		goto free_skb;
+ 
+ 	/* TODO: Take into account unlinear skbs */
+-	if (mt76_npu_device_active(dev) && skb_linearize(skb))
++	if (npu && skb_linearize(skb))
+ 		goto free_skb;
+ 
+-	t = mt76_get_txwi(dev);
++	t = mt76_get_txwi(dev, inline_txwi);
+ 	if (!t)
+ 		goto free_skb;
+ 
+@@ -705,8 +720,7 @@
+ 	if (dev->drv->drv_flags & MT_DRV_TX_ALIGNED4_SKBS)
+ 		mt76_insert_hdr_pad(skb);
+ 
+-	if (mt76_npu_device_active(dev) &&
+-	    skb->len > FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK)) {
++	if (npu && skb->len > FIELD_MAX(NPU_TX_DMA_DESC_LEN_MASK)) {
+ 		ret = -EMSGSIZE;
+ 		goto free;
+ 	}
+@@ -740,15 +754,17 @@
+ 		goto unmap;
+ 	}
+ 
+-	dma_sync_single_for_cpu(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
+-				DMA_TO_DEVICE);
++	if (t->txwi_mapped)
++		dma_sync_single_for_cpu(dev->dma_dev, t->dma_addr,
++					dev->drv->txwi_size, DMA_TO_DEVICE);
+ 	ret = dev->drv->tx_prepare_skb(dev, txwi, qid, wcid, sta, &tx_info);
+-	dma_sync_single_for_device(dev->dma_dev, t->dma_addr, dev->drv->txwi_size,
+-				   DMA_TO_DEVICE);
++	if (t->txwi_mapped)
++		dma_sync_single_for_device(dev->dma_dev, t->dma_addr,
++					   dev->drv->txwi_size, DMA_TO_DEVICE);
+ 	if (ret < 0)
+ 		goto unmap;
+ 
+-	if (mt76_npu_device_active(dev))
++	if (npu)
+ 		return mt76_npu_dma_add_buf(phy, q, skb, &tx_info.buf[1], txwi);
+ 
+ 	return mt76_dma_add_buf(dev, q, tx_info.buf, tx_info.nbuf,
+@@ -840,12 +856,14 @@
+ 		     int idx, int n_desc, int bufsize,
+ 		     u32 ring_base)
+ {
++	void __iomem *regs = q->flags & MT_QFLAG_HIF2 ? dev->mmio.regs_hif2 :
++			     dev->mmio.regs;
+ 	int ret, size;
+ 
+ 	spin_lock_init(&q->lock);
+ 	spin_lock_init(&q->cleanup_lock);
+ 
+-	q->regs = dev->mmio.regs + ring_base + idx * MT_RING_SIZE;
++	q->regs = regs + ring_base + idx * MT_RING_SIZE;
+ 	q->ndesc = n_desc;
+ 	q->buf_size = bufsize;
+ 	q->hw_idx = idx;
+@@ -860,10 +878,19 @@
+ 	else
+ 		size = sizeof(struct mt76_desc);
+ 
+-	q->desc = dmam_alloc_coherent(dev->dma_dev, q->ndesc * size,
+-				      &q->desc_dma, GFP_KERNEL);
++	q->desc = mt76_dma_alloc_coherent(dev, q->ndesc * size, &q->desc_dma);
+ 	if (!q->desc)
+ 		return -ENOMEM;
++
++	if (mt76_queue_is_npu_rx(q)) {
++		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++		int i;
++
++		/* Keep empty descriptors unavailable until refill posts them. */
++		for (i = 0; i < q->ndesc; i++)
++			desc[i].ctrl = NPU_RX_DMA_DESC_DONE_MASK;
++		dma_wmb();
++	}
+ 
+ 	mt76_dma_queue_magic_cnt_init(dev, q);
+ 	size = q->ndesc * sizeof(*q->entry);
+@@ -1197,33 +1224,42 @@
+ 
+ void mt76_dma_cleanup(struct mt76_dev *dev)
+ {
++	bool quarantine = mt76_npu_dma_quarantined(dev);
+ 	int i;
+ 
+ 	mt76_worker_disable(&dev->tx_worker);
+ 	napi_disable(&dev->tx_napi);
+ 	netif_napi_del(&dev->tx_napi);
+ 
+-	for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
+-		struct mt76_phy *phy = dev->phys[i];
+-		int j;
+-
+-		if (!phy)
+-			continue;
+-
+-		for (j = 0; j < ARRAY_SIZE(phy->q_tx); j++)
+-			mt76_dma_tx_cleanup(dev, phy->q_tx[j], true);
+-	}
+-
+-	for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
+-		mt76_dma_tx_cleanup(dev, dev->q_mcu[i], true);
++	if (!quarantine) {
++		for (i = 0; i < ARRAY_SIZE(dev->phys); i++) {
++			struct mt76_phy *phy = dev->phys[i];
++			int j;
++
++			if (!phy)
++				continue;
++
++			for (j = 0; j < ARRAY_SIZE(phy->q_tx); j++)
++				mt76_dma_tx_cleanup(dev, phy->q_tx[j], true);
++		}
++
++		for (i = 0; i < ARRAY_SIZE(dev->q_mcu); i++)
++			mt76_dma_tx_cleanup(dev, dev->q_mcu[i], true);
++	}
+ 
+ 	mt76_for_each_q_rx(dev, i) {
+ 		struct mt76_queue *q = &dev->q_rx[i];
+ 
++		if (mt76_queue_is_npu_rx(q))
++			mt76_npu_rx_queue_free_irq(dev, q);
++		if (quarantine && q->page_pool)
++			page_pool_disable_direct_recycling(q->page_pool);
+ 		if (dev->napi[i].dev)
+ 			netif_napi_del(&dev->napi[i]);
++		if (quarantine)
++			continue;
++
+ 		mt76_dma_rx_cleanup(dev, q);
+-
+ 		page_pool_destroy(q->page_pool);
+ 	}
+ 
+@@ -1233,8 +1269,13 @@
+ 	if (mtk_wed_device_active(&dev->mmio.wed_hif2))
+ 		mtk_wed_device_detach(&dev->mmio.wed_hif2);
+ 
+-	mt76_free_pending_txwi(dev);
+-	mt76_free_pending_rxwi(dev);
++	/* Destroying a page pool unmaps even in-flight pages in 6.18.
++	 * Retain those pools and token payloads if hardware may still DMA.
++	 */
++	if (!quarantine) {
++		mt76_free_pending_txwi(dev);
++		mt76_free_pending_rxwi(dev);
++	}
+ 	free_netdev(dev->napi_dev);
+ 	free_netdev(dev->tx_napi_dev);
+ }
+--- a/dma.h
++++ b/dma.h
+@@ -65,7 +65,7 @@
+ 		*val = 0;
+ 		rcu_read_lock();
+ 		npu = rcu_dereference(q->dev->mmio.npu);
+-		if (npu)
++		if (npu && airoha_npu_is_online(npu))
+ 			regmap_read(npu->regmap, q->wed_regs + offset, val);
+ 		rcu_read_unlock();
+ 
+@@ -92,7 +92,7 @@
+ 
+ 		rcu_read_lock();
+ 		npu = rcu_dereference(q->dev->mmio.npu);
+-		if (npu)
++		if (npu && airoha_npu_is_online(npu))
+ 			regmap_write(npu->regmap, q->wed_regs + offset, val);
+ 		rcu_read_unlock();
+ 
+--- a/mt76.h
++++ b/mt76.h
+@@ -7,6 +7,7 @@
+ #define __MT76_H
+ 
+ #include <linux/kernel.h>
++#include <linux/dma-mapping.h>
+ #include <linux/io.h>
+ #include <linux/spinlock.h>
+ #include <linux/skbuff.h>
+@@ -45,6 +46,7 @@
+ #define MT_QFLAG_WED_RRO_EN	BIT(7)
+ #define MT_QFLAG_EMI_EN		BIT(8)
+ #define MT_QFLAG_NPU		BIT(9)
++#define MT_QFLAG_HIF2		BIT(10)
+ 
+ #define __MT_WED_Q(_type, _n)	(MT_QFLAG_WED | \
+ 				 FIELD_PREP(MT_QFLAG_WED_TYPE, _type) | \
+@@ -258,7 +260,6 @@
+ 	int ndesc;
+ 	int queued;
+ 	int buf_size;
+-	int pending;
+ 	bool stopped;
+ 	bool blocked;
+ 
+@@ -275,6 +276,16 @@
+ 	dma_addr_t desc_dma;
+ 	struct sk_buff *rx_head;
+ 	struct page_pool *page_pool;
++#ifdef CONFIG_MT76_NPU
++	int npu_irq;
++	struct timer_list rx_retry;
++	unsigned long rx_retry_delay;
++	unsigned long rx_chain_deadline;
++	u32 rx_refill_failures;
++	u32 rx_skb_failures;
++	/* Immutable after RX queue initialization; zero means DMA capacity. */
++	u16 npu_rx_copy_limit;
++#endif
+ };
+ 
+ /* cmd flag of a command that changes no firmware state; the core strips it
+@@ -504,6 +515,11 @@
+ 
+ 	u8 qid;
+ 	u8 phy_idx;
++	u16 token_wcid;
++	u8 token_state;
++	bool token_mc_aql;
++	bool txwi_mapped; /* TX cache only; DMA address zero can be valid. */
++	unsigned long token_time;
+ };
+ 
+ struct mt76_rx_tid {
+@@ -790,6 +806,7 @@
+ 
+ struct mt76_mmio {
+ 	void __iomem *regs;
++	void __iomem *regs_hif2;
+ 	spinlock_t irq_lock;
+ 	u32 irqmask;
+ 
+@@ -1066,6 +1083,13 @@
+ 	int (*init_wiphy)(struct mt76_dev *dev);
+ 	struct device *dev;
+ 	struct device *dma_dev;
++#ifdef CONFIG_MT76_NPU
++	struct list_head npu_dma_buffers;
++	bool npu_dma_busy;
++	bool npu_paused;
++	bool npu_reinit;
++	u32 npu_generation;
++#endif
+ 
+ 	struct mt76_mcu mcu;
+ 
+@@ -1880,12 +1904,19 @@
+ int mt76_testmode_alloc_skb(struct mt76_phy *phy, u32 len);
+ 
+ #ifdef CONFIG_MT76_NPU
++void *mt76_npu_alloc_coherent(struct mt76_dev *dev, size_t size,
++			      dma_addr_t *dma_addr);
+ void mt76_npu_check_ppe(struct mt76_dev *dev, struct sk_buff *skb,
+-			u32 info);
++			u32 info, struct net_device *in);
++void mt76_npu_ppe_invalidate(struct mt76_dev *dev, const u8 *addr, int wcid);
++void mt76_npu_ppe_invalidate_forwarding(struct mt76_dev *dev, const u8 *addr);
+ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+ 			 struct sk_buff *skb, struct mt76_queue_buf *buf,
+ 			 void *txwi_ptr);
++bool mt76_npu_uses_en7581_mt7996_fw(struct mt76_dev *dev,
++					  struct airoha_npu *npu);
+ int mt76_npu_rx_queue_init(struct mt76_dev *dev, struct mt76_queue *q);
++void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev, struct mt76_queue *q);
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_disable_irqs(struct mt76_dev *dev);
+@@ -1901,7 +1932,18 @@
+ 			    u32 o_status_addr, u32 o_count_addr);
+ #else
+ static inline void mt76_npu_check_ppe(struct mt76_dev *dev,
+-				      struct sk_buff *skb, u32 info)
++				      struct sk_buff *skb, u32 info,
++				      struct net_device *in)
++{
++}
++
++static inline void mt76_npu_ppe_invalidate(struct mt76_dev *dev,
++					   const u8 *addr, int wcid)
++{
++}
++
++static inline void
++mt76_npu_ppe_invalidate_forwarding(struct mt76_dev *dev, const u8 *addr)
+ {
+ }
+ 
+@@ -1925,6 +1967,11 @@
+ {
+ }
+ 
++static inline void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev,
++					    struct mt76_queue *q)
++{
++}
++
+ static inline void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ {
+ }
+@@ -1966,9 +2013,47 @@
+ }
+ #endif /* CONFIG_MT76_NPU */
+ 
++/* True until both the NPU and its radio DMA users have been stopped.
++ * On terminal teardown failure this deliberately retains DMA ownership.
++ */
++static inline bool mt76_npu_dma_quarantined(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	return READ_ONCE(dev->npu_dma_busy);
++#else
++	return false;
++#endif
++}
++
++static inline void mt76_npu_quarantine_dma(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	WRITE_ONCE(dev->npu_dma_busy, true);
++#endif
++}
++
++static inline bool mt76_npu_paused(struct mt76_dev *dev)
++{
++#ifdef CONFIG_MT76_NPU
++	return READ_ONCE(dev->npu_paused);
++#else
++	return false;
++#endif
++}
++
+ static inline bool mt76_npu_device_active(struct mt76_dev *dev)
+ {
+ 	return mt76_is_mmio(dev) && !!rcu_access_pointer(dev->mmio.npu);
++}
++
++static inline void *mt76_dma_alloc_coherent(struct mt76_dev *dev, size_t size,
++					    dma_addr_t *dma_addr)
++{
++#ifdef CONFIG_MT76_NPU
++	if (mt76_npu_device_active(dev))
++		return mt76_npu_alloc_coherent(dev, size, dma_addr);
++#endif
++	return dmam_alloc_coherent(dev->dma_dev, size, dma_addr, GFP_KERNEL);
+ }
+ 
+ static inline bool mt76_ppe_device_active(struct mt76_dev *dev)
+@@ -2280,8 +2365,6 @@
+ 
+ struct mt76_txwi_cache *
+ mt76_token_release(struct mt76_dev *dev, int token, bool *wake);
+-bool mt76_tx_token_reclaim(struct mt76_dev *dev, struct list_head *list,
+-			   unsigned long timeout);
+ int mt76_token_consume(struct mt76_dev *dev, struct mt76_txwi_cache **ptxwi);
+ void __mt76_set_tx_blocked(struct mt76_dev *dev, bool blocked);
+ struct mt76_txwi_cache *mt76_rx_token_release(struct mt76_dev *dev, int token);
+--- a/npu.c
++++ b/npu.c
+@@ -5,6 +5,7 @@
+  */
+ #include <linux/jhash.h>
+ #include <linux/kernel.h>
++#include <linux/of.h>
+ #include <net/flow_offload.h>
+ #include <net/pkt_cls.h>
+ 
+@@ -15,14 +16,82 @@
+ #define MT76_NPU_RX_BUF_SIZE	(1800 + \
+ 				 SKB_DATA_ALIGN(sizeof(struct skb_shared_info)))
+ 
++/* The pinned EN7581 MT7996 firmware can advertise a segment longer
++ * than its completed 0x700-byte host DMA copy. Do not expose that tail.
++ * Other firmware variants retain the existing DMA-capacity check.
++ */
++#define MT76_NPU_EN7581_MT7996_RX_COPY_LIMIT	1792
++
++/* Match the explicit EN7581 MT7996 image pair selected by the DT.
++ * Keep control-ring and host RX ABI checks scoped to the same profile.
++ */
++bool mt76_npu_uses_en7581_mt7996_fw(struct mt76_dev *dev,
++					  struct airoha_npu *npu)
++{
++	return is_mt7996(dev) &&
++	       of_property_match_string(npu->dev->of_node, "firmware-name",
++					"airoha/en7581_MT7996_npu_rv32.bin") == 0 &&
++	       of_property_match_string(npu->dev->of_node, "firmware-name",
++					"airoha/en7581_MT7996_npu_data.bin") == 1;
++}
++EXPORT_SYMBOL_GPL(mt76_npu_uses_en7581_mt7996_fw);
++
++struct mt76_npu_dma_buffer {
++	struct list_head list;
++	void *cpu_addr;
++	dma_addr_t dma_addr;
++	size_t size;
++};
++
++void *mt76_npu_alloc_coherent(struct mt76_dev *dev, size_t size,
++			      dma_addr_t *dma_addr)
++{
++	struct mt76_npu_dma_buffer *buf;
++
++	buf = devm_kmalloc(dev->dev, sizeof(*buf), GFP_KERNEL);
++	if (!buf)
++		return NULL;
++
++	buf->cpu_addr = dma_alloc_coherent(dev->dma_dev, size, dma_addr,
++					    GFP_KERNEL);
++	if (!buf->cpu_addr) {
++		devm_kfree(dev->dev, buf);
++		return NULL;
++	}
++
++	buf->dma_addr = *dma_addr;
++	buf->size = size;
++	list_add_tail(&buf->list, &dev->npu_dma_buffers);
++
++	return buf->cpu_addr;
++}
++EXPORT_SYMBOL_GPL(mt76_npu_alloc_coherent);
++
++static void mt76_npu_free_coherent(struct mt76_dev *dev)
++{
++	struct mt76_npu_dma_buffer *buf, *tmp;
++
++	/* Leave buffers pinned on the supplier if the NPU did not stop. */
++	if (dev->npu_dma_busy)
++		return;
++
++	list_for_each_entry_safe(buf, tmp, &dev->npu_dma_buffers, list) {
++		dma_free_coherent(dev->dma_dev, buf->size, buf->cpu_addr,
++				   buf->dma_addr);
++		list_del(&buf->list);
++		devm_kfree(dev->dev, buf);
++	}
++}
++
+ int mt76_npu_fill_rx_queue(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *ring = (void *)q->desc;
+ 	int nframes = 0;
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+ 	while (q->queued < q->ndesc - 1) {
+-		struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++		struct airoha_npu_rx_dma_desc *desc = &ring[q->head];
+ 		struct mt76_queue_entry *e = &q->entry[q->head];
+ 		struct page *page;
+ 		int offset;
+@@ -35,8 +104,13 @@
+ 		page = virt_to_head_page(e->buf);
+ 		e->dma_addr[0] = page_pool_get_dma_addr(page) + offset;
+ 
+-		memset(&desc[q->head], 0, sizeof(*desc));
+-		desc[q->head].addr = e->dma_addr[0];
++		desc->info = 0;
++		desc->data = 0;
++		desc->addr = e->dma_addr[0];
++		desc->rsv = 0;
++		/* The NPU can observe DONE before we write the ring index. */
++		dma_wmb();
++		WRITE_ONCE(desc->ctrl, 0);
+ 
+ 		q->head = (q->head + 1) % q->ndesc;
+ 		q->queued++;
+@@ -53,10 +127,13 @@
+ 
+ void mt76_npu_queue_cleanup(struct mt76_dev *dev, struct mt76_queue *q)
+ {
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++
+ 	spin_lock_bh(&q->lock);
+ 	while (q->queued > 0) {
+ 		struct mt76_queue_entry *e = &q->entry[q->tail];
+ 
++		WRITE_ONCE(desc[q->tail].ctrl, NPU_RX_DMA_DESC_DONE_MASK);
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+ 					e->dma_len[0],
+ 					page_pool_get_dma_dir(q->page_pool));
+@@ -67,9 +144,65 @@
+ 	if (q->rx_head) {
+ 		dev_kfree_skb(q->rx_head);
+ 		q->rx_head = NULL;
+-		q->pending = 0;
+-	}
++	}
++	q->rx_chain_deadline = 0;
+ 	spin_unlock_bh(&q->lock);
++}
++
++#define MT76_NPU_RX_MAX_SEGS 7
++
++/* Validate the entire chain before handing any page to the stack. A
++ * normal frame has equal lengths. For scatter, EN7581 numbers segments
++ * from one and supplies the packet count in the first descriptor.
++ */
++static int mt76_npu_rx_check(struct mt76_queue *q, u16 *lens, u32 *info)
++{
++	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
++	int i, count = 1, total = 0, sum = 0, idx = q->tail;
++
++	for (i = 0; i < count; i++, idx = (idx + 1) % q->ndesc) {
++		u32 ctrl, meta;
++		int len, pkt_len;
++		bool last;
++
++		if (i >= q->queued)
++			return i ? -EAGAIN : -EBUSY;
++
++		ctrl = READ_ONCE(desc[idx].ctrl);
++		if (!(ctrl & NPU_RX_DMA_DESC_DONE_MASK))
++			return i ? -EAGAIN : -EBUSY;
++
++		dma_rmb();
++		meta = READ_ONCE(desc[idx].info);
++		len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
++		pkt_len = FIELD_GET(NPU_RX_DMA_DESC_LEN_MASK, ctrl);
++		if (!len || len > q->entry[idx].dma_len[0] ||
++		    (q->npu_rx_copy_limit && len > q->npu_rx_copy_limit))
++			return -EINVAL;
++
++		lens[i] = len;
++		if (!i) {
++			*info = meta;
++			if (len == pkt_len)
++				return 1;
++
++			total = pkt_len;
++			count = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, meta);
++			if (count < 2 || count > MT76_NPU_RX_MAX_SEGS ||
++			    count > MAX_SKB_FRAGS + 1)
++				return -EINVAL;
++		}
++
++		last = i == count - 1;
++		sum += len;
++		if (pkt_len != total ||
++		    FIELD_GET(NPU_RX_DMA_PKT_ID_MASK, meta) != i + 1 ||
++		    !!(ctrl & NPU_RX_DMA_DESC_LAST_MASK) != last ||
++		    (last ? sum != total : sum >= total))
++			return -EINVAL;
++	}
++
++	return count;
+ }
+ 
+ static int mt76_npu_rx_process_entry(struct napi_struct *napi)
+@@ -77,88 +210,116 @@
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
+ 	struct mt76_queue *q = &dev->q_rx[qid];
+-	struct airoha_npu_rx_dma_desc *desc = (void *)q->desc;
+-	int nframes, ret = 0;
+-	struct sk_buff *skb;
++	u16 lens[MT76_NPU_RX_MAX_SEGS];
++	struct sk_buff *skb = NULL;
++	int i, count, ret = 0;
+ 	u32 info = 0;
+ 
+ 	spin_lock_bh(&q->lock);
+ 
+-	nframes = q->pending;
+-	do {
++	count = mt76_npu_rx_check(q, lens, &info);
++	if (count == -EAGAIN) {
++		/* A short chain can finish without another interrupt. */
++		if (!q->rx_chain_deadline)
++			q->rx_chain_deadline = jiffies + msecs_to_jiffies(100);
++		if (time_before(jiffies, q->rx_chain_deadline)) {
++			ret = -EAGAIN;
++			goto out;
++		}
++		count = -EINVAL;
++	}
++	q->rx_chain_deadline = 0;
++	if (count == -EBUSY) {
++		ret = -EBUSY;
++		goto out;
++	}
++
++	for (i = 0; i < max(count, 1); i++) {
+ 		struct mt76_queue_entry *e = &q->entry[q->tail];
+-		u32 ctrl = READ_ONCE(desc[q->tail].ctrl);
+-		int len;
+-
+-		if (!q->queued) {
+-			q->pending = nframes;
+-			ret = -EBUSY;
+-			goto error_unlock;
+-		}
+-
+-		if (!FIELD_GET(NPU_RX_DMA_DESC_DONE_MASK, ctrl)) {
+-			q->pending = nframes;
+-			ret = -EBUSY;
+-			goto error_unlock;
+-		}
+-
+-		dma_rmb();
+-		len = FIELD_GET(NPU_RX_DMA_DESC_CUR_LEN_MASK, ctrl);
+-		info = desc[q->tail].info;
+-		if (nframes == q->pending && !nframes) {
+-			nframes = FIELD_GET(NPU_RX_DMA_PKT_COUNT_MASK, info);
+-			nframes = max_t(int, nframes, 1);
+-		}
+-
++
++		/* Only bytes mt76_npu_rx_check() validated can enter the skb.
++		 * Sync each completed fragment, not its unused DMA capacity.
++		 * When discarding an invalid descriptor its length is unknown.
++		 */
+ 		dma_sync_single_for_cpu(dev->dma_dev, e->dma_addr[0],
+-					e->dma_len[0],
++					count < 0 ? e->dma_len[0] : lens[i],
+ 					page_pool_get_dma_dir(q->page_pool));
+ 
+-		if (!q->rx_head) {
+-			q->rx_head = napi_build_skb(e->buf, q->buf_size);
+-			if (!q->rx_head) {
++		if (count < 0) {
++			/* Charge one drop to NAPI. The following descriptor
++			 * may already be the start of the next packet.
++			 */
++			mt76_put_page_pool_buf(e->buf, false);
++		} else if (!i) {
++			skb = napi_build_skb(e->buf, q->buf_size);
++			if (!skb) {
+ 				ret = -ENOMEM;
+-				goto error_unlock;
++				goto out;
+ 			}
+ 
+-			__skb_put(q->rx_head, len);
+-			skb_reset_mac_header(q->rx_head);
+-			skb_mark_for_recycle(q->rx_head);
++			__skb_put(skb, lens[i]);
++			skb_reset_mac_header(skb);
++			skb_mark_for_recycle(skb);
+ 		} else {
+-			struct skb_shared_info *shinfo = skb_shinfo(q->rx_head);
+ 			struct page *page = virt_to_head_page(e->buf);
+-			int nr_frags = shinfo->nr_frags;
+-
+-			if (nr_frags < ARRAY_SIZE(shinfo->frags))
+-				skb_add_rx_frag(q->rx_head, nr_frags, page,
+-						e->buf - page_address(page),
+-						len, q->buf_size);
++
++			skb_add_rx_frag(skb, i - 1, page,
++					e->buf - page_address(page),
++					lens[i], q->buf_size);
+ 		}
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
+-	} while (--nframes > 0);
+-
+-	skb = q->rx_head;
+-	q->rx_head = NULL;
+-	q->pending = 0;
+-
++	}
++
++out:
+ 	spin_unlock_bh(&q->lock);
+-
+-	dev->drv->rx_skb(dev, qid, skb, &info);
+-	mt76_rx_poll_complete(dev, qid, napi);
+-
+-	return 0;
+-
+-error_unlock:
+-	spin_unlock_bh(&q->lock);
++	if (skb) {
++		dev->drv->rx_skb(dev, qid, skb, &info);
++		mt76_rx_poll_complete(dev, qid, napi);
++	}
++
+ 	return ret;
+ }
+ 
++static void mt76_npu_ppe_invalidate_common(struct mt76_dev *dev,
++					    const u8 *addr, int wcid,
++					    bool forwarding_only)
++{
++	struct airoha_ppe_dev *ppe_dev;
++
++	lockdep_assert_held(&dev->mutex);
++
++	ppe_dev = rcu_dereference_protected(dev->mmio.ppe_dev,
++					    lockdep_is_held(&dev->mutex));
++	if (ppe_dev) {
++		/* Drain pre-change NAPI/forward-path readers, not hardware queues. */
++		synchronize_rcu();
++		if (forwarding_only)
++			airoha_ppe_dev_invalidate_wlan_forwarding(ppe_dev, addr);
++		else
++			airoha_ppe_dev_invalidate_wlan(ppe_dev, addr, wcid);
++	}
++}
++
++void mt76_npu_ppe_invalidate(struct mt76_dev *dev, const u8 *addr, int wcid)
++{
++	mt76_npu_ppe_invalidate_common(dev, addr, wcid, false);
++}
++EXPORT_SYMBOL_GPL(mt76_npu_ppe_invalidate);
++
++void mt76_npu_ppe_invalidate_forwarding(struct mt76_dev *dev, const u8 *addr)
++{
++	mt76_npu_ppe_invalidate_common(dev, addr, -1, true);
++}
++EXPORT_SYMBOL_GPL(mt76_npu_ppe_invalidate_forwarding);
++
+ void mt76_npu_check_ppe(struct mt76_dev *dev, struct sk_buff *skb,
+-			u32 info)
+-{
++			u32 info, struct net_device *in)
++{
++	struct mt76_rx_status *status = (struct mt76_rx_status *)skb->cb;
+ 	struct airoha_ppe_dev *ppe_dev;
++	struct ieee80211_sta *peer;
+ 	u16 reason, hash;
+ 
+ 	if (!mt76_npu_device_active(dev))
+@@ -167,7 +328,8 @@
+ 	rcu_read_lock();
+ 
+ 	ppe_dev = rcu_dereference(dev->mmio.ppe_dev);
+-	if (!ppe_dev)
++	peer = wcid_to_sta(status->wcid);
++	if (!ppe_dev || !peer)
+ 		goto out;
+ 
+ 	hash = FIELD_GET(NPU_RX_DMA_FOE_ID_MASK, info);
+@@ -178,36 +340,103 @@
+ 
+ 	reason = FIELD_GET(NPU_RX_DMA_CRSN_MASK, info);
+ 	if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) {
+-		skb_set_mac_header(skb, 0);
+-		airoha_ppe_dev_check_skb(ppe_dev, skb, hash, true);
++		struct net_device *saved_dev = skb->dev;
++
++		if (skb_headlen(skb) < ETH_HLEN)
++			goto out;
++		skb_reset_mac_header(skb);
++		if (!ether_addr_equal(eth_hdr(skb)->h_source, peer->addr) ||
++		    !is_valid_ether_addr(eth_hdr(skb)->h_dest))
++			in = NULL;
++		/* Synchronous lookup only. mac80211 still owns skb processing. */
++		skb->dev = in;
++		airoha_ppe_dev_check_skb(ppe_dev, skb, hash, peer->addr);
++		skb->dev = saved_dev;
+ 	}
+ out:
+ 	rcu_read_unlock();
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_check_ppe);
+ 
++static bool mt76_npu_rx_irq(struct mt76_dev *dev, struct airoha_npu *npu,
++			    int qid)
++{
++	int index = qid - MT_RXQ_NPU0;
++	u32 status;
++
++	lockdep_assert_held(&dev->mmio.irq_lock);
++
++	status = airoha_npu_wlan_get_irq_status(npu, index);
++	if (!status)
++		return false;
++
++	airoha_npu_wlan_disable_irq(npu, index);
++	airoha_npu_wlan_set_irq_status(npu, status);
++	if (!mt76_npu_paused(dev))
++		napi_schedule(&dev->napi[qid]);
++
++	return true;
++}
++
++static void mt76_npu_rx_retry(struct timer_list *t)
++{
++	struct mt76_queue *q = timer_container_of(q, t, rx_retry);
++	struct mt76_dev *dev = q->dev;
++
++	napi_schedule(&dev->napi[q - dev->q_rx]);
++}
++
+ static int mt76_npu_rx_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct mt76_dev *dev = mt76_priv(napi->dev);
+ 	enum mt76_rxq_id qid = napi - dev->napi;
++	struct mt76_queue *q = &dev->q_rx[qid];
+ 	struct airoha_npu *npu;
+-	int done = 0;
++	unsigned long flags;
++	int done = 0, ret = 0;
++
++	if (!budget)
++		return 0;
+ 
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
++	if (!npu || mt76_npu_paused(dev) || !airoha_npu_is_online(npu))
+ 		goto out;
+ 
+ 	while (done < budget) {
+-		if (mt76_npu_rx_process_entry(napi))
++		ret = mt76_npu_rx_process_entry(napi);
++		if (ret)
+ 			break;
+ 		done++;
+ 	}
+-	mt76_npu_fill_rx_queue(dev, &dev->q_rx[qid]);
++	mt76_npu_fill_rx_queue(dev, q);
++
++	/* The completed tail can still need an skb after its interrupt
++	 * was acknowledged. A depleted ring cannot signal a new packet.
++	 */
++	if (ret == -ENOMEM || ret == -EAGAIN || q->queued < q->ndesc - 1) {
++		if (ret == -ENOMEM)
++			q->rx_skb_failures++;
++		if (q->queued < q->ndesc - 1)
++			q->rx_refill_failures++;
++		q->rx_retry_delay = clamp_t(unsigned long, 2 * q->rx_retry_delay,
++					    1, msecs_to_jiffies(100));
++		timer_reduce(&q->rx_retry, jiffies + q->rx_retry_delay);
++	} else {
++		q->rx_retry_delay = 0;
++	}
+ out:
+-	if (done < budget && napi_complete(napi))
+-		dev->drv->rx_poll_complete(dev, qid);
++	if (done < budget && napi_complete_done(napi, done)) {
++		spin_lock_irqsave(&dev->mmio.irq_lock, flags);
++		if (npu && airoha_npu_is_online(npu) && !mt76_npu_paused(dev) &&
++		    !test_bit(NAPI_STATE_SCHED, &napi->state)) {
++			airoha_npu_wlan_enable_irq(npu, qid - MT_RXQ_NPU0);
++			/* Drain a completion that arrived while the IRQ was masked. */
++			mt76_npu_rx_irq(dev, npu, qid);
++		}
++		spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
++	}
+ 
+ 	rcu_read_unlock();
+ 
+@@ -219,25 +448,21 @@
+ 	struct mt76_queue *q = q_instance;
+ 	struct mt76_dev *dev = q->dev;
+ 	int qid = q - &dev->q_rx[0];
+-	int index = qid - MT_RXQ_NPU0;
++	irqreturn_t ret = IRQ_NONE;
+ 	struct airoha_npu *npu;
+-	u32 status;
++	unsigned long flags;
+ 
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
+-		goto out;
+-
+-	status = airoha_npu_wlan_get_irq_status(npu, index);
+-	airoha_npu_wlan_set_irq_status(npu, status);
+-
+-	airoha_npu_wlan_disable_irq(npu, index);
+-	napi_schedule(&dev->napi[qid]);
+-out:
++	spin_lock_irqsave(&dev->mmio.irq_lock, flags);
++	if (npu && airoha_npu_is_online(npu) && mt76_npu_rx_irq(dev, npu, qid))
++		ret = IRQ_HANDLED;
++	spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
++
+ 	rcu_read_unlock();
+ 
+-	return IRQ_HANDLED;
++	return ret;
+ }
+ 
+ int mt76_npu_dma_add_buf(struct mt76_phy *phy, struct mt76_queue *q,
+@@ -246,24 +471,32 @@
+ {
+ 	u16 txwi_len = min_t(u16, phy->dev->drv->txwi_size, NPU_TXWI_LEN);
+ 	struct airoha_npu_tx_dma_desc *desc = (void *)q->desc;
+-	int ret;
++	u32 ctrl;
++	int ret = q->head;
+ 
+ 	/* TODO: Take into account unlinear skbs */
+-	memcpy(desc[q->head].txwi, txwi_ptr, txwi_len);
+-	desc[q->head].addr = buf->addr;
+-	desc[q->head].ctrl = FIELD_PREP(NPU_TX_DMA_DESC_VEND_LEN_MASK, txwi_len) |
+-			     FIELD_PREP(NPU_TX_DMA_DESC_LEN_MASK, skb->len) |
+-			     NPU_TX_DMA_DESC_DONE_MASK;
+-
+-	ret = q->head;
+-	q->entry[q->head].skip_buf0 = true;
+-	q->entry[q->head].skip_buf1 = true;
+-	q->entry[q->head].txwi = NULL;
+-	q->entry[q->head].skb = NULL;
+-	q->entry[q->head].wcid = 0xffff;
+-
+-	q->head = (q->head + 1) % q->ndesc;
++	memcpy(desc[ret].txwi, txwi_ptr, txwi_len);
++	desc[ret].addr = buf->addr;
++	ctrl = FIELD_PREP(NPU_TX_DMA_DESC_VEND_LEN_MASK, txwi_len) |
++	       FIELD_PREP(NPU_TX_DMA_DESC_LEN_MASK, skb->len) |
++	       NPU_TX_DMA_DESC_DONE_MASK;
++
++	q->entry[ret].skip_buf0 = true;
++	q->entry[ret].skip_buf1 = true;
++	q->entry[ret].txwi = NULL;
++	q->entry[ret].skb = NULL;
++	q->entry[ret].wcid = 0xffff;
++
++	q->head = (ret + 1) % q->ndesc;
+ 	q->queued++;
++
++	/* The NPU polls DONE before the doorbell. Publish only after the
++	 * descriptor and host queue entry/accounting are ready. Completion
++	 * can inspect its DMA index with cleanup_lock while the producer
++	 * still holds q->lock.
++	 */
++	dma_wmb();
++	WRITE_ONCE(desc[ret].ctrl, ctrl);
+ 
+ 	return ret;
+ }
+@@ -304,32 +537,47 @@
+ 	npu = rcu_dereference_protected(dev->mmio.npu, &dev->mutex);
+ 	irq = npu && index < ARRAY_SIZE(npu->irqs) ? npu->irqs[index]
+ 						   : -EINVAL;
+-	if (irq < 0) {
+-		err = irq;
++	if (irq <= 0) {
++		err = irq ?: -EINVAL;
+ 		goto out;
+ 	}
+ 
+ 	q->flags = MT_NPU_Q_RX(index);
++	q->npu_rx_copy_limit = mt76_npu_uses_en7581_mt7996_fw(dev, npu)
++		? MT76_NPU_EN7581_MT7996_RX_COPY_LIMIT : 0;
+ 	size = qid == MT_RXQ_NPU1 ? NPU_RX1_DESC_NUM : NPU_RX0_DESC_NUM;
+ 	err = dev->queue_ops->alloc(dev, q, 0, size,
+ 				    MT76_NPU_RX_BUF_SIZE, 0);
+ 	if (err)
+ 		goto out;
+ 
++	/* No NAPI retry is available until the queue is running. */
++	if (mt76_npu_fill_rx_queue(dev, q) != q->ndesc - 1) {
++		err = -ENOMEM;
++		goto out;
++	}
++
++	timer_setup(&q->rx_retry, mt76_npu_rx_retry, 0);
+ 	name = devm_kasprintf(dev->dev, GFP_KERNEL, "mt76-npu.%d", index);
+ 	if (!name) {
+ 		err = -ENOMEM;
+ 		goto out;
+ 	}
+ 
++	/* A shared line can invoke the handler as soon as it is installed. */
++	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
++	napi_enable(&dev->napi[qid]);
+ 	err = devm_request_irq(dev->dev, irq, mt76_npu_irq_handler,
+ 			       IRQF_SHARED, name, q);
+-	if (err)
++	if (err) {
++		napi_disable(&dev->napi[qid]);
++		timer_shutdown_sync(&q->rx_retry);
++		netif_napi_del(&dev->napi[qid]);
++		/* The generic cleanup tests napi.dev to find live instances. */
++		dev->napi[qid].dev = NULL;
+ 		goto out;
+-
+-	netif_napi_add(dev->napi_dev, &dev->napi[qid], mt76_npu_rx_poll);
+-	mt76_npu_fill_rx_queue(dev, q);
+-	napi_enable(&dev->napi[qid]);
++	}
++	q->npu_irq = irq;
+ out:
+ 	mutex_unlock(&dev->mutex);
+ 
+@@ -337,19 +585,51 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
+ 
++/* The caller has stopped this NAPI instance; remove the shared handler
++ * before deleting it or freeing the queue's device private memory.
++ */
++void mt76_npu_rx_queue_free_irq(struct mt76_dev *dev, struct mt76_queue *q)
++{
++	if (!q->npu_irq)
++		return;
++
++	mt76_npu_disable_irqs(dev);
++	devm_free_irq(dev->dev, q->npu_irq, q);
++	q->npu_irq = 0;
++	timer_shutdown_sync(&q->rx_retry);
++}
++
++struct mt76_npu_tc_binding {
++	struct mt76_phy *phy;
++	struct net_device *dev;
++};
++
++static void mt76_npu_tc_binding_free(void *cb_priv)
++{
++	struct mt76_npu_tc_binding *binding = cb_priv;
++
++	dev_put(binding->dev);
++	kfree(binding);
++}
++
+ static int mt76_npu_setup_tc_block_cb(enum tc_setup_type type,
+ 				      void *type_data, void *cb_priv)
+ {
+-	struct mt76_phy *phy = cb_priv;
++	struct mt76_npu_tc_binding *binding = cb_priv;
++	struct mt76_dev *dev = binding->phy->dev;
++	struct airoha_ppe_dev *ppe;
++	int ret;
+ 
+ 	if (type != TC_SETUP_CLSFLOWER)
+ 		return -EOPNOTSUPP;
+ 
+-	if (!mt76_ppe_device_active(phy->dev))
+-		return -EOPNOTSUPP;
+-
+-	return airoha_ppe_dev_setup_tc_block_cb(phy->dev->mmio.ppe_dev,
+-						type_data);
++	mutex_lock(&dev->mutex);
++	ppe = rcu_dereference_protected(dev->mmio.ppe_dev,
++					lockdep_is_held(&dev->mutex));
++	ret = airoha_ppe_dev_setup_tc_block_dev(ppe, type_data, binding->dev);
++	mutex_unlock(&dev->mutex);
++
++	return ret;
+ }
+ 
+ static int mt76_npu_setup_tc_block(struct mt76_phy *phy,
+@@ -358,6 +638,7 @@
+ {
+ 	flow_setup_cb_t *cb = mt76_npu_setup_tc_block_cb;
+ 	static LIST_HEAD(block_cb_list);
++	struct mt76_npu_tc_binding *binding;
+ 	struct flow_block_cb *block_cb;
+ 
+ 	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+@@ -375,9 +656,18 @@
+ 			return 0;
+ 		}
+ 
+-		block_cb = flow_block_cb_alloc(cb, dev, phy, NULL);
+-		if (IS_ERR(block_cb))
++		binding = kzalloc(sizeof(*binding), GFP_KERNEL);
++		if (!binding)
++			return -ENOMEM;
++		binding->phy = phy;
++		binding->dev = dev;
++		dev_hold(dev);
++		block_cb = flow_block_cb_alloc(cb, dev, binding,
++						       mt76_npu_tc_binding_free);
++		if (IS_ERR(block_cb)) {
++			mt76_npu_tc_binding_free(binding);
+ 			return PTR_ERR(block_cb);
++		}
+ 
+ 		flow_block_cb_incref(block_cb);
+ 		flow_block_cb_add(block_cb, f);
+@@ -453,22 +743,29 @@
+ void mt76_npu_disable_irqs(struct mt76_dev *dev)
+ {
+ 	struct airoha_npu *npu;
++	unsigned long flags;
+ 	int i;
+ 
+ 	rcu_read_lock();
+ 
+ 	npu = rcu_dereference(dev->mmio.npu);
+-	if (!npu)
++	/* Recovery gates pollers and masks the supplier before asserting
++	 * reset. Avoid touching registers while the supplier is offline.
++	 */
++	if (!npu || !airoha_npu_is_online(npu))
+ 		goto unlock;
+ 
++	spin_lock_irqsave(&dev->mmio.irq_lock, flags);
+ 	for (i = MT_RXQ_NPU0; i <= MT_RXQ_NPU1; i++) {
+ 		int qid = i - MT_RXQ_NPU0;
+ 		u32 status;
+ 
++		airoha_npu_wlan_disable_irq(npu, qid);
+ 		status = airoha_npu_wlan_get_irq_status(npu, qid);
+-		airoha_npu_wlan_set_irq_status(npu, status);
+-		airoha_npu_wlan_disable_irq(npu, qid);
+-	}
++		if (status)
++			airoha_npu_wlan_set_irq_status(npu, status);
++	}
++	spin_unlock_irqrestore(&dev->mmio.irq_lock, flags);
+ unlock:
+ 	rcu_read_unlock();
+ }
+@@ -479,6 +776,7 @@
+ 	struct airoha_ppe_dev *ppe_dev;
+ 	struct airoha_npu *npu;
+ 	int err = 0;
++	u32 generation;
+ 
+ 	mutex_lock(&dev->mutex);
+ 
+@@ -504,11 +802,18 @@
+ 		goto error_npu_put;
+ 	}
+ 
++	generation = READ_ONCE(npu->generation);
+ 	err = airoha_npu_wlan_init_reserved_memory(npu);
+ 	if (err)
+ 		goto error_ppe_put;
++	if (!airoha_npu_is_online(npu) || generation != READ_ONCE(npu->generation)) {
++		err = -EAGAIN;
++		goto error_ppe_put;
++	}
+ 
+ 	dev->dma_dev = npu->dev;
++	dev->npu_generation = generation;
++	INIT_LIST_HEAD(&dev->npu_dma_buffers);
+ 	dev->mmio.phy_addr = phy_addr;
+ 	dev->mmio.npu_type = type;
+ 	/* NPU offloading requires HW-RRO for RX packet reordering. */
+@@ -547,18 +852,26 @@
+ 
+ 	npu = rcu_replace_pointer(dev->mmio.npu, npu,
+ 				  lockdep_is_held(&dev->mutex));
+-	if (npu)
+-		airoha_npu_put(npu);
+ 
+ 	ppe_dev = rcu_replace_pointer(dev->mmio.ppe_dev, ppe_dev,
+ 				      lockdep_is_held(&dev->mutex));
++	synchronize_rcu();
+ 	if (ppe_dev)
+ 		airoha_ppe_put_dev(ppe_dev);
+ 
+-	if (dev->q_rx[MT_RXQ_NPU0].ndesc)
+-		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
+-	if (dev->q_rx[MT_RXQ_NPU1].ndesc)
+-		mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
++	if (npu && !mt76_npu_dma_quarantined(dev)) {
++		if (dev->q_rx[MT_RXQ_NPU0].queued)
++			mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU0]);
++		if (dev->q_rx[MT_RXQ_NPU1].queued)
++			mt76_npu_queue_cleanup(dev, &dev->q_rx[MT_RXQ_NPU1]);
++		mt76_npu_free_coherent(dev);
++		airoha_npu_put(npu);
++	}
++	/* On an unproven stop, retain the supplier device/module reference
++	 * as well as coherent and streaming DMA memory. Late skb returns to
++	 * retained page pools may still use the DMA device. Quarantine is
++	 * intentionally permanent until reboot; do not recycle these buffers.
++	 */
+ 
+ 	mutex_unlock(&dev->mutex);
+ }
+--- a/tx.c
++++ b/tx.c
+@@ -143,8 +143,6 @@
+ 	int pid;
+ 
+ 	memset(cb, 0, sizeof(*cb));
+-
+-	cb->jiffies = jiffies;
+ 
+ 	if (!wcid)
+ 		return MT_PACKET_ID_NO_ACK;
+@@ -1242,59 +1240,6 @@
+ }
+ EXPORT_SYMBOL_GPL(mt76_token_release);
+ 
+-bool mt76_tx_token_reclaim(struct mt76_dev *dev, struct list_head *list,
+-			   unsigned long timeout)
+-{
+-	struct mt76_txwi_cache *t;
+-	bool wake = false;
+-	int id;
+-
+-	spin_lock_bh(&dev->token_lock);
+-
+-	idr_for_each_entry(&dev->token, t, id) {
+-		struct sk_buff *skb = t->skb;
+-		struct mt76_tx_cb *cb;
+-
+-		if (!skb)
+-			continue;
+-
+-		cb = mt76_tx_skb_cb(skb);
+-		if (cb->pktid >= MT_PACKET_ID_FIRST)
+-			continue;
+-
+-		if (!cb->jiffies ||
+-		    time_is_after_jiffies(cb->jiffies + timeout))
+-			continue;
+-
+-		idr_remove(&dev->token, id);
+-		dev->token_count--;
+-
+-		if (t->qid == MT_TXQ_PSD) {
+-			struct mt76_phy *mphy = mt76_dev_phy(dev, t->phy_idx);
+-			if (atomic_dec_and_test(&mphy->mgmt_tx_pending))
+-				wake_up(&dev->tx_wait);
+-		}
+-
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+-		if (mtk_wed_device_active(&dev->mmio.wed) &&
+-		    id >= dev->mmio.wed.wlan.token_start &&
+-		    --dev->wed_token_count == 0)
+-			wake_up(&dev->tx_wait);
+-#endif
+-
+-		list_add_tail(&t->list, list);
+-	}
+-
+-	if (dev->token_count < dev->token_size - MT76_TOKEN_FREE_THR &&
+-	    dev->phy.q_tx[0]->blocked)
+-		wake = true;
+-
+-	spin_unlock_bh(&dev->token_lock);
+-
+-	return wake;
+-}
+-EXPORT_SYMBOL_GPL(mt76_tx_token_reclaim);
+-
+ struct mt76_txwi_cache *
+ mt76_rx_token_release(struct mt76_dev *dev, int token)
+ {

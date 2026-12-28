@@ -1,0 +1,21 @@
+Subject: [PATCH] firewall4: suppress generated flowtables for explicit W1700K L2 test profile
+
+The optional image package marker has precedence over preserved UCI and UI
+settings. Both the inet and the fork's bridge template consume this same
+resolved device list. Keep ordinary firewall/NAT/conntrack and cleanup of
+previous flowtables; do not disable the kernel flowtable capability.
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -658,6 +658,11 @@
+ 	},
+ 
+ 	resolve_offload_devices: function() {
++		// An explicit measurement image must not re-enable IP acceleration
++		// through a preserved UCI setting or a later UI toggle.
++		if (fs.access('/usr/share/w1700k/l2-focused.profile'))
++			return [];
++
+ 		if (!this.default_option("flow_offloading"))
+ 			return [];
+ 
