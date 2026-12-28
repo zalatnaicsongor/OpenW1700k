@@ -520,6 +520,10 @@ set_vlan_offload() {
 
 get_flow_offload() {
 	local fo foh
+	if [ -e /usr/share/w1700k/l2-focused.profile ]; then
+		printf '{"enabled":0,"profile":"w1700k-l2-focused"}'
+		return
+	fi
 	fo=$(uci get firewall.@defaults[0].flow_offloading 2>/dev/null)
 	foh=$(uci get firewall.@defaults[0].flow_offloading_hw 2>/dev/null)
 	if [ "$fo" = "1" ] && [ "$foh" = "1" ]; then
@@ -531,6 +535,10 @@ get_flow_offload() {
 
 set_flow_offload() {
 	local enabled
+	if [ -e /usr/share/w1700k/l2-focused.profile ]; then
+		printf '{"error":"IP flow offload is locked off by the W1700K L2-focused profile","enabled":0}'
+		return
+	fi
 	enabled=$(echo "$1" | jsonfilter -e "@.enabled" 2>/dev/null)
 
 	[ -z "$enabled" ] && enabled="0"

@@ -1,0 +1,2 @@
+# Controlled P60 hardware test only; never selected by default profile.
+CONFIG_AIROHA_NATIVE_L2_CONFORMANCE=y

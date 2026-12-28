@@ -1,0 +1,7 @@
+# Explicit isolated W1700K normal profile; merge with exact normal base config.
+CONFIG_PACKAGE_w1700k-l2-focused-profile=y
+# CONFIG_PACKAGE_bridger is not set
+# CONFIG_PACKAGE_luci-app-airoha-flowsense is not set
+# CONFIG_PACKAGE_kmod-ipt-offload is not set
+# Explicit ordinary official-v0.8 P5 startup.
+CONFIG_AIROHA_NATIVE_L2_PROFILE=y
