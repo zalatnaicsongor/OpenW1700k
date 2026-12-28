@@ -706,6 +706,23 @@ define KernelPackage/airoha-eth/description
   Includes PPE (Packet Processing Engine) for hardware offloading.
 endef
 
+define KernelPackage/airoha-eth/config
+config AIROHA_NATIVE_L2_PROFILE
+	bool "Native L2-focused W1700K PPE profile (no hardware L3)"
+	depends on TARGET_airoha_an7581 && PACKAGE_kmod-airoha-eth
+	select KERNEL_NET_AIROHA_NATIVE_L2_PROFILE
+	default n
+	help
+	  Enable the ordinary native L2-focused profile without experimental
+	  nominations or TC/flowtable hardware publication. Software routing
+	  and automatic native downstream owner logic remain ordinary driver paths.
+
+config KERNEL_NET_AIROHA_NATIVE_L2_PROFILE
+	bool
+	default n
+
+endef
+
 $(eval $(call KernelPackage,airoha-eth))
 
 
