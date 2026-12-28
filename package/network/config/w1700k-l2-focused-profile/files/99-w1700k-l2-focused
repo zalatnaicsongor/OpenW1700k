@@ -1,0 +1,8 @@
+#!/bin/sh
+# First boot: make the UCI UI state agree with the persistent profile guard.
+# Only touch the two offload flags; keep all firewall policy/NAT/config intact.
+[ -e /usr/share/w1700k/l2-focused.profile ] || exit 0
+uci -q set firewall.@defaults[0].flow_offloading='0' || exit 1
+uci -q set firewall.@defaults[0].flow_offloading_hw='0' || exit 1
+uci -q commit firewall || exit 1
+exit 0
