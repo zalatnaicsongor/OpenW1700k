@@ -8,6 +8,17 @@
 	model = "Gemtek W1700K (OpenWrt U-Boot layout)";
 	compatible = "gemtek,w1700k-ubi", "airoha,an7581", "airoha,en7581";
 
+	reserved-memory {
+		npu_dma: npu-dma {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0x0 0x1000000>;
+			alignment = <0x0 0x1000000>;
+			/* The NPU can only address the first 1 GiB of DRAM. */
+			alloc-ranges = <0x0 0x80000000 0x0 0x40000000>;
+		};
+	};
+
 	leds {
 		led-4 {
 			color = <LED_COLOR_ID_GREEN>;
@@ -37,6 +48,14 @@
 			gpios = <&en7581_pinctrl 28 GPIO_ACTIVE_LOW>;
 		};
 	};
+};
+
+&npu {
+	resets = <&scuclk EN7581_NPU_RST>;
+	memory-region = <&npu_binary>, <&npu_pkt>, <&npu_txpkt>,
+			<&npu_txbufid>, <&npu_ba>, <&npu_dma>;
+	memory-region-names = "binary", "pkt", "tx-pkt",
+			      "tx-bufid", "ba", "dma";
 };
 
 &en7581_pinctrl {
