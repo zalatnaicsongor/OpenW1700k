@@ -1,17 +1,28 @@
-Subject: [PATCH] firewall4: omit flowtables when the PPE owns bridge forwarding
+Subject: [PATCH] firewall4: keep software routing offload with native L2
 
-Both inet and bridge flowtables attach ingress hooks, which preclude
-native forwarding. Return an empty device list even for restored UCI
-settings. Keep the rules that remove old tables on reload.
+The native parser uses both PPE banks. Render the inet flowtable
+without hardware offload and omit the bridge flowtable and its
+forward hook. Leave saved UCI settings intact.
 
+---
 --- a/root/usr/share/ucode/fw4.uc
 +++ b/root/usr/share/ucode/fw4.uc
-@@ -2431,6 +2431,8 @@
+@@ -2431,6 +2431,7 @@
  
  		delete defs.syn_flood;
  
-+		defs.flow_offloading = false;
 +		defs.flow_offloading_hw = false;
  		this.state.defaults = defs;
  	},
  
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -481,7 +481,7 @@
+ delete flowtable bridge fw4 fb
+ {% endif %}
+ 
+-{% let bridge_devices = fw4.resolve_bridge_devices(flowtable_devices); %}
++{% let bridge_devices = []; %}
+ {% if (length(bridge_devices) > 0): %}
+ table bridge fw4 {
+ 	#
