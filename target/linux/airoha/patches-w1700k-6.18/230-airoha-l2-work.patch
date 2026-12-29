@@ -453,10 +453,10 @@ unrelated stations keep their bindings when the scope is known.
 +		fdb_vid == -1;
 +	bool pending_wifi = hw && hw->pending && (radio || forwarding_only);
 +	bool radio_changed = false;
-+	/* Atomic FDB cannot take flow_offload_mutex: only cancel an unstarted
-+	 * transaction, before idle_ready lets publish_finish resolve/write.
++	/* FE idle may precede RTNL acquisition. Under ppe_lock a bridge
++	 * notifier can still cancel until publish_finish takes the sample.
 +	 */
-+	bool cancel_pending = !aged && hw && hw->pending && !hw->idle_ready &&
++	bool cancel_pending = !aged && hw && hw->pending == AIROHA_L2_QUEUED &&
 +			      (fdb_vid >= 0 ||
 +			       scope == AIROHA_L2_CHANGE_BR_DOMAIN_PRE);
 +	bool pending_event = pending_wifi || cancel_pending;
@@ -614,7 +614,7 @@ unrelated stations keep their bindings when the scope is known.
 +		    !airoha_l2_hw_unreserve_locked(hw, hw->sample.slot,
 +						   hw->sample.cookie))
 +			return false;
-+		hw->pending = false;
++		hw->pending = AIROHA_L2_PUBLISH_NONE;
 +		hw->rebinding = false;
 +		hw->detaching = true;
 +	}
@@ -805,7 +805,7 @@ unrelated stations keep their bindings when the scope is known.
 +	hw->frozen = false;
 +	hw->closing = false;
 +	hw->uncertain = false;
-+	hw->pending = false;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
 +	hw->rebinding = false;
 +	hw->detaching = false;
 +	hw->idle_ready = false;

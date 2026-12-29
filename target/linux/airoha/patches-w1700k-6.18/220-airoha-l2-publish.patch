@@ -7,10 +7,16 @@ ownership when a failed write leaves the hardware state unknown.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/airoha/airoha_l2_hw.h
-@@ -0,0 +1,731 @@
+@@ -0,0 +1,740 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#include <linux/bitmap.h>
 +#include <linux/vmalloc.h>
++
++enum airoha_l2_publish_state {
++	AIROHA_L2_PUBLISH_NONE,
++	AIROHA_L2_QUEUED,
++	AIROHA_L2_PUBLISHING,
++};
 +
 +struct airoha_l2_hw {
 +	struct airoha_ppe *ppe;
@@ -18,7 +24,8 @@ ownership when a failed write leaves the hardware state unknown.
 +	u32 generation, last_slot;
 +	u64 next_cookie, window_cookie;
 +	bool frozen, closing, uncertain, detaching;
-+	bool idle_ready, pending, drain_waiting, rebinding;
++	bool idle_ready, drain_waiting, rebinding;
++	enum airoha_l2_publish_state pending;
 +	struct airoha_l2_sample sample;
 +	DECLARE_BITMAP(reserved, PPE_SRAM_NUM_ENTRIES);
 +	struct airoha_l2_owner owner[];
@@ -359,7 +366,7 @@ ownership when a failed write leaves the hardware state unknown.
 +		.slot = slot,
 +	};
 +	hw->rebinding = rebinding;
-+	hw->pending = true;
++	hw->pending = AIROHA_L2_QUEUED;
 +	err = -EINPROGRESS;
 +out:
 +	spin_unlock_bh(&ppe_lock);
@@ -428,12 +435,14 @@ ownership when a failed write leaves the hardware state unknown.
 +		err = -EIO;
 +		goto out;
 +	}
-+	if (!hw->pending) {
++	if (hw->pending != AIROHA_L2_QUEUED) {
 +		err = -ENOENT;
 +		goto out;
 +	}
 +	if (!hw->idle_ready || !hw->frozen)
 +		goto out;
++	/* Keep the sample owned across both unlocked path resolutions. */
++	hw->pending = AIROHA_L2_PUBLISHING;
 +	sample = hw->sample;
 +	c = &hw->sample.observed;
 +	slot = sample.slot;
@@ -513,7 +522,7 @@ ownership when a failed write leaves the hardware state unknown.
 +			airoha_ppe_quarantine_tables(hw->ppe);
 +		goto abort;
 +	}
-+	hw->pending = false;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
 +	if (!hw->rebinding || reattaching)
 +		ppe->l2_live++;
 +	hw->rebinding = false;
@@ -521,7 +530,7 @@ ownership when a failed write leaves the hardware state unknown.
 +	goto out;
 +
 +abort:
-+	hw->pending = false;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
 +	hw->rebinding = false;
 +	if (ppe->lookup_quarantined || ppe->sram_cmd_pending)
 +		airoha_ppe_quarantine_tables(hw->ppe);
@@ -726,7 +735,7 @@ ownership when a failed write leaves the hardware state unknown.
 +			goto stale;
 +		break;
 +	}
-+	hw->pending = false;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
 +	err = !bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES) ?
 +		      -EINPROGRESS :
 +		      airoha_l2_hw_restore_locked(hw, NULL, NULL);
