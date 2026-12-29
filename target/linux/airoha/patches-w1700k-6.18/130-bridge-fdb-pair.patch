@@ -1,0 +1,863 @@
+Subject: [PATCH] bridge: validate both ends of a unicast forwarding path
+
+Check port state, packet policy and VLAN membership under RCU. Limit the
+result to the earlier FDB expiry and notify listeners before either
+entry moves or ages. A known VID lets the driver keep unrelated entries.
+
+---
+--- a/include/linux/if_bridge.h
++++ b/include/linux/if_bridge.h
+@@ -95,6 +95,53 @@ enum bridge_flags_bit {
+ 
+ #define BR_DEFAULT_AGEING_TIME	(300 * HZ)
+ 
++/* Pre-change notification for hardware forwarding of explicitly selected L2
++ * peers. Atomic context: do not sleep or acquire bridge/RTNL locks. addr is
++ * NULL for a path-wide change and otherwise points to ETH_ALEN bytes. The
++ * producer owns both pointers for the duration of this call only.
++ */
++enum br_ap_change_kind {
++	BR_AP_CHANGE_GENERIC,
++	BR_AP_CHANGE_VLAN_POLICY_ONLY,
++	BR_AP_CHANGE_FDB_VID,
++};
++
++struct br_ap_change {
++	struct net_device *br;
++	const unsigned char *addr;
++	/* VID is authoritative only for a typed dynamic FDB change. */
++	enum br_ap_change_kind kind;
++	u16 vid;
++};
++
++#if IS_REACHABLE(CONFIG_BRIDGE)
++int br_ap_register_notifier(struct notifier_block *nb);
++void br_ap_unregister_notifier(struct notifier_block *nb);
++/* Under RTNL and RCU, validate the forwarding domain and both dynamic
++ * FDB entries. The earlier expiry bounds the lifetime of this snapshot.
++ */
++bool br_ap_pair_fdb_deadline_rcu(const struct net_device *br,
++				 const struct net_device *in, const struct net_device *out,
++				 const unsigned char *src, const unsigned char *dst,
++				 u16 vid, unsigned long *deadline);
++#else
++static inline int br_ap_register_notifier(struct notifier_block *nb)
++{
++	return -EOPNOTSUPP;
++}
++
++static inline void br_ap_unregister_notifier(struct notifier_block *nb) {}
++static inline bool
++br_ap_pair_fdb_deadline_rcu(const struct net_device *br,
++			    const struct net_device *in,
++			    const struct net_device *out,
++			    const unsigned char *src, const unsigned char *dst,
++			    u16 vid, unsigned long *deadline)
++{
++	return false;
++}
++#endif
++
+ struct net_bridge;
+ void brioctl_set(int (*hook)(struct net *net, unsigned int cmd,
+ 			     void __user *uarg));
+--- a/net/bridge/br_private.h
++++ b/net/bridge/br_private.h
+@@ -9,6 +9,8 @@
+ #ifndef _BR_PRIVATE_H
+ #define _BR_PRIVATE_H
+ 
++#include <linux/cleanup.h>
++#include <linux/jump_label.h>
+ #include <linux/netdevice.h>
+ #include <linux/if_bridge.h>
+ #include <linux/netpoll.h>
+@@ -587,6 +589,7 @@ struct net_bridge {
+ #if IS_ENABLED(CONFIG_BRIDGE_CFM)
+ 	struct hlist_head		mep_list;
+ #endif
++	atomic_t			ap_path_changes;
+ };
+ 
+ struct br_input_skb_cb {
+@@ -774,6 +777,45 @@ int br_boolopt_multi_toggle(struct net_bridge *br,
+ void br_boolopt_multi_get(const struct net_bridge *br,
+ 			  struct br_boolopt_multi *bm);
+ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on);
++void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr);
++void br_ap_vlan_policy_change_begin(struct net_bridge *br);
++void br_ap_change_end(struct net_bridge *br);
++void br_ap_filter_change(struct net *net, bool begin);
++/* Enclose the whole control transaction, including synchronous switchdev
++ * callbacks and rollback. Counters may nest. A post-change notification
++ * alone leaves already-programmed entries valid through the mutation.
++ */
++DECLARE_STATIC_KEY_FALSE(br_ap_watch);
++
++static inline void br_ap_mutation_finish(struct net_bridge *br)
++{
++	if (br)
++		br_ap_change_end(br);
++}
++
++static inline struct net_bridge *br_ap_mutation_start(struct net_bridge *br)
++{
++	if (!static_branch_unlikely(&br_ap_watch))
++		return NULL;
++	br_ap_change_begin(br, NULL);
++	return br;
++}
++
++DEFINE_CLASS(br_ap_mutation, struct net_bridge *,
++	     br_ap_mutation_finish(_T),
++	     br_ap_mutation_start(br), struct net_bridge *br)
++
++static inline struct net_bridge *br_ap_vlan_policy_mutation_start(struct net_bridge *br)
++{
++	if (!static_branch_unlikely(&br_ap_watch))
++		return NULL;
++	br_ap_vlan_policy_change_begin(br);
++	return br;
++}
++
++DEFINE_CLASS(br_ap_vlan_policy_mutation, struct net_bridge *,
++	     br_ap_mutation_finish(_T),
++	     br_ap_vlan_policy_mutation_start(br), struct net_bridge *br)
+ 
+ #if IS_ENABLED(CONFIG_NET_TC_SKB_EXT)
+ static inline void br_tc_skb_miss_set(struct sk_buff *skb, bool miss)
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -21,6 +21,13 @@
+ #include <linux/unaligned.h>
+ #include <linux/if_vlan.h>
+ #include <net/switchdev.h>
++#include <net/sch_generic.h>
++#ifdef CONFIG_NET_XGRESS
++#include <net/tcx.h>
++#endif
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++#include <net/cfg80211.h>
++#endif
+ #include <trace/events/bridge.h>
+ #include "br_private.h"
+ 
+@@ -49,6 +56,7 @@ void br_fdb_fini(void)
+ 
+ int br_fdb_hash_init(struct net_bridge *br)
+ {
++	atomic_set(&br->ap_path_changes, 0);
+ 	return rhashtable_init(&br->fdb_hash_tbl, &br_fdb_rht_params);
+ }
+ 
+@@ -267,6 +275,566 @@ struct net_bridge_fdb_entry *br_fdb_find_rcu(struct net_bridge *br,
+ 	return fdb_find_rcu(&br->fdb_hash_tbl, addr, vid);
+ }
+ 
++/* Consumers must close hardware lookup before the bridge changes. */
++static ATOMIC_NOTIFIER_HEAD(br_ap_chain);
++DEFINE_STATIC_KEY_FALSE(br_ap_watch);
++static atomic_t br_ap_filter_changes = ATOMIC_INIT(0);
++
++int br_ap_register_notifier(struct notifier_block *nb)
++{
++	int err;
++
++	ASSERT_RTNL();
++	err = atomic_notifier_chain_register(&br_ap_chain, nb);
++	if (!err)
++		static_branch_inc(&br_ap_watch);
++	return err;
++}
++EXPORT_SYMBOL_GPL(br_ap_register_notifier);
++
++void br_ap_unregister_notifier(struct notifier_block *nb)
++{
++	ASSERT_RTNL();
++	if (!atomic_notifier_chain_unregister(&br_ap_chain, nb))
++		static_branch_dec(&br_ap_watch);
++}
++EXPORT_SYMBOL_GPL(br_ap_unregister_notifier);
++
++static void br_ap_notify(struct net_device *br, const unsigned char *addr,
++			 enum br_ap_change_kind kind, u16 vid)
++{
++	struct br_ap_change change = { .br = br, .addr = addr, .kind = kind,
++				       .vid = vid };
++
++	atomic_notifier_call_chain(&br_ap_chain, 0, &change);
++}
++
++static void br_ap_change_begin_kind(struct net_bridge *br,
++				    const unsigned char *addr,
++				    enum br_ap_change_kind kind, u16 vid)
++{
++	atomic_inc(&br->ap_path_changes);
++	/* Block new FDB snapshots before invalidating existing ones. */
++	smp_mb__after_atomic();
++	br_ap_notify(br->dev, addr, kind, vid);
++}
++
++void br_ap_change_begin(struct net_bridge *br, const unsigned char *addr)
++{
++	br_ap_change_begin_kind(br, addr, BR_AP_CHANGE_GENERIC, 0);
++}
++
++void br_ap_vlan_policy_change_begin(struct net_bridge *br)
++{
++	br_ap_change_begin_kind(br, NULL, BR_AP_CHANGE_VLAN_POLICY_ONLY, 0);
++}
++
++/* The same dynamic-only identity is required for native FDB age. Static,
++ * local, externally learned and administrative entries keep the original
++ * conservative notification, including their possible port UC changes.
++ */
++static bool br_ap_fdb_dynamic(const struct net_bridge_fdb_entry *f)
++{
++	const unsigned long excluded = BIT(BR_FDB_LOCAL) | BIT(BR_FDB_STATIC) |
++		BIT(BR_FDB_ADDED_BY_USER) | BIT(BR_FDB_ADDED_BY_EXT_LEARN) |
++		BIT(BR_FDB_STICKY) | BIT(BR_FDB_LOCKED);
++
++	return (READ_ONCE(f->flags) & (excluded | BIT(BR_FDB_DYNAMIC_LEARNED))) ==
++	       BIT(BR_FDB_DYNAMIC_LEARNED);
++}
++
++static void br_ap_fdb_change_begin(struct net_bridge *br,
++				   const struct net_bridge_fdb_entry *f)
++{
++	if (br_ap_fdb_dynamic(f))
++		br_ap_change_begin_kind(br, f->key.addr.addr,
++					BR_AP_CHANGE_FDB_VID, f->key.vlan_id);
++	else
++		br_ap_change_begin(br, f->key.addr.addr);
++}
++
++void br_ap_change_end(struct net_bridge *br)
++{
++	/* Readers that see zero must see the whole bridge update. */
++	smp_mb__before_atomic();
++	atomic_dec(&br->ap_path_changes);
++}
++
++/* Called under RCU across the publication of a new packet-policy hook.
++ * Global gate avoids iterating a mutable bridge list to balance increments.
++ */
++void br_ap_filter_change(struct net *net, bool begin)
++{
++	struct net_device *dev;
++
++	if (!begin) {
++		/* Make the new hook visible before allowing snapshots. */
++		smp_mb__before_atomic();
++		atomic_dec(&br_ap_filter_changes);
++		return;
++	}
++	atomic_inc(&br_ap_filter_changes);
++	/* Block snapshots on all bridges before walking the device list. */
++	smp_mb__after_atomic();
++	for_each_netdev_rcu(net, dev)
++		if (netif_is_bridge_master(dev))
++			br_ap_notify(dev, NULL, BR_AP_CHANGE_GENERIC, 0);
++}
++
++/* ARP/ND handling runs before the Ethernet destination lookup. Proxy
++ * targets may resolve to another bridge port, not the pair's egress.
++ * Without a verified native class trap/mirror, this must be evaluated
++ * across the actual bridge domain. Keep ordinary software proxy policy.
++ */
++static bool br_ap_neighbor_policy_rcu(struct net_bridge *br)
++{
++	const unsigned long incompatible = BR_PROXYARP | BR_PROXYARP_WIFI |
++		BR_NEIGH_SUPPRESS | BR_NEIGH_VLAN_SUPPRESS;
++	const struct net_bridge_port *p;
++
++	if (br_opt_get(br, BROPT_NEIGH_SUPPRESS_ENABLED))
++		return false;
++	list_for_each_entry_rcu(p, &br->port_list, list) {
++		if (READ_ONCE(p->flags) & incompatible)
++			return false;
++	}
++	return true;
++}
++
++/* A direct tagged VLAN interface on the same VLAN-aware bridge is local
++ * to its own VID. Do not admit a stacked/enslaved upper, another lower,
++ * another protocol, a flat candidate, or any target-VID local membership.
++ */
++static bool br_ap_other_management_vlan_rcu(const struct net_device *dev,
++					    struct net_device *other, u16 vid)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_VLAN_8021Q)
++	const struct vlan_dev_priv *vlan;
++	struct net_bridge_vlan_group *vg;
++	const struct net_bridge_vlan *v;
++	struct net_device *upper;
++	struct list_head *iter;
++	u16 management_vid;
++
++	if (!vid || vid >= VLAN_VID_MASK || !is_vlan_dev(other))
++		return false;
++	vlan = vlan_dev_priv(other);
++	management_vid = READ_ONCE(vlan->vlan_id);
++	/* vlan_dev_real_dev() unwraps stacked VLANs; use the actual lower. */
++	if (READ_ONCE(vlan->real_dev) != dev ||
++	    READ_ONCE(vlan->vlan_proto) != htons(ETH_P_8021Q) ||
++	    !(READ_ONCE(vlan->flags) & VLAN_FLAG_REORDER_HDR) ||
++	    !management_vid || management_vid >= VLAN_VID_MASK ||
++	    management_vid == vid || netif_is_bridge_port(other))
++		return false;
++	netdev_for_each_upper_dev_rcu(other, upper, iter)
++		return false;
++
++	vg = br_vlan_group_rcu(netdev_priv(dev));
++	if (!vg)
++		return false;
++	v = br_vlan_find(vg, management_vid);
++	if (!v || !br_vlan_is_master(v) || !br_vlan_should_use(v) ||
++	    (READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED) ||
++	    br_vlan_get_state(v) != BR_STATE_FORWARDING)
++		return false;
++	/* Target VID remains context-only, exactly as tagged conformance. */
++	v = br_vlan_find(vg, vid);
++	return v && br_vlan_is_master(v) && !br_vlan_should_use(v);
++#else
++	return false;
++#endif
++}
++
++static bool br_ap_domain_rcu(const struct net_device *dev, u16 vid)
++{
++	struct net_device *other;
++	struct net_bridge *br;
++	struct net *net;
++
++	if (!dev ||
++	    !netif_is_bridge_master(dev) || !netif_running(dev) ||
++	    (READ_ONCE(dev->flags) & IFF_PROMISC) ||
++	    !net_eq(dev_net(dev), &init_net))
++		return false;
++	br = netdev_priv(dev);
++	net = dev_net(dev);
++	if (atomic_read_acquire(&br->ap_path_changes) ||
++	    atomic_read_acquire(&br_ap_filter_changes) ||
++	    READ_ONCE(br->stp_enabled) != BR_NO_STP ||
++	    !!br_opt_get(br, BROPT_VLAN_ENABLED) != !!vid ||
++	    br_opt_get(br, BROPT_MST_ENABLED) ||
++	    br_opt_get(br, BROPT_MRP_ENABLED) || br_opt_get(br, BROPT_CFM_ENABLED) ||
++	    br_opt_get(br, BROPT_NF_CALL_IPTABLES) ||
++	    br_opt_get(br, BROPT_NF_CALL_IP6TABLES) ||
++	    br_opt_get(br, BROPT_NF_CALL_ARPTABLES) ||
++	    !br_ap_neighbor_policy_rcu(br))
++		return false;
++#ifdef CONFIG_NETFILTER_FAMILY_BRIDGE
++	for (unsigned int i = 0; i < ARRAY_SIZE(net->nf.hooks_bridge); i++)
++		if (rcu_access_pointer(net->nf.hooks_bridge[i]))
++			return false;
++#endif
++	for_each_netdev_rcu(net, other) {
++		if ((other != dev && netif_is_bridge_master(other)) ||
++		    (is_vlan_dev(other) && !br_ap_other_management_vlan_rcu(dev, other, vid)))
++			return false;
++#ifdef CONFIG_NETFILTER_INGRESS
++		if (rcu_access_pointer(other->nf_hooks_ingress))
++			return false;
++#endif
++#ifdef CONFIG_NETFILTER_EGRESS
++		if (rcu_access_pointer(other->nf_hooks_egress))
++			return false;
++#endif
++	}
++	return true;
++}
++
++static bool br_ap_endpoint_rcu(struct net_bridge *br, const struct net_device *dev,
++			       const unsigned char *addr, u16 vid)
++{
++	/* All callers require different ingress and egress devices. Hairpin
++	 * changes same-port reflection, not this known unicast pair.
++	 */
++	const unsigned long incompatible = BR_PROXYARP |
++		BR_PROXYARP_WIFI | BR_VLAN_TUNNEL | BR_NEIGH_SUPPRESS | BR_ISOLATED |
++		BR_MRP_AWARE | BR_PORT_LOCKED | BR_PORT_MAB | BR_NEIGH_VLAN_SUPPRESS;
++	const struct net_bridge_fdb_entry *f;
++	struct net_bridge_port *p;
++
++	p = br_port_get_check_rcu(dev);
++	if (!p || p->br != br || !netif_running(dev) || !netif_carrier_ok(dev) ||
++	    READ_ONCE(p->state) != BR_STATE_FORWARDING ||
++	    (READ_ONCE(p->flags) & (incompatible | BR_LEARNING)) != BR_LEARNING ||
++	    rcu_access_pointer(p->backup_port) || READ_ONCE(p->backup_redirected_cnt))
++		return false;
++	f = br_fdb_find_rcu(br, addr, vid);
++	/* For a VLAN permission only accept a currently learned unicast. Do
++	 * not inherit static, locked, externally learned or sticky authority.
++	 */
++	if (vid && (!f || !br_ap_fdb_dynamic(f)))
++		return false;
++	return f && READ_ONCE(f->dst) == p && !test_bit(BR_FDB_LOCAL, &f->flags) &&
++	       !test_bit(BR_FDB_LOCKED, &f->flags) && !has_expired(br, f);
++}
++
++#ifdef CONFIG_NET_XGRESS
++static bool br_ap_xgress_policy_rcu(struct bpf_mprog_entry *entry)
++{
++	if (!entry)
++		return false;
++	/* The same contiguous program list used by tcx_run(). */
++	if (READ_ONCE(entry->fp_items[0].prog))
++		return true;
++#ifdef CONFIG_NET_CLS_ACT
++	/* mini_qdisc_pair_swap() publishes NULL when the chain is empty. */
++	return !!rcu_access_pointer(tcx_entry(entry)->miniq);
++#else
++	return false;
++#endif
++}
++#endif
++
++/* The downstream action bypasses the selected WLAN netdev's qdisc.
++ * Ordinary mac80211 noqueue has no enqueue callback. Any actual software
++ * queue discipline must receive its packets (e.g. explicit shaping).
++ */
++static bool br_ap_wifi_qdisc_policy_rcu(const struct net_device *dev)
++{
++	if (!dev->ieee80211_ptr)
++		return false;
++
++	for (unsigned int i = 0; i < dev->num_tx_queues; i++) {
++		const struct Qdisc *q;
++
++		q = rcu_dereference(netdev_get_tx_queue(dev, i)->qdisc);
++		if (!q || READ_ONCE(q->enqueue))
++			return true;
++	}
++	return false;
++}
++
++/* Native known-unicast bypasses actual ingress/outgoing packet hooks.
++ * Check their installed state, not the mere existence of clsact or an
++ * unrelated interface; prechange still fences concurrent mutations.
++ */
++static bool br_ap_packet_policy_rcu(const struct net_device *in,
++				    const struct net_device *out)
++{
++	if (rcu_access_pointer(in->xdp_prog) || br_ap_wifi_qdisc_policy_rcu(out))
++		return false;
++#ifdef CONFIG_NET_XGRESS
++	if (br_ap_xgress_policy_rcu(rcu_dereference(in->tcx_ingress)) ||
++	    br_ap_xgress_policy_rcu(rcu_dereference(out->tcx_egress)))
++		return false;
++#endif
++	return true;
++}
++
++static bool br_ap_pair_eligible_rcu(const struct net_device *dev,
++				    const struct net_device *in, const struct net_device *out,
++			     const unsigned char *src, const unsigned char *dst)
++{
++	struct net_bridge *br;
++
++	if (!br_ap_domain_rcu(dev, 0) || !in || !out || in == out ||
++	    !src || !dst || !is_valid_ether_addr(src) || !is_valid_ether_addr(dst) ||
++	    ether_addr_equal(src, dst) || !!in->ieee80211_ptr == !!out->ieee80211_ptr ||
++	    !br_ap_packet_policy_rcu(in, out))
++		return false;
++	br = netdev_priv(dev);
++	return br_ap_endpoint_rcu(br, in, src, 0) && br_ap_endpoint_rcu(br, out, dst, 0);
++}
++
++/* An extra, already-present AP BSS on the same wireless device
++ * does not change the ordinary known-unicast wired-to-AP egress.
++ * Do not extend this to another wired ingress, foreign radio supplier,
++ * AP VLAN, WDS, station, or mesh. Only cfg80211's public struct prefix
++ * (wiphy/iftype) is used; wireless backports own the rest.
++ */
++static bool br_ap_other_ap_member_rcu(const struct net_device *dev,
++				      const struct net_device *out)
++{
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	const struct wireless_dev *wdev = READ_ONCE(dev->ieee80211_ptr);
++	const struct wireless_dev *ewdev = READ_ONCE(out->ieee80211_ptr);
++	const struct wiphy *wiphy;
++
++	if (!wdev || !ewdev || is_vlan_dev(dev) ||
++	    READ_ONCE(wdev->iftype) != NL80211_IFTYPE_AP ||
++	    READ_ONCE(ewdev->iftype) != NL80211_IFTYPE_AP)
++		return false;
++	wiphy = READ_ONCE(wdev->wiphy);
++	return wiphy && wiphy == READ_ONCE(ewdev->wiphy);
++#else
++	return false;
++#endif
++}
++
++/* Flat downstream conformance: one actual wired ingress, the exact
++ * known WLAN egress, and optionally other AP BSSes of the same wiphy.
++ * All existing domain, FDB, endpoint and mutation fences still apply.
++ * This only characterizes the software topology, not the silicon
++ * ingress key. Bridge membership changes still revoke active owners.
++ */
++static bool br_ap_flat_path_rcu(const struct net_device *dev,
++				const struct net_device *in,
++					 const struct net_device *out,
++					 const unsigned char *src,
++					 const unsigned char *dst)
++{
++	const struct net_bridge_port *p;
++	struct net_bridge *br;
++	bool have_in = false, have_out = false;
++
++	if (!br_ap_pair_eligible_rcu(dev, in, out, src, dst))
++		return false;
++	br = netdev_priv(dev);
++	list_for_each_entry_rcu(p, &br->port_list, list) {
++		if (p->dev == in && !have_in)
++			have_in = true;
++		else if (p->dev == out && !have_out)
++			have_out = true;
++		else if (p->dev == in || p->dev == out ||
++			 !br_ap_other_ap_member_rcu(p->dev, out))
++			return false;
++	}
++	return have_in && have_out;
++}
++
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++static bool br_ap_vlan_port_rcu(const struct net_device *dev, u16 vid, bool access)
++{
++	const struct net_bridge_port *p = br_port_get_check_rcu(dev);
++	struct net_bridge_vlan_group *vg;
++	struct net_bridge_vlan *v;
++
++	if (!p)
++		return false;
++	vg = nbp_vlan_group_rcu(p);
++	if (!vg)
++		return false;
++	v = br_vlan_find(vg, vid);
++	if (!v || br_vlan_is_master(v) || !br_vlan_should_use(v) ||
++	    br_vlan_get_state(v) != BR_STATE_FORWARDING ||
++	    (READ_ONCE(v->priv_flags) & (BR_VLFLAG_NEIGH_SUPPRESS_ENABLED |
++					 BR_VLFLAG_NEIGH_FORWARD_GRAT_ENABLED)) ||
++	    rcu_access_pointer(v->tinfo.tunnel_dst))
++		return false;
++	if (access && (READ_ONCE(vg->num_vlans) != 1 ||
++		       br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING))
++		return false;
++
++	/* UNTAGGED governs egress, not tagged input. Keep non-PVID input. */
++	if (!access)
++		return br_get_pvid(vg) != vid;
++	return br_get_pvid(vg) == vid &&
++	       !!(READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED);
++}
++#endif
++
++/* Linux bridge semantics only. The caller must independently verify a
++ * single on-wire C-tag, DSA ingress identity, wireless BSS/peer/key and
++ * the hardware's lookup/rewrite semantics. No VID inference from a PVID
++ * on the trunk, from an interface name, or from endpoint MACs alone.
++ * Use under RCU and the same admission lock held by change notifiers.
++ */
++static bool br_ap_pair_eligible_vlan_rcu(const struct net_device *dev,
++					 const struct net_device *in, const struct net_device *out,
++				  const unsigned char *src, const unsigned char *dst, u16 vid)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct net_bridge *br;
++
++	if (!static_branch_unlikely(&br_ap_watch) || !vid || vid >= VLAN_VID_MASK ||
++	    !in || !out || in == out ||
++	    !src || !dst || !is_valid_ether_addr(src) || !is_valid_ether_addr(dst) ||
++	    ether_addr_equal(src, dst) || in->ieee80211_ptr || !out->ieee80211_ptr ||
++	    is_vlan_dev(in) || is_vlan_dev(out) || !br_ap_domain_rcu(dev, vid) ||
++	    !br_ap_packet_policy_rcu(in, out))
++		return false;
++	br = netdev_priv(dev);
++	if (READ_ONCE(br->vlan_proto) != htons(ETH_P_8021Q) ||
++	    br_opt_get(br, BROPT_FDB_LOCAL_VLAN_0))
++		return false;
++	return br_ap_endpoint_rcu(br, in, src, vid) && br_ap_endpoint_rcu(br, out, dst, vid) &&
++	       br_ap_vlan_port_rcu(in, vid, false) && br_ap_vlan_port_rcu(out, vid, true);
++#else
++	return false;
++#endif
++}
++
++/* The tagged direct path has precisely the two target-VID participants;
++ * unrelated VLANs on the same bridge do not enlarge its domain. The
++ * bridge's master VLAN entry may be context-only (not a local member).
++ * All ordinary endpoint/VLAN/policy predicates and mutation fences apply.
++ */
++static bool br_ap_vlan_path_rcu(const struct net_device *dev,
++				const struct net_device *in,
++					 const struct net_device *out,
++					 const unsigned char *src,
++					 const unsigned char *dst, u16 vid)
++{
++#if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	struct net_bridge_vlan_group *vg;
++	const struct net_bridge_vlan *v;
++	const struct net_bridge_port *p;
++	struct net_bridge *br;
++	bool have_in = false, have_out = false;
++
++	if (!br_ap_pair_eligible_vlan_rcu(dev, in, out, src, dst, vid))
++		return false;
++	br = netdev_priv(dev);
++	vg = br_vlan_group_rcu(br);
++	v = vg ? br_vlan_find(vg, vid) : NULL;
++	if (!v || !br_vlan_is_master(v) || br_vlan_should_use(v))
++		return false;
++
++	list_for_each_entry_rcu(p, &br->port_list, list) {
++		if (p->dev == in && !have_in) {
++			have_in = true;
++			continue;
++		}
++		if (p->dev == out && !have_out) {
++			have_out = true;
++			continue;
++		}
++		vg = nbp_vlan_group_rcu(p);
++		/* Any extra member of the target VID requires wider actual
++		 * ingress/match proof; members of other VIDs do not.
++		 */
++		if (vg && br_vlan_find(vg, vid))
++			return false;
++	}
++	return have_in && have_out;
++#else
++	return false;
++#endif
++}
++
++/* Snapshot an exact currently learned endpoint, not a local/static/user or
++ * externally supplied FDB entry. OFFLOADED alone is not ownership evidence
++ * and does not disqualify an independently dynamic exact entry.
++ */
++static bool br_ap_fdb_updated_rcu(struct net_bridge *br,
++				  const struct net_device *dev,
++				 const unsigned char *addr, u16 vid,
++				 unsigned long *updated)
++{
++	const struct net_bridge_fdb_entry *f;
++	const struct net_bridge_port *p;
++
++	p = br_port_get_check_rcu(dev);
++	if (!p || p->br != br)
++		return false;
++	f = br_fdb_find_rcu(br, addr, vid);
++	if (!f || READ_ONCE(f->dst) != p)
++		return false;
++	if (!br_ap_fdb_dynamic(f))
++		return false;
++	*updated = READ_ONCE(f->updated);
++	return true;
++}
++
++/* Remaining software FDB lifetime only. No FDB update/refresh and no
++ * hardware ownership or policy authority. RTNL, RCU and the caller's
++ * existing synchronous bridge-admission/prechange lock must all be held.
++ * The result is a conservative snapshot: retire *before* this deadline
++ * and recheck current scope and remaining time before each publication.
++ * A subsequent ordinary software learn may increase an entry's deadline,
++ * but cannot extend this returned value. Age/topology changes remain a
++ * separately fenced policy event; no refresh through accelerated traffic.
++ */
++bool br_ap_pair_fdb_deadline_rcu(const struct net_device *dev,
++				 const struct net_device *in, const struct net_device *out,
++				 const unsigned char *src, const unsigned char *dst,
++				 u16 vid, unsigned long *deadline)
++{
++	struct net_bridge *br;
++	unsigned long age, a, b, now, remaining, until;
++
++	ASSERT_RTNL();
++	if (!deadline || !dev || !in || !out || !src || !dst ||
++	    (vid && !static_branch_unlikely(&br_ap_watch)) ||
++	    !(vid ? br_ap_vlan_path_rcu(dev, in, out, src, dst, vid) :
++		    br_ap_flat_path_rcu(dev, in, out, src, dst)))
++		return false;
++	br = netdev_priv(dev);
++	/* No altered hold_time() during a topology change. */
++	age = READ_ONCE(br->ageing_time);
++	if (!age || age > MAX_JIFFY_OFFSET || READ_ONCE(br->topology_change) ||
++	    READ_ONCE(br->stp_enabled) != BR_NO_STP ||
++	    !br_ap_fdb_updated_rcu(br, in, src, vid, &a) ||
++	    !br_ap_fdb_updated_rcu(br, out, dst, vid, &b))
++		return false;
++
++	/* Sample now after both timestamps, preventing a concurrent valid
++	 * refresh from being interpreted as an old unsigned-wrap timestamp.
++	 */
++	now = jiffies;
++	if (time_after(a, now) || time_after(b, now) ||
++	    now - a >= age || now - b >= age)
++		return false;
++	remaining = min(age - (now - a), age - (now - b));
++	until = now + remaining;
++
++	/* The same atomic prechange lock gates publication. A racing policy
++	 * mutator begins its counted notifier before its path change, and the
++	 * original eligibility helpers reject that pending mutation.
++	 */
++	if (READ_ONCE(br->ageing_time) != age || READ_ONCE(br->topology_change) ||
++	    READ_ONCE(br->stp_enabled) != BR_NO_STP ||
++	    (vid && !static_branch_unlikely(&br_ap_watch)) ||
++	    !(vid ? br_ap_vlan_path_rcu(dev, in, out, src, dst, vid) :
++		    br_ap_flat_path_rcu(dev, in, out, src, dst)) ||
++	    !time_after(until, jiffies))
++		return false;
++	*deadline = until;
++	return true;
++}
++EXPORT_SYMBOL_GPL(br_ap_pair_fdb_deadline_rcu);
++
+ /* When a static FDB entry is added, the mac address from the entry is
+  * added to the bridge private HW address list and all required ports
+  * are then updated with the new information.
+@@ -315,6 +883,7 @@ static void fdb_del_hw_addr(struct net_bridge *br, const unsigned char *addr)
+ static void fdb_delete(struct net_bridge *br, struct net_bridge_fdb_entry *f,
+ 		       bool swdev_notify)
+ {
++	br_ap_fdb_change_begin(br, f);
+ 	trace_fdb_delete(br, f);
+ 
+ 	if (test_bit(BR_FDB_STATIC, &f->flags))
+@@ -327,6 +896,7 @@ static void fdb_delete(struct net_bridge *br, struct net_bridge_fdb_entry *f,
+ 		atomic_dec(&br->fdb_n_learned);
+ 	fdb_notify(br, f, RTM_DELNEIGH, swdev_notify);
+ 	kfree_rcu(f, rcu);
++	br_ap_change_end(br);
+ }
+ 
+ /* Delete a local entry if no other port had the same address.
+@@ -999,6 +1569,20 @@ static bool __fdb_mark_active(struct net_bridge_fdb_entry *fdb)
+ 		  test_and_clear_bit(BR_FDB_NOTIFY_INACTIVE, &fdb->flags));
+ }
+ 
++static bool br_fdb_refresh_updated(struct net_bridge_fdb_entry *fdb)
++{
++	unsigned long old, now;
++
++	do {
++		/* Sample time after the last refresh, even on a CAS retry. */
++		old = smp_load_acquire(&fdb->updated);
++		now = jiffies;
++		if (old == now)
++			return false;
++	} while (cmpxchg(&fdb->updated, old, now) != old);
++	return true;
++}
++
+ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 		   const unsigned char *addr, u16 vid, unsigned long flags)
+ {
+@@ -1016,17 +1600,15 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 				br_warn(br, "received packet on %s with own address as source address (addr:%pM, vlan:%u)\n",
+ 					source->dev->name, addr, vid);
+ 		} else {
+-			unsigned long now = jiffies;
+ 			bool fdb_modified = false;
+ 
+-			if (now != READ_ONCE(fdb->updated)) {
+-				WRITE_ONCE(fdb->updated, now);
++			if (br_fdb_refresh_updated(fdb))
+ 				fdb_modified = __fdb_mark_active(fdb);
+-			}
+ 
+ 			/* fastpath: update of existing entry */
+ 			if (unlikely(source != READ_ONCE(fdb->dst) &&
+ 				     !test_bit(BR_FDB_STICKY, &fdb->flags))) {
++				br_ap_fdb_change_begin(br, fdb);
+ 				br_switchdev_fdb_notify(br, fdb, RTM_DELNEIGH);
+ 				WRITE_ONCE(fdb->dst, source);
+ 				fdb_modified = true;
+@@ -1040,13 +1622,17 @@ void br_fdb_update(struct net_bridge *br, struct net_bridge_port *source,
+ 				 */
+ 				if (unlikely(test_bit(BR_FDB_LOCKED, &fdb->flags)))
+ 					clear_bit(BR_FDB_LOCKED, &fdb->flags);
++				br_ap_change_end(br);
+ 			}
+ 
+ 			if (unlikely(test_bit(BR_FDB_ADDED_BY_USER, &flags))) {
++				/* Dynamic-only ownership applies to flat entries too. */
++				br_ap_fdb_change_begin(br, fdb);
+ 				set_bit(BR_FDB_ADDED_BY_USER, &fdb->flags);
+ 				if (test_and_clear_bit(BR_FDB_DYNAMIC_LEARNED,
+ 						       &fdb->flags))
+ 					atomic_dec(&br->fdb_n_learned);
++				br_ap_change_end(br);
+ 			}
+ 			if (unlikely(fdb_modified)) {
+ 				trace_br_fdb_update(br, source, addr, vid, flags);
+@@ -1208,20 +1794,19 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 	}
+ 
+ 	fdb = br_fdb_find(br, addr, vid);
++	if ((!fdb && !(flags & NLM_F_CREATE)) || (fdb && flags & NLM_F_EXCL))
++		return fdb ? -EEXIST : -ENOENT;
++	br_ap_change_begin(br, addr);
+ 	if (fdb == NULL) {
+-		if (!(flags & NLM_F_CREATE))
+-			return -ENOENT;
+-
+ 		fdb = fdb_create(br, source, addr, vid,
+ 				 BIT(BR_FDB_ADDED_BY_USER));
+-		if (!fdb)
++		if (!fdb) {
++			br_ap_change_end(br);
+ 			return -ENOMEM;
++		}
+ 
+ 		modified = true;
+ 	} else {
+-		if (flags & NLM_F_EXCL)
+-			return -EEXIST;
+-
+ 		if (READ_ONCE(fdb->dst) != source) {
+ 			WRITE_ONCE(fdb->dst, source);
+ 			modified = true;
+@@ -1268,6 +1853,7 @@ static int fdb_add_entry(struct net_bridge *br, struct net_bridge_port *source,
+ 		fdb_notify(br, fdb, RTM_NEWNEIGH, true);
+ 	}
+ 
++	br_ap_change_end(br);
+ 	return 0;
+ }
+ 
+@@ -1538,7 +2124,7 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 			      bool swdev_notify)
+ {
+ 	struct net_bridge_fdb_entry *fdb;
+-	bool modified = false;
++	bool modified = false, moved;
+ 	int err = 0;
+ 
+ 	trace_br_fdb_external_learn_add(br, p, addr, vid);
+@@ -1575,9 +2161,15 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 			goto err_unlock;
+ 		}
+ 
++		/* Even an externally learned refresh may race ordinary learning
++		 * taking over this entry between the old flag test and the write.
++		 * Bracket the whole mutation before any timestamp or flag write.
++		 */
++		br_ap_change_begin(br, addr);
++		moved = READ_ONCE(fdb->dst) != p;
+ 		WRITE_ONCE(fdb->updated, jiffies);
+ 
+-		if (READ_ONCE(fdb->dst) != p) {
++		if (moved) {
+ 			WRITE_ONCE(fdb->dst, p);
+ 			modified = true;
+ 		}
+@@ -1606,6 +2198,7 @@ int br_fdb_external_learn_add(struct net_bridge *br, struct net_bridge_port *p,
+ 
+ 		if (modified)
+ 			fdb_notify(br, fdb, RTM_NEWNEIGH, swdev_notify);
++		br_ap_change_end(br);
+ 	}
+ 
+ err_unlock:

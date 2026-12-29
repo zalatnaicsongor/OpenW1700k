@@ -1,0 +1,56 @@
+Subject: [PATCH] netfilter: revoke bridge paths before publishing packet hooks
+
+A new ingress or bridge hook must see the next forwarded packet. Notify
+the bridge before publishing the hook and wait for readers when removing
+the callback.
+
+---
+--- a/include/linux/netfilter.h
++++ b/include/linux/netfilter.h
+@@ -70,6 +70,7 @@ static inline void nf_inet_addr_mask(const union nf_inet_addr *a1,
+ struct nf_br_utils {
+ 	bool (*fdb_valid_dst)(const struct net_device *dev,
+ 			      const unsigned char *addr, u16 vid);
++	void (*ap_change)(struct net *net, bool begin);
+ };
+ 
+ extern const struct nf_br_utils __rcu *nf_br_utils_hook;
+--- a/net/bridge/br_nf_utils.c
++++ b/net/bridge/br_nf_utils.c
+@@ -24,6 +24,7 @@ static bool nf_br_fdb_valid_dst(const struct net_device *dev,
+ }
+ 
+ static const struct nf_br_utils nf_br_utils = {
++	.ap_change	= br_ap_filter_change,
+ 	.fdb_valid_dst	= nf_br_fdb_valid_dst,
+ };
+ 
+@@ -35,4 +36,5 @@ void br_nf_utils_init(void)
+ void br_nf_utils_fini(void)
+ {
+ 	RCU_INIT_POINTER(nf_br_utils_hook, NULL);
++	synchronize_rcu();
+ }
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -441,9 +441,20 @@ static int __nf_register_net_hook(struct net *net, int pf,
+ 	new_hooks = nf_hook_entries_grow(p, reg);
+ 
+ 	if (!IS_ERR(new_hooks)) {
++		const struct nf_br_utils *br = NULL;
++
+ 		hooks_validate(new_hooks);
++		rcu_read_lock();
++		if (pf == NFPROTO_BRIDGE || pf == NFPROTO_NETDEV ||
++		    (pf == NFPROTO_INET && reg->hooknum == NF_INET_INGRESS))
++			br = rcu_dereference(nf_br_utils_hook);
++		if (br)
++			br->ap_change(net, true);
+ 		rcu_assign_pointer(*pp, new_hooks);
+ 		bump_hook_base_seq(net);
++		if (br)
++			br->ap_change(net, false);
++		rcu_read_unlock();
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
