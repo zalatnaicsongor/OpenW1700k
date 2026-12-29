@@ -713,8 +713,9 @@ config KERNEL_NET_AIROHA_W1700K_L2
 	depends on PACKAGE_kmod-airoha-eth=y && PACKAGE_kmod-mt7996-firmware=y
 	help
 	  Use the PPE for eligible downstream unicast traffic to MT7996
-	  stations. Both parser banks are shared, so this replaces bridger
-	  and firewall4 flow offload. Rebuild the kernel, modules and image.
+	  stations. This replaces firewall4 hardware and bridge flow offload.
+	  Keep LAN2 as the only wired bridge port and exclude the bridge
+	  from bridger. See target/linux/airoha/w1700k-l2.md for setup.
 endef
 
 $(eval $(call KernelPackage,airoha-eth))
