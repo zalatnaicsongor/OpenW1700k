@@ -1,7 +1,0 @@
-# Explicit W1700K native L2 profile; merge with exact normal base config.
-CONFIG_PACKAGE_w1700k-l2-focused-profile=y
-# CONFIG_PACKAGE_bridger is not set
-# CONFIG_PACKAGE_luci-app-airoha-flowsense is not set
-# CONFIG_PACKAGE_kmod-ipt-offload is not set
-# Ordinary official-v0.8 native L2 profile and downstream owner.
-CONFIG_AIROHA_NATIVE_L2_PROFILE=y
