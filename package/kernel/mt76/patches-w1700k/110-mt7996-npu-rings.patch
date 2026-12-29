@@ -77,16 +77,7 @@ mappings on timeout.
  	/* protects coredump data */
  	struct mutex dump_mutex;
  #ifdef CONFIG_DEV_COREDUMP
-@@ -787,8 +804,6 @@ struct mt7996_dev {
- 
- 	dma_addr_t npu_txd_addr[2 * MT7996_NPU_TXD_SIZE];
- 
--	bool npu_bypass_5g;
--
- 	bool ibf;
- 	u8 fw_debug_wm;
- 	u8 fw_debug_wa;
-@@ -832,6 +847,9 @@ struct mt7996_dev {
+@@ -832,6 +849,9 @@ struct mt7996_dev {
  	bool vow_atf_en;
  };
  
@@ -96,16 +87,7 @@ mappings on timeout.
  enum {
  	WFDMA0 = 0x0,
  	WFDMA1,
-@@ -1027,8 +1045,6 @@ static inline bool mt7996_sta_ttlm_active(struct mt7996_sta *msta)
- 	for (int __i = 0; __i < ARRAY_SIZE((dev)->radio_phy); __i++)	\
- 		if (((phy) = (dev)->radio_phy[__i]) != NULL)
- 
--extern bool npu_bypass_5g_with_6g;
--
- extern const struct ieee80211_ops mt7996_ops;
- extern struct pci_driver mt7996_pci_driver;
- extern struct pci_driver mt7996_hif_driver;
-@@ -1036,6 +1052,9 @@ extern struct pci_driver mt7996_hif_driver;
+@@ -1036,6 +1056,9 @@ extern struct pci_driver mt7996_hif_driver;
  struct mt7996_dev *mt7996_mmio_probe(struct device *pdev,
  				     void __iomem *mem_base, u32 device_id);
  void mt7996_rro_hw_init(struct mt7996_dev *dev);
@@ -115,7 +97,7 @@ mappings on timeout.
  void mt7996_wfsys_reset(struct mt7996_dev *dev);
  irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
  u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
-@@ -1055,16 +1074,31 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
+@@ -1055,16 +1078,31 @@ int mt7996_eeprom_get_target_power(struct mt7996_dev *dev,
  s8 mt7996_eeprom_get_power_delta(struct mt7996_dev *dev, int band);
  bool mt7996_eeprom_has_background_radar(struct mt7996_dev *dev);
  int mt7996_dma_init(struct mt7996_dev *dev);
@@ -150,7 +132,7 @@ mappings on timeout.
  void mt7996_mac_full_reset_queue(struct mt7996_dev *dev);
  int mt7996_run(struct mt7996_phy *phy);
  int mt7996_mcu_init(struct mt7996_dev *dev);
-@@ -1327,7 +1361,7 @@ static inline bool mt7996_has_sta_prof_cntdwn(struct mt7996_dev *dev)
+@@ -1327,7 +1365,7 @@ static inline bool mt7996_has_sta_prof_cntdwn(struct mt7996_dev *dev)
  	return is_mt7996(&dev->mt76) || is_mt7992(&dev->mt76);
  }
  
@@ -159,7 +141,7 @@ mappings on timeout.
  void mt7996_init_led_mux(struct mt7996_dev *dev);
  void mt7996_mac_reset_counters(struct mt7996_phy *phy);
  void mt7996_mac_cca_stats_reset(struct mt7996_phy *phy);
-@@ -1356,7 +1390,8 @@ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
+@@ -1356,7 +1394,8 @@ void mt7996_mac_twt_teardown_flow(struct mt7996_dev *dev,
  				  u8 flowid);
  void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
  				struct ieee80211_sta *sta,
@@ -169,7 +151,7 @@ mappings on timeout.
  void mt7996_sta_scs_free(struct mt7996_dev *dev, struct mt7996_sta *msta);
  u16 mt7996_mac_sta_links(struct mt7996_dev *dev, struct ieee80211_vif *vif,
  			 struct ieee80211_sta *sta);
-@@ -1435,7 +1470,13 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev);
+@@ -1435,7 +1474,13 @@ void mt7996_dma_rro_start(struct mt7996_dev *dev);
  int __mt7996_npu_hw_init(struct mt7996_dev *dev);
  int mt7996_npu_hw_init(struct mt7996_dev *dev);
  int mt7996_npu_hw_stop(struct mt7996_dev *dev);
@@ -183,7 +165,7 @@ mappings on timeout.
  #else
  static inline int __mt7996_npu_hw_init(struct mt7996_dev *dev)
  {
-@@ -1452,10 +1493,37 @@ static inline int mt7996_npu_hw_stop(struct mt7996_dev *dev)
+@@ -1452,10 +1497,37 @@ static inline int mt7996_npu_hw_stop(struct mt7996_dev *dev)
  	return 0;
  }
  
@@ -533,19 +515,21 @@ mappings on timeout.
  }
 --- a/mt7996/mmio.c
 +++ b/mt7996/mmio.c
-@@ -17,11 +17,6 @@
+@@ -17,10 +17,10 @@
  static bool wed_enable;
  module_param(wed_enable, bool, 0644);
  
 -bool npu_bypass_5g_with_6g = true;
 -module_param(npu_bypass_5g_with_6g, bool, 0644);
--MODULE_PARM_DESC(npu_bypass_5g_with_6g,
++bool npu_bypass_5g_with_6g;
++module_param(npu_bypass_5g_with_6g, bool, 0444);
+ MODULE_PARM_DESC(npu_bypass_5g_with_6g,
 -		 "Bypass NPU for 5 GHz when a 6 GHz station is active (default: enabled)");
--
++		 "Optional load-time 5 GHz PPE bypass while 6 GHz is active (default: disabled)");
+ 
  #define INVALID_REG_ADDR	0xffffffff
  
- static const struct __base mt7996_reg_base[] = {
-@@ -505,7 +500,8 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
+@@ -505,7 +505,8 @@ int mt7996_mmio_wed_init(struct mt7996_dev *dev, void *pdev_ptr,
  	struct pci_dev *pci_dev = pdev_ptr;
  	u32 hif1_ofs;
  
@@ -555,7 +539,7 @@ mappings on timeout.
  		return 0;
  
  	hif1_ofs = dev->hif2 ? MT_WFDMA0_PCIE1(0) - MT_WFDMA0(0) : 0;
-@@ -739,18 +735,9 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
+@@ -739,18 +740,9 @@ void mt7996_dual_hif_set_irq_mask(struct mt7996_dev *dev, bool write_reg,
  static void mt7996_rx_poll_complete(struct mt76_dev *mdev,
  				    enum mt76_rxq_id q)
  {
@@ -576,7 +560,7 @@ mappings on timeout.
  }
  
  /* TODO: support 2/4/6/8 MSI-X vectors */
-@@ -761,6 +748,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+@@ -761,6 +753,9 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
  	struct mtk_wed_device *wed_hif2 = &dev->mt76.mmio.wed_hif2;
  	u32 i, intr, mask, intr1 = 0;
  
@@ -586,7 +570,7 @@ mappings on timeout.
  	if (dev->hif2 && mtk_wed_device_active(wed_hif2)) {
  		mtk_wed_device_irq_set_mask(wed_hif2, 0);
  		intr1 = mtk_wed_device_irq_get(wed_hif2,
-@@ -814,10 +804,8 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
+@@ -814,10 +809,8 @@ static void mt7996_irq_tasklet(struct tasklet_struct *t)
  		u32 val = mt76_rr(dev, MT_MCU_CMD);
  
  		mt76_wr(dev, MT_MCU_CMD, val);
