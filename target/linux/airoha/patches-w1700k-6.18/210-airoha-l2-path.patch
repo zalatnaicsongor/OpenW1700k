@@ -1,0 +1,553 @@
+Subject: [PATCH] net: airoha: match a learned LAN2 row to its wireless peer
+
+Resolve the destination through the bridge and WDMA, then recheck the
+path after dropping the PPE lock. Tie the encoded action to the learned
+MAC pair, VID and current station.
+
+---
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_path.h
+@@ -0,0 +1,167 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include <linux/ap_native_policy.h>
++
++static int airoha_l2_find_path_locked(struct airoha_ppe *ppe,
++				      u32 ingress_ifindex, const u8 *src,
++				      const u8 *dst, u16 vid,
++				      struct net_device **bridge,
++				      struct net_device **egress)
++{
++	struct net_device *in, *out, *br;
++	struct airoha_gdm_dev *gdm;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ingress_ifindex || !is_valid_ether_addr(src) ||
++	    !is_valid_ether_addr(dst) || ether_addr_equal(src, dst) ||
++	    vid >= VLAN_VID_MASK)
++		return -EINVAL;
++	in = dev_get_by_index_rcu(&init_net, ingress_ifindex);
++	if (!in || netdev_uses_dsa(in) || is_vlan_dev(in) ||
++	    airoha_ap_is_wifi(in))
++		return -EOPNOTSUPP;
++	gdm = netdev_priv(in);
++	if (!airoha_is_valid_gdm_dev(ppe->eth, gdm) ||
++	    gdm->port->id != AIROHA_GDM4_IDX || gdm->port->devs[0] != gdm)
++		return -EOPNOTSUPP;
++	br = netdev_master_upper_dev_get_rcu(in);
++	if (!br || !netif_is_bridge_master(br) ||
++	    br_fdb_find_port(br, src, vid) != in)
++		return -ESTALE;
++	out = br_fdb_find_port(br, dst, vid);
++	if (!out || out == in || !airoha_ap_is_wifi(out) || is_vlan_dev(out) ||
++	    netdev_uses_dsa(out))
++		return -EOPNOTSUPP;
++	*bridge = br;
++	*egress = out;
++	return 0;
++}
++
++/* Snapshots expire when either dynamic FDB entry ages out. */
++struct airoha_l2_candidate {
++	u8 src[ETH_ALEN], dst[ETH_ALEN];
++	u16 vid;
++	u32 br_idx, in_idx, out_idx, npu_generation;
++	bool ipv4;
++	u64 path_epoch, policy_epoch;
++	unsigned long fdb_until;
++	struct airoha_wdma_info wifi;
++};
++
++static int airoha_l2_snapshot_locked(struct airoha_ppe *ppe, u32 ingress,
++				     const u8 *src, const u8 *dst, u16 vid,
++				     bool frozen, struct net_device **wifi_dev,
++				     struct airoha_l2_candidate *c)
++{
++	struct net_device *in, *out, *br;
++	struct airoha_npu *npu;
++	unsigned long deadline;
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++	if ((ppe->invalidating && !(frozen && ppe->l2_window)) ||
++	    (frozen && (!ppe->l2_window || !ppe->invalidating)) ||
++	    ppe->stopping || ppe->recovering || ppe->lookup_quarantined ||
++	    !ppe->ap_registered || !ppe->l2_path_epoch ||
++	    ppe->l2_path_epoch == U64_MAX ||
++	    net_ap_native_policy_busy(&init_net))
++		return -EAGAIN;
++	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu || npu != READ_ONCE(ppe->npu) || !airoha_npu_is_online(npu))
++		return -ENODEV;
++	err = airoha_l2_find_path_locked(ppe, ingress, src, dst, vid, &br,
++					 &out);
++	if (err)
++		return err;
++	in = dev_get_by_index_rcu(&init_net, ingress);
++	if (!br_ap_pair_fdb_deadline_rcu(br, in, out, src, dst, vid, &deadline))
++		return -ESTALE;
++	*c = (struct airoha_l2_candidate){
++		.vid = vid,
++		.br_idx = br->ifindex,
++		.in_idx = ingress,
++		.out_idx = out->ifindex,
++		.npu_generation = READ_ONCE(npu->generation),
++		.path_epoch = ppe->l2_path_epoch,
++		.policy_epoch = net_ap_native_policy_generation(&init_net),
++		.fdb_until = deadline,
++	};
++	ether_addr_copy(c->src, src);
++	ether_addr_copy(c->dst, dst);
++	*wifi_dev = out;
++	return 0;
++}
++
++static bool airoha_l2_same_path(const struct airoha_l2_candidate *a,
++				const struct airoha_l2_candidate *b)
++{
++	return a->br_idx == b->br_idx && a->in_idx == b->in_idx &&
++	       a->out_idx == b->out_idx && a->vid == b->vid &&
++	       a->npu_generation == b->npu_generation &&
++	       a->path_epoch == b->path_epoch &&
++	       a->policy_epoch == b->policy_epoch &&
++	       ether_addr_equal(a->src, b->src) &&
++	       ether_addr_equal(a->dst, b->dst);
++}
++
++/* Recheck the bridge path after dropping ppe_lock for the WDMA lookup. */
++static int airoha_l2_resolve(struct airoha_ppe *ppe, u32 ingress, const u8 *src,
++			     const u8 *dst, u16 vid, bool frozen,
++			     struct airoha_l2_candidate *out)
++{
++	struct airoha_l2_candidate before, after;
++	struct net_device *dev, *now;
++	struct airoha_wdma_info wifi = { .wcid = U16_MAX };
++	int err;
++
++	ASSERT_RTNL();
++	lockdep_assert_held(&flow_offload_mutex);
++	rcu_read_lock();
++	spin_lock_bh(&ppe_lock);
++	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, vid, frozen,
++					&dev, &before);
++	spin_unlock_bh(&ppe_lock);
++	if (err)
++		goto done;
++	err = airoha_ppe_get_wdma_info(dev, dst, &wifi);
++	if (err || wifi.idx != 1 || !airoha_ap_wdma_action_fits(&wifi, dst)) {
++		err = err ?: -EOPNOTSUPP;
++		goto done;
++	}
++	spin_lock_bh(&ppe_lock);
++	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, vid, frozen,
++					&now, &after);
++	if (!err && (now != dev || !airoha_l2_same_path(&before, &after)))
++		err = -ESTALE;
++	if (!err) {
++		/* A software refresh during resolve cannot extend the prior
++		 * snapshot; a new observation can derive a new deadline.
++		 */
++		after.fdb_until =
++			time_before(before.fdb_until, after.fdb_until) ?
++				before.fdb_until :
++				after.fdb_until;
++		if (!time_after(after.fdb_until, jiffies)) {
++			err = -ESTALE;
++		} else {
++			after.wifi = wifi;
++			*out = after;
++		}
++	}
++	spin_unlock_bh(&ppe_lock);
++done:
++	rcu_read_unlock();
++	return err;
++}
++
++static int airoha_l2_resolve_frozen(struct airoha_ppe *ppe,
++				    const struct airoha_l2_candidate *prior,
++				    struct airoha_l2_candidate *fresh)
++{
++	int err;
++
++	err = airoha_l2_resolve(ppe, prior->in_idx, prior->src, prior->dst,
++				prior->vid, true, fresh);
++	if (!err)
++		fresh->ipv4 = prior->ipv4;
++	return err;
++}
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_owner.h
+@@ -0,0 +1,373 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++static bool airoha_l2_admit(const struct airoha_l2_candidate *c,
++			    unsigned long now)
++{
++	if (!c->br_idx || !c->in_idx || !c->out_idx ||
++	    c->in_idx == c->out_idx || c->vid >= VLAN_VID_MASK ||
++	    !c->path_epoch || !c->policy_epoch ||
++	    !time_after(c->fdb_until, now))
++		return false;
++	if (!is_valid_ether_addr(c->src) || !is_valid_ether_addr(c->dst) ||
++	    ether_addr_equal(c->src, c->dst) ||
++	    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
++		return false;
++	return c->ipv4 && airoha_native_wdma_protected(&c->wifi);
++}
++
++enum airoha_l2_owner_state {
++	AIROHA_L2_OWNER_FREE,
++	AIROHA_L2_OWNER_PREPARED,
++	AIROHA_L2_OWNER_STAGED,
++	AIROHA_L2_OWNER_OPENING,
++	AIROHA_L2_OWNER_ACTIVE,
++	AIROHA_L2_OWNER_CLOSING,
++	AIROHA_L2_OWNER_RETIRED,
++	AIROHA_L2_OWNER_UNCERTAIN,
++	/* FE row does not forward; prior radio exposure retained. */
++	AIROHA_L2_OWNER_DETACHED,
++};
++
++/* A replacement key completes a key revocation. A station revocation
++ * requires removal even when the forwarding engine has stopped.
++ */
++enum airoha_l2_radio_lifetime {
++	AIROHA_L2_RADIO_CURRENT,
++	AIROHA_L2_RADIO_KEY_REVOKED,
++	AIROHA_L2_RADIO_REVOKED,
++	AIROHA_L2_RADIO_COMPLETED,
++};
++
++struct airoha_l2_owner {
++	struct airoha_l2_candidate scope;
++	struct airoha_foe_entry post;
++	u64 cookie;
++	u32 slot;
++	enum airoha_l2_owner_state state;
++	bool write_attempted, lookup_attempted, gate_closed;
++	u8 radio_state;
++};
++
++static bool
++airoha_l2_owner_radio_complete_allowed(const struct airoha_l2_owner *o,
++				       bool station_removed)
++{
++	return o->radio_state == AIROHA_L2_RADIO_COMPLETED ||
++	       o->radio_state == AIROHA_L2_RADIO_KEY_REVOKED ||
++	       (station_removed && o->radio_state == AIROHA_L2_RADIO_REVOKED);
++}
++
++static bool airoha_l2_same_station(const struct airoha_l2_candidate *a,
++				   const struct airoha_l2_candidate *b)
++{
++	return airoha_l2_same_path(a, b) && a->wifi.native_bridge_ok &&
++	       b->wifi.native_bridge_ok && a->wifi.wcid == b->wifi.wcid &&
++	       a->wifi.idx == b->wifi.idx && a->wifi.bss == b->wifi.bss &&
++	       a->wifi.queue == b->wifi.queue &&
++	       a->wifi.native_protected_radio ==
++		       b->wifi.native_protected_radio &&
++	       a->wifi.native_key_idx == b->wifi.native_key_idx &&
++	       a->ipv4 == b->ipv4 &&
++	       ether_addr_equal(a->wifi.peer, b->wifi.peer);
++}
++
++static bool airoha_l2_learned_key(const struct airoha_foe_entry *learned,
++				  const u8 *src, const u8 *dst, u16 vid)
++{
++	const struct airoha_native_l2 *n = &learned->native_l2;
++
++	return FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, learned->ib1) ==
++		       AIROHA_FOE_STATE_UNBIND &&
++	       FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, learned->ib1) ==
++		       PPE_PKT_TYPE_BRIDGE &&
++	       !(learned->ib1 & (AIROHA_FOE_IB1_BIND_STATIC |
++				 AIROHA_FOE_IB1_UNBIND_PREBIND)) &&
++	       n->in_vlan == vid &&
++	       n->dmac_hi == get_unaligned_be32(dst) &&
++	       n->dmac_lo == get_unaligned_be16(dst + 4) &&
++	       n->smac_hi == get_unaligned_be32(src) &&
++	       n->smac_lo == get_unaligned_be16(src + 4);
++}
++
++static bool airoha_l2_learned_image(const struct airoha_l2_candidate *c,
++				    const struct airoha_foe_entry *learned,
++				    const struct airoha_foe_entry *post)
++{
++	return airoha_l2_learned_key(learned, c->src, c->dst, c->vid) &&
++	       !memcmp(&learned->native_l2, &post->native_l2,
++		       offsetof(struct airoha_native_l2, reserved));
++}
++
++struct airoha_l2_sample {
++	struct airoha_l2_candidate observed;
++	struct airoha_foe_entry learned;
++	u64 cookie;
++	u32 slot;
++};
++
++static bool airoha_l2_verified_image(const struct airoha_l2_candidate *c,
++				     const struct airoha_l2_sample *sample,
++				     const struct airoha_foe_entry *learned,
++				     const struct airoha_foe_entry *post)
++{
++	struct airoha_foe_entry expected;
++
++	if (!airoha_l2_same_station(c, &sample->observed) ||
++	    !airoha_l2_learned_image(c, &sample->learned, post) ||
++	    !airoha_l2_learned_image(c, learned, post) ||
++	    !airoha_l2_same_key(&sample->learned, learned) ||
++	    !airoha_ap_wdma_action_matches(
++		    &c->wifi, c->dst, post->native_l2.data, post->native_l2.ib2,
++		    post->native_l2.etype))
++		return false;
++
++	/* Compare the whole action, including reserved bits and VLAN rewrite. */
++	if (airoha_l2_encode_untagged_egress(
++		    &expected, learned,
++		    FIELD_GET(AIROHA_FOE_IB1_BIND_TIMESTAMP, post->ib1),
++		    post->native_l2.data, post->native_l2.ib2,
++		    post->native_l2.etype, !!c->vid))
++		return false;
++	return !memcmp(&expected, post, sizeof(expected));
++}
++
++static bool airoha_l2_owner_prepare(struct airoha_l2_owner *o,
++				    const struct airoha_l2_candidate *c,
++				    const struct airoha_l2_sample *sample,
++				    u64 cookie, u32 slot, u32 entries,
++				    const struct airoha_foe_entry *learned,
++				    const struct airoha_foe_entry *post,
++				    unsigned long now)
++{
++	if (o->state != AIROHA_L2_OWNER_FREE || !cookie || slot >= entries ||
++	    sample->cookie != cookie || sample->slot != slot ||
++	    !time_after(sample->observed.fdb_until, now) ||
++	    !airoha_l2_admit(c, now) ||
++	    !airoha_l2_verified_image(c, sample, learned, post))
++		return false;
++
++	*o = (struct airoha_l2_owner){ .scope = *c,
++				       .cookie = cookie,
++				       .slot = slot,
++				       .post = *post,
++				       .state = AIROHA_L2_OWNER_PREPARED };
++	return true;
++}
++
++/* A natural hardware age/relearn is not retirement to a different owner.
++ * prior exposure, reservation/cookie, full key and current path
++ * remain the same. Never adopt a moved/recreated FDB, station or key.
++ */
++static bool airoha_l2_owner_relearn_key(const struct airoha_l2_owner *o,
++					const struct airoha_foe_entry *learned)
++{
++	return o->radio_state == AIROHA_L2_RADIO_CURRENT &&
++	       ((o->state == AIROHA_L2_OWNER_ACTIVE && !o->gate_closed) ||
++		(o->state == AIROHA_L2_OWNER_DETACHED && o->gate_closed)) &&
++	       o->cookie && o->write_attempted && o->lookup_attempted &&
++	       airoha_l2_learned_image(&o->scope, learned, &o->post) &&
++	       airoha_l2_same_key(&o->post, learned);
++}
++
++static bool airoha_l2_owner_same_post(const struct airoha_l2_owner *o,
++				      const struct airoha_foe_entry *post)
++{
++	return !((post->ib1 ^ o->post.ib1) & ~AIROHA_FOE_IB1_BIND_TIMESTAMP) &&
++	       !memcmp(&post->native_l2, &o->post.native_l2,
++		       sizeof(post->native_l2));
++}
++
++static bool airoha_l2_owner_reprepare(struct airoha_l2_owner *o,
++				      const struct airoha_l2_candidate *fresh,
++				      const struct airoha_l2_sample *sample,
++				      const struct airoha_foe_entry *learned,
++				      const struct airoha_foe_entry *post,
++				      unsigned long now)
++{
++	if (!airoha_l2_owner_relearn_key(o, &sample->learned) ||
++	    !airoha_l2_owner_relearn_key(o, learned) ||
++	    o->cookie != sample->cookie || o->slot != sample->slot ||
++	    !airoha_l2_same_station(&o->scope, fresh) ||
++	    !time_after(sample->observed.fdb_until, now) ||
++	    !airoha_l2_admit(fresh, now) ||
++	    !airoha_l2_verified_image(fresh, sample, learned, post) ||
++	    !airoha_l2_owner_same_post(o, post))
++		return false;
++	/* Sticky write/lookup exposure and cookie/slot are not reset, even
++	 * before this particular rebind write. No queue drain or new owner.
++	 */
++	o->scope = *fresh;
++	o->post = *post;
++	o->state = AIROHA_L2_OWNER_PREPARED;
++	return true;
++}
++
++/* A delayed same-key witness can meet an already restored BIND. A
++ * fresh frozen full readback of that exact same post (except timestamp)
++ * and current scope can reopen without writing or adopting any row.
++ */
++static bool airoha_l2_owner_recheck_bound(
++	struct airoha_l2_owner *o, const struct airoha_l2_candidate *fresh,
++	const struct airoha_l2_sample *sample,
++	const struct airoha_foe_entry *actual, unsigned long now)
++{
++	if (o->state != AIROHA_L2_OWNER_ACTIVE ||
++	    !airoha_l2_owner_relearn_key(o, &sample->learned) ||
++	    o->cookie != sample->cookie || o->slot != sample->slot ||
++	    !airoha_l2_same_station(&o->scope, fresh) ||
++	    !airoha_l2_same_station(&sample->observed, fresh) ||
++	    !time_after(sample->observed.fdb_until, now) ||
++	    !airoha_l2_admit(fresh, now) ||
++	    !airoha_l2_owner_same_post(o, actual))
++		return false;
++	o->scope = *fresh;
++	o->post = *actual;
++	o->state = AIROHA_L2_OWNER_STAGED;
++	return true;
++}
++
++static bool airoha_l2_owner_staged(struct airoha_l2_owner *o,
++				   const struct airoha_foe_entry *readback,
++				   bool lookup_closed)
++{
++	if (o->state != AIROHA_L2_OWNER_PREPARED || !o->write_attempted ||
++	    !lookup_closed || memcmp(&o->post, readback, sizeof(*readback)))
++		return false;
++	o->state = AIROHA_L2_OWNER_STAGED;
++	return true;
++}
++
++/* Check before hardware gate open, under the same lock as PRECHANGE.
++ * Repeat after readback in activate; failure after attempted open means
++ * the caller must synchronously close, never forget the staged owner.
++ */
++static bool airoha_l2_owner_scope_live(const struct airoha_l2_owner *o,
++				       const struct airoha_l2_candidate *fresh,
++				       unsigned long now)
++{
++	return airoha_l2_same_station(&o->scope, fresh) &&
++	       time_after(o->scope.fdb_until, now) &&
++	       airoha_l2_admit(fresh, now);
++}
++
++static bool
++airoha_l2_owner_can_activate(const struct airoha_l2_owner *o,
++			     const struct airoha_l2_candidate *fresh,
++			     unsigned long now)
++{
++	return o->state == AIROHA_L2_OWNER_STAGED &&
++	       airoha_l2_owner_scope_live(o, fresh, now);
++}
++
++/* Revalidate after the final BUSY wait immediately before mask enable.
++ * OPENING retains exclusive ownership before any hardware exposure; do
++ * not report ACTIVE until both masks and supplier are read back.
++ */
++static bool airoha_l2_owner_begin_open(struct airoha_l2_owner *o,
++				       const struct airoha_l2_candidate *fresh,
++				       unsigned long now)
++{
++	if (!airoha_l2_owner_can_activate(o, fresh, now))
++		return false;
++	o->lookup_attempted = true;
++	o->state = AIROHA_L2_OWNER_OPENING;
++	return true;
++}
++
++static bool airoha_l2_owner_activate(struct airoha_l2_owner *o,
++				     const struct airoha_l2_candidate *fresh,
++				     bool lookup_verified_open,
++				     unsigned long now)
++{
++	if (!lookup_verified_open || o->state != AIROHA_L2_OWNER_OPENING ||
++	    !airoha_l2_owner_scope_live(o, fresh, now))
++		return false;
++	o->state = AIROHA_L2_OWNER_ACTIVE;
++	o->gate_closed = false;
++	return true;
++}
++
++/* On mutation, provider must close matching lookup before it lets
++ * policy change; queueing retirement is not a closure acknowledgment.
++ */
++static bool airoha_l2_owner_close(struct airoha_l2_owner *o, bool lookup_closed)
++{
++	if (o->state == AIROHA_L2_OWNER_CLOSING ||
++	    o->state == AIROHA_L2_OWNER_DETACHED)
++		return o->gate_closed;
++	if (o->state != AIROHA_L2_OWNER_ACTIVE &&
++	    o->state != AIROHA_L2_OWNER_STAGED &&
++	    o->state != AIROHA_L2_OWNER_OPENING &&
++	    !(o->state == AIROHA_L2_OWNER_PREPARED && o->write_attempted))
++		return false;
++	o->gate_closed = lookup_closed;
++	o->state = lookup_closed ? AIROHA_L2_OWNER_CLOSING :
++				   AIROHA_L2_OWNER_UNCERTAIN;
++	return lookup_closed;
++}
++
++/* No write without comparing the frozen slot to its exact
++ * immutable postimage, except the already documented mutable timestamp.
++ * The provider still owns fresh hardware reads, writes and completion.
++ */
++static bool
++airoha_l2_owner_invalidate_image(struct airoha_l2_owner *o,
++				 const struct airoha_foe_entry *actual,
++				 struct airoha_foe_entry *invalid)
++{
++	if (o->state != AIROHA_L2_OWNER_CLOSING || !o->gate_closed)
++		return false;
++	if (!airoha_l2_owner_same_post(o, actual)) {
++		o->state = AIROHA_L2_OWNER_UNCERTAIN;
++		return false;
++	}
++	*invalid = *actual;
++	invalid->ib1 = 0;
++	return true;
++}
++
++/* Exact invalidated postimage of a never-opened owner before recycle. */
++static bool airoha_l2_owner_retired_never_opened(
++	struct airoha_l2_owner *o, u64 cookie, u32 slot,
++	const struct airoha_foe_entry *readback, bool no_pending)
++{
++	if (o->state != AIROHA_L2_OWNER_CLOSING || !o->gate_closed ||
++	    o->cookie != cookie || o->slot != slot || o->lookup_attempted ||
++	    !no_pending || readback->ib1 ||
++	    memcmp(&o->post.native_l2, &readback->native_l2,
++		   sizeof(readback->native_l2))) {
++		if (o->state == AIROHA_L2_OWNER_CLOSING)
++			o->state = AIROHA_L2_OWNER_UNCERTAIN;
++		return false;
++	}
++	o->state = AIROHA_L2_OWNER_RETIRED;
++	return true;
++}
++
++/* A frozen never-opened row may already be non-forwarding. Retire
++ * its reservation without overwriting a possibly new UNBIND row.
++ * Never accept a foreign BIND or a previously exposed owner.
++ */
++static bool airoha_l2_owner_aged_never_opened(
++	struct airoha_l2_owner *o, u64 cookie, u32 slot,
++	const struct airoha_foe_entry *actual, bool no_pending)
++{
++	u32 state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, actual->ib1);
++
++	if (o->state != AIROHA_L2_OWNER_CLOSING || !o->gate_closed ||
++	    o->cookie != cookie || o->slot != slot || o->lookup_attempted ||
++	    !no_pending ||
++	    (state != AIROHA_FOE_STATE_INVALID &&
++	     state != AIROHA_FOE_STATE_UNBIND))
++		return false;
++	o->state = AIROHA_L2_OWNER_RETIRED;
++	return true;
++}
++
++static bool
++airoha_l2_owner_can_release_never_opened(const struct airoha_l2_owner *o,
++					 u64 cookie)
++{
++	return o->cookie == cookie && !o->lookup_attempted &&
++	       (o->state == AIROHA_L2_OWNER_RETIRED ||
++		(o->state == AIROHA_L2_OWNER_PREPARED && !o->write_attempted));
++}
