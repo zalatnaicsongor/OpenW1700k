@@ -8,7 +8,7 @@ unrelated stations keep their bindings when the scope is known.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/airoha/airoha_l2_queue.h
-@@ -0,0 +1,829 @@
+@@ -0,0 +1,858 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#include <linux/bitmap.h>
 +#include <linux/vmalloc.h>
@@ -441,7 +441,8 @@ unrelated stations keep their bindings when the scope is known.
 +	bool supplier,
 +		forwarding_only = scope == AIROHA_L2_CHANGE_WIFI_FORWARDING;
 +	bool vlan_domain = scope == AIROHA_L2_CHANGE_BR_VLAN_PRE ||
-+			   scope == AIROHA_L2_CHANGE_BR_VLAN_POST;
++			   scope == AIROHA_L2_CHANGE_BR_VLAN_POST ||
++			   scope == AIROHA_L2_CHANGE_BR_DOMAIN_PRE;
 +	bool removed = scope == AIROHA_L2_CHANGE_WIFI_STATION_REMOVED;
 +	bool key_pre = scope == AIROHA_L2_CHANGE_WIFI_KEY_PRECHANGE;
 +	bool completion = removed ||
@@ -456,7 +457,8 @@ unrelated stations keep their bindings when the scope is known.
 +	 * transaction, before idle_ready lets publish_finish resolve/write.
 +	 */
 +	bool cancel_pending = !aged && hw && hw->pending && !hw->idle_ready &&
-+			      fdb_vid >= 0;
++			      (fdb_vid >= 0 ||
++			       scope == AIROHA_L2_CHANGE_BR_DOMAIN_PRE);
 +	bool pending_event = pending_wifi || cancel_pending;
 +
 +	lockdep_assert_held(&ppe_lock);
@@ -679,6 +681,33 @@ unrelated stations keep their bindings when the scope is known.
 +{
 +	return airoha_l2_revoke_locked(ppe, addr, br_idx, -1,
 +				       AIROHA_L2_CHANGE_ADDR, vid, NULL);
++}
++
++/* A known topology mutation changes every native bridge decision. The
++ * existing typed detach path keeps radio exposure while stopping the FE.
++ * If any owner cannot be identified, the caller retains global closure.
++ */
++static bool airoha_l2_topology_change_locked(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : NULL;
++	unsigned long i;
++	u32 bridge = 0;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!hw || bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES))
++		return false;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		const struct airoha_l2_candidate *c =
++			hw->pending && !hw->rebinding && i == hw->sample.slot ?
++			&hw->sample.observed : &hw->owner[i].scope;
++
++		if (!c->br_idx || (bridge && bridge != c->br_idx))
++			return false;
++		bridge = c->br_idx;
++	}
++	return airoha_l2_scoped_change_locked(ppe, NULL, bridge, -1,
++					      AIROHA_L2_CHANGE_BR_DOMAIN_PRE);
 +}
 +
 +static bool airoha_l2_scoped_aged_locked(struct airoha_ppe *ppe,

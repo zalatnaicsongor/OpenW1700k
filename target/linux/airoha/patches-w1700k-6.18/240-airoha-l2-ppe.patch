@@ -24,7 +24,7 @@ resetting the NPU.
  #include <net/dst_metadata.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
-@@ -22,6 +27,67 @@
+@@ -22,6 +27,69 @@
   */
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
@@ -37,6 +37,7 @@ resetting the NPU.
 +	AIROHA_L2_CHANGE_WIFI_FORWARDING,
 +	AIROHA_L2_CHANGE_BR_VLAN_PRE,
 +	AIROHA_L2_CHANGE_BR_VLAN_POST,
++	AIROHA_L2_CHANGE_BR_DOMAIN_PRE,
 +	AIROHA_L2_CHANGE_WIFI_STATION_REMOVED,
 +	AIROHA_L2_CHANGE_WIFI_KEY_PRECHANGE,
 +	AIROHA_L2_CHANGE_WIFI_KEY_INSTALLED,
@@ -47,6 +48,7 @@ resetting the NPU.
 +			     enum airoha_l2_change_scope scope);
 +static bool airoha_l2_scoped_fdb_vid_locked(struct airoha_ppe *ppe,
 +					    const u8 *addr, u32 br_idx, u16 vid);
++static bool airoha_l2_topology_change_locked(struct airoha_ppe *ppe);
 +static int airoha_l2_recovery_allowed(struct airoha_ppe *ppe);
 +static int airoha_l2_recovery_flush(struct airoha_ppe *ppe);
 +static void airoha_l2_quarantine_locked(struct airoha_ppe *ppe);
@@ -92,7 +94,7 @@ resetting the NPU.
  
  static const struct rhashtable_params airoha_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, node),
-@@ -106,34 +172,31 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
+@@ -106,34 +174,31 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
  {
  	struct airoha_gdm_port *port = dev->port;
  	struct airoha_eth *eth = dev->eth;
@@ -137,7 +139,7 @@ resetting the NPU.
  }
  
  static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
-@@ -153,6 +216,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+@@ -153,6 +218,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
  	sram_ppe_num_data_entries =
  		PPE_RAM_NUM_ENTRIES_SHIFT(sram_ppe_num_data_entries);
  
@@ -146,7 +148,7 @@ resetting the NPU.
  	for (i = 0; i < eth->soc->num_ppe; i++) {
  		airoha_fe_wr(eth, REG_PPE_TB_BASE(i),
  			     ppe->foe_dma + sram_tb_size);
-@@ -288,10 +353,19 @@ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
+@@ -288,10 +355,19 @@ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
  	return 0;
  }
  
@@ -167,7 +169,7 @@ resetting the NPU.
  	struct net_device_path_ctx ctx = {
  		.dev = dev,
  	};
-@@ -309,6 +383,8 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
+@@ -309,6 +385,8 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
  	if (err)
  		return err;
  
@@ -176,7 +178,7 @@ resetting the NPU.
  	path = &stack.path[stack.num_paths - 1];
  	if (path->type != DEV_PATH_MTK_WDMA)
  		return -EINVAL;
-@@ -316,6 +392,18 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
+@@ -316,6 +394,18 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
  	info->idx = path->mtk_wdma.wdma_idx;
  	info->bss = path->mtk_wdma.bss;
  	info->wcid = path->mtk_wdma.wcid;
@@ -195,7 +197,7 @@ resetting the NPU.
  
  	return 0;
  }
-@@ -693,6 +781,23 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+@@ -693,6 +783,23 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
  		FIELD_PREP(AIROHA_FOE_IB2_NBQ, nbq);
  }
  
@@ -219,7 +221,7 @@ resetting the NPU.
  static struct airoha_foe_entry *
  airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
  {
-@@ -700,21 +805,28 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
+@@ -700,21 +807,28 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
  
  	lockdep_assert_held(&ppe_lock);
  
@@ -253,7 +255,7 @@ resetting the NPU.
  
  		for (i = 0; i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
  		     i++)
-@@ -759,7 +871,12 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -759,7 +873,12 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
  	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
  	u32 *ptr = (u32 *)hwe, val;
@@ -267,7 +269,7 @@ resetting the NPU.
  
  	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
  		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
-@@ -769,10 +886,107 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -769,10 +888,107 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
  		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
  
@@ -379,7 +381,7 @@ resetting the NPU.
  }
  
  static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
-@@ -1410,7 +1624,7 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+@@ -1410,7 +1626,7 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
  	rcu_read_lock();
  
  	npu = rcu_dereference(eth->npu);
@@ -388,7 +390,7 @@ resetting the NPU.
  		u64 packets = ppe->foe_stats[index].packets;
  		u64 bytes = ppe->foe_stats[index].bytes;
  		struct airoha_foe_stats npu_stats;
-@@ -1476,10 +1690,14 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
+@@ -1476,10 +1692,14 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
  	for (i = 0; i < sram_num_entries; i++) {
  		int err;
  
@@ -403,7 +405,7 @@ resetting the NPU.
  	}
  
  	return 0;
-@@ -1520,52 +1738,190 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
+@@ -1520,52 +1740,190 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
  	return err;
  }
  
@@ -607,7 +609,7 @@ resetting the NPU.
  	/* Netfilter flowtable can try to offload flower rules while not all
  	 * the net_devices are registered or initialized. Delay offloading
  	 * until all net_devices are registered in the system.
-@@ -1592,7 +1948,7 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -1592,7 +1950,7 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
  	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
  	u16 now, diff;
  
@@ -616,7 +618,7 @@ resetting the NPU.
  		return;
  
  	now = (u16)jiffies;
-@@ -1604,6 +1960,341 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -1604,6 +1962,345 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
  	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
  }
  
@@ -784,6 +786,9 @@ resetting the NPU.
 +	 * dynamic FDB change names the concrete (MAC, VID) entry. Unknown
 +	 * kinds or global events retain the conservative path.
 +	 */
++	if (change->kind == BR_AP_CHANGE_GENERIC && !change->addr &&
++	    airoha_l2_topology_change_locked(ppe))
++		goto unlock;
 +	if (!change->br->ifindex ||
 +	    (change->kind != BR_AP_CHANGE_GENERIC &&
 +	     change->kind != BR_AP_CHANGE_VLAN_POLICY_ONLY &&
@@ -897,7 +902,8 @@ resetting the NPU.
 +		case NETDEV_CHANGELOWERSTATE:
 +		case NETDEV_VLAN_CHANGE:
 +			spin_lock_bh(&ppe_lock);
-+			airoha_l2_path_changed_locked(ppe);
++			if (!airoha_l2_topology_change_locked(ppe))
++				airoha_l2_path_changed_locked(ppe);
 +			spin_unlock_bh(&ppe_lock);
 +			break;
 +		}
@@ -958,7 +964,7 @@ resetting the NPU.
  void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
  {
  	struct airoha_gdm_port *port = dev->port;
-@@ -1679,6 +2370,43 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
+@@ -1679,6 +2376,43 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
  }
  EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
  
@@ -1002,7 +1008,7 @@ resetting the NPU.
  int airoha_ppe_init(struct airoha_eth *eth)
  {
  	int foe_size, err, ppe_num_stats_entries;
-@@ -1691,14 +2419,24 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1691,14 +2425,24 @@ int airoha_ppe_init(struct airoha_eth *eth)
  
  	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
@@ -1029,7 +1035,7 @@ resetting the NPU.
  	if (!ppe->foe)
  		return -ENOMEM;
  
-@@ -1711,9 +2449,9 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1711,9 +2455,9 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
  	if (ppe_num_stats_entries > 0) {
  		foe_size = ppe_num_stats_entries * sizeof(*ppe->foe_stats);
@@ -1042,7 +1048,7 @@ resetting the NPU.
  		if (!ppe->foe_stats)
  			return -ENOMEM;
  	}
-@@ -1739,9 +2477,27 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1739,9 +2483,27 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	err = airoha_ppe_debugfs_init(ppe);
  	if (err)
  		goto error_l2_flow_table_destroy;
@@ -1071,7 +1077,7 @@ resetting the NPU.
  error_l2_flow_table_destroy:
  	rhashtable_destroy(&ppe->l2_flows);
  error_flow_table_destroy:
-@@ -1752,21 +2508,87 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1752,21 +2514,87 @@ error_flow_table_destroy:
  
  void airoha_ppe_deinit(struct airoha_eth *eth)
  {
