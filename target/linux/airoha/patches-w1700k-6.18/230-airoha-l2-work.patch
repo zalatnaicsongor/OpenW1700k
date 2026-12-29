@@ -2,7 +2,8 @@ Subject: [PATCH] net: airoha: defer LAN2 learns and revoke affected entries
 
 Move path resolution and hardware waits out of RX. Coalesce work per
 slot and discard stale observations. Match station, key and FDB events
-to their owners and close all paths if the scope is ambiguous.
+to their owners. Check pending rows on forwarding changes too, so
+unrelated stations keep their bindings when the scope is known.
 
 ---
 --- /dev/null
@@ -449,7 +450,7 @@ to their owners and close all paths if the scope is ambiguous.
 +		!aged && !br_idx && !forwarding_only &&
 +		(scope == AIROHA_L2_CHANGE_ADDR || key_pre || completion) &&
 +		fdb_vid == -1;
-+	bool pending_wifi = hw && hw->pending && radio;
++	bool pending_wifi = hw && hw->pending && (radio || forwarding_only);
 +	bool radio_changed = false;
 +	/* Atomic FDB cannot take flow_offload_mutex: only cancel an unstarted
 +	 * transaction, before idle_ready lets publish_finish resolve/write.
