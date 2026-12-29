@@ -1,0 +1,515 @@
+Subject: [PATCH] net: airoha: program the L2 parser and verify SRAM accesses
+
+Both banks must use the same parser. Check each bank against the
+firmware defaults, roll back partial changes and verify indirect reads
+before using a learned row.
+
+---
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_parser.h
+@@ -0,0 +1,221 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++/* Both PPE banks share the EtherType selectors. Change only the IP bits. */
++#ifndef __AIROHA_PPE_NATIVE_PARSER_H
++#define __AIROHA_PPE_NATIVE_PARSER_H
++
++static bool airoha_l2_parser_signature(struct airoha_eth *eth, int bank,
++				       u32 slots)
++{
++	return airoha_fe_rr(eth, REG_PPE_PPE_FLOW_CFG(bank)) ==
++		       AIROHA_PARSER_BASE_FLOW &&
++	       airoha_fe_rr(eth, AIROHA_L2_CFG(bank)) ==
++		       AIROHA_PARSER_BASE_CFG &&
++	       airoha_fe_rr(eth, AIROHA_L2_ETYPE_EN(bank)) == slots &&
++	       airoha_l2_etype_pairs(eth, bank);
++}
++
++static bool airoha_l2_parser_all(struct airoha_eth *eth, u32 slots)
++{
++	int i;
++
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++)
++		if (!airoha_l2_parser_signature(eth, i, slots))
++			return false;
++	return true;
++}
++
++static bool airoha_l2_classifier_ready_locked(struct airoha_ppe *ppe,
++					      u32 *generation)
++{
++	u32 gen, after;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++	if (!generation || !airoha_ap_classifier_target(ppe->eth) ||
++	    !ppe->l2_parser_ready || ppe->l2_parser_stop ||
++	    ppe->l2_parser_owned != GENMASK(AIROHA_L2_PPE_COUNT - 1, 0) ||
++	    ppe->stopping || ppe->recovering || ppe->lookup_quarantined ||
++	    ppe->sram_cmd_pending || !ppe->npu ||
++	    rcu_access_pointer(ppe->eth->npu) != ppe->npu ||
++	    !airoha_npu_parser_fw_qualified(ppe->npu, &gen) ||
++	    gen != ppe->l2_parser_generation ||
++	    !airoha_l2_parser_all(ppe->eth, AIROHA_PARSER_BASE_SLOTS &
++						    ~AIROHA_L2_IP_SLOT_MASK) ||
++	    !airoha_npu_parser_fw_qualified(ppe->npu, &after) || after != gen)
++		return false;
++	*generation = gen;
++	return true;
++}
++
++/* Restore only fields we actually attempted to change, while lookup is
++ * closed and the same exact supplier generation is current. Do not mask an
++ * unrelated third register image or write pair values/flow/config fields.
++ */
++static int airoha_l2_parser_rollback_locked(struct airoha_ppe *ppe,
++					    struct airoha_npu *supplier,
++					    u32 generation)
++{
++	struct airoha_eth *eth = ppe->eth;
++	const u32 selectors = AIROHA_PARSER_BASE_SLOTS &
++			      ~AIROHA_L2_IP_SLOT_MASK;
++	const u32 en = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	u32 gen, slots;
++	int i, err = 0;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++	ppe->l2_parser_ready = false;
++	if (!supplier || !airoha_npu_parser_fw_qualified(supplier, &gen) ||
++	    gen != generation)
++		return -ESTALE;
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++)
++		if ((airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i)) & en) ||
++		    (airoha_fe_rr(eth, REG_PPE_GLO_CFG(i)) &
++		     PPE_GLO_CFG_BUSY_MASK))
++			return -EBUSY;
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		if (!(ppe->l2_parser_owned & BIT(i)))
++			continue;
++		if (!airoha_npu_parser_fw_qualified(supplier, &gen) ||
++		    gen != generation)
++			return -ESTALE;
++		slots = airoha_fe_rr(eth, AIROHA_L2_ETYPE_EN(i));
++		if ((slots != selectors && slots != AIROHA_PARSER_BASE_SLOTS) ||
++		    !airoha_l2_parser_signature(eth, i, slots)) {
++			err = -EIO;
++			continue;
++		}
++		if (slots == selectors)
++			airoha_fe_wr(eth, AIROHA_L2_ETYPE_EN(i),
++				     AIROHA_PARSER_BASE_SLOTS);
++		if (!airoha_l2_parser_signature(eth, i,
++						AIROHA_PARSER_BASE_SLOTS)) {
++			err = -EIO;
++			continue;
++		}
++		ppe->l2_parser_owned &= ~BIT(i);
++	}
++	if (!airoha_npu_parser_fw_qualified(supplier, &gen) ||
++	    gen != generation ||
++	    !airoha_l2_parser_all(eth, AIROHA_PARSER_BASE_SLOTS))
++		return -EIO;
++	return err;
++}
++
++static int airoha_l2_parser_apply(struct airoha_ppe *ppe)
++{
++	struct airoha_eth *eth = ppe->eth;
++	const u32 selectors = AIROHA_PARSER_BASE_SLOTS &
++			      ~AIROHA_L2_IP_SLOT_MASK;
++	const u32 en = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	u32 prior[AIROHA_L2_PPE_COUNT], gen, after;
++	int i, err;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (!airoha_ap_classifier_target(eth))
++		return -EOPNOTSUPP;
++	spin_lock_bh(&ppe_lock);
++	if (airoha_l2_classifier_ready_locked(ppe, &gen)) {
++		err = 0;
++		goto unlock;
++	}
++	/* Never reprogram a live table after a parser readback mismatch. */
++	if ((ppe->l2_parser_owned || ppe->l2_parser_ready) &&
++	    !ppe->l2_parser_stop && !ppe->stopping && !ppe->recovering) {
++		ppe->l2_parser_ready = false;
++		airoha_l2_path_changed_locked(ppe);
++		airoha_ppe_quarantine_tables(ppe);
++		err = -ESTALE;
++		goto unlock;
++	}
++	if (ppe->l2_parser_owned || ppe->l2_parser_ready ||
++	    ppe->l2_parser_stop || ppe->stopping || ppe->recovering ||
++	    ppe->lookup_quarantined || ppe->invalidating ||
++	    ppe->sram_cmd_pending || !ppe->l2 || !ppe->npu ||
++	    rcu_access_pointer(eth->npu) != ppe->npu) {
++		err = -ESTALE;
++		goto unlock;
++	}
++	if (!airoha_npu_parser_fw_qualified(ppe->npu, &gen) ||
++	    !airoha_l2_parser_all(eth, AIROHA_PARSER_BASE_SLOTS)) {
++		err = -EOPNOTSUPP;
++		goto unlock;
++	}
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		prior[i] = airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i));
++		if (!(prior[i] & PPE_SRAM_TABLE_EN_MASK)) {
++			err = -ESTALE;
++			goto unlock;
++		}
++	}
++	ppe->invalidating = true;
++	airoha_l2_path_changed_locked(ppe);
++	err = airoha_ppe_disable_tables(ppe);
++	spin_unlock_bh(&ppe_lock);
++	if (!err)
++		err = airoha_ppe_wait_idle(ppe);
++	spin_lock_bh(&ppe_lock);
++	if (err)
++		goto quarantine;
++	if (ppe->l2_parser_stop || ppe->stopping ||
++	    !airoha_npu_parser_fw_qualified(ppe->npu, &after) || after != gen)
++		goto stale;
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++)
++		if (airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i)) !=
++			    (prior[i] & ~en) ||
++		    (airoha_fe_rr(eth, REG_PPE_GLO_CFG(i)) &
++		     PPE_GLO_CFG_BUSY_MASK) ||
++		    !airoha_l2_parser_signature(eth, i,
++						AIROHA_PARSER_BASE_SLOTS))
++			goto stale;
++	ppe->l2_parser_generation = gen;
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		if (!airoha_npu_parser_fw_qualified(ppe->npu, &after) ||
++		    after != gen)
++			goto stale;
++		ppe->l2_parser_owned |= BIT(i); /* record before write */
++		airoha_fe_wr(eth, AIROHA_L2_ETYPE_EN(i), selectors);
++		if (!airoha_l2_parser_signature(eth, i, selectors))
++			goto stale;
++	}
++	if (!airoha_l2_parser_all(eth, selectors) ||
++	    !airoha_npu_parser_fw_qualified(ppe->npu, &after) || after != gen)
++		goto stale;
++	err = 0;
++	goto restore;
++stale:
++	err = -ESTALE;
++	if (airoha_l2_parser_rollback_locked(ppe, ppe->npu, gen))
++		goto quarantine;
++restore:
++	/* Restore both table enables only if neither bank changed. */
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++)
++		if (airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i)) !=
++		    (prior[i] & ~en)) {
++			if (err)
++				goto quarantine;
++			goto stale;
++		}
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		airoha_fe_rmw(eth, REG_PPE_TB_HASH_CFG(i), en, prior[i] & en);
++		if (airoha_fe_rr(eth, REG_PPE_TB_HASH_CFG(i)) != prior[i])
++			goto quarantine;
++	}
++	if (!err) {
++		ppe->l2_parser_ready = true;
++		if (!airoha_l2_classifier_ready_locked(ppe, &after) || after != gen)
++			goto quarantine;
++	}
++	ppe->invalidating = false;
++	goto unlock;
++quarantine:
++	ppe->l2_parser_ready = false;
++	airoha_ppe_quarantine_tables(ppe);
++	ppe->invalidating = false;
++	err = -EIO;
++unlock:
++	spin_unlock_bh(&ppe_lock);
++	return err;
++}
++
++#endif
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_sram.h
+@@ -0,0 +1,281 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#define AIROHA_NATIVE_WINDOW_ACK_US 5000
++#define AIROHA_NATIVE_WINDOW_SENTINELS 8
++
++struct airoha_native_window_anchor {
++	struct airoha_foe_entry row, sentinel;
++	u16 slot, sentinel_slot;
++};
++
++/* BUSY can change while both lookup enables are clear. */
++static void airoha_native_window_pin_config(struct airoha_ppe *ppe)
++{
++	struct airoha_native_window *d = &ppe->native_window;
++	const u32 en = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	unsigned int i;
++
++	lockdep_assert_held(&ppe_lock);
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		d->frozen_hash[i] =
++			airoha_fe_rr(ppe->eth, REG_PPE_TB_HASH_CFG(i)) & ~en;
++		d->frozen_table[i] = airoha_fe_rr(ppe->eth, REG_PPE_TB_CFG(i));
++		d->frozen_flow[i] =
++			airoha_fe_rr(ppe->eth, REG_PPE_PPE_FLOW_CFG(i));
++		d->frozen_global[i] =
++			airoha_fe_rr(ppe->eth, REG_PPE_GLO_CFG(i)) &
++			~PPE_GLO_CFG_BUSY_MASK;
++	}
++	d->frozen_valid = true;
++}
++
++static bool airoha_native_window_config_stable(struct airoha_ppe *ppe)
++{
++	struct airoha_native_window *d = &ppe->native_window;
++	unsigned int i;
++
++	if (!d->frozen_valid)
++		return false;
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++)
++		if (airoha_fe_rr(ppe->eth, REG_PPE_TB_HASH_CFG(i)) !=
++			    d->frozen_hash[i] ||
++		    airoha_fe_rr(ppe->eth, REG_PPE_TB_CFG(i)) !=
++			    d->frozen_table[i] ||
++		    airoha_fe_rr(ppe->eth, REG_PPE_PPE_FLOW_CFG(i)) !=
++			    d->frozen_flow[i] ||
++		    (airoha_fe_rr(ppe->eth, REG_PPE_GLO_CFG(i)) &
++		     ~PPE_GLO_CFG_BUSY_MASK) != d->frozen_global[i])
++			return false;
++	return true;
++}
++
++enum airoha_native_window_hw {
++	AIROHA_WINDOW_HW_IDLE,
++	AIROHA_WINDOW_HW_BUSY,
++	AIROHA_WINDOW_HW_LOOKUP,
++};
++
++static unsigned int airoha_native_window_hw_state(struct airoha_ppe *ppe)
++{
++	const u32 en = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
++	bool busy = false;
++	int i;
++
++	for (i = 0; i < AIROHA_L2_PPE_COUNT; i++) {
++		if (airoha_fe_rr(ppe->eth, REG_PPE_TB_HASH_CFG(i)) & en)
++			return AIROHA_WINDOW_HW_LOOKUP;
++		busy |= !!(airoha_fe_rr(ppe->eth, REG_PPE_GLO_CFG(i)) &
++			   PPE_GLO_CFG_BUSY_MASK);
++	}
++	return busy ? AIROHA_WINDOW_HW_BUSY : AIROHA_WINDOW_HW_IDLE;
++}
++
++static bool airoha_native_window_slot(struct airoha_ppe *ppe, u16 slot)
++{
++	u32 shift, expected = PPE_SRAM_NUM_ENTRIES;
++	int stats;
++
++	shift = FIELD_GET(PPE_SRAM_TB_NUM_ENTRY_MASK,
++			  airoha_fe_rr(ppe->eth, REG_PPE_TB_CFG(0)));
++	stats = airoha_ppe_get_num_stats_entries(ppe);
++	if (stats > 0) {
++		if ((u32)stats >= expected)
++			return false;
++		expected -= stats;
++	}
++	return shift <= 3 && (1024U << shift) == expected && slot < expected;
++}
++
++/* The FE may briefly assert BUSY even after an acknowledged read.
++ * Do not turn that single sample into ESTALE. Poll both lookup masks
++ * and BUSY; exit immediately if a mask changes and never issue a
++ * command with lookups enabled. Recheck slot/config at exit.
++ */
++static bool airoha_native_window_frozen(struct airoha_ppe *ppe, u16 slot)
++{
++	unsigned int state;
++	int err;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe->l2_window || !airoha_ap_classifier_target(ppe->eth))
++		return false;
++	if (!ppe->invalidating || ppe->stopping || ppe->recovering ||
++	    ppe->sram_cmd_pending || ppe->lookup_quarantined)
++		return false;
++	if (ppe->eth->soc->num_ppe != AIROHA_L2_PPE_COUNT)
++		return false;
++	if (!airoha_native_window_slot(ppe, slot))
++		return false;
++	state = airoha_native_window_hw_state(ppe);
++	if (state == AIROHA_WINDOW_HW_LOOKUP)
++		return false;
++	if (!airoha_native_window_config_stable(ppe))
++		return false;
++	if (state == AIROHA_WINDOW_HW_BUSY) {
++		err = read_poll_timeout_atomic(airoha_native_window_hw_state,
++					       state,
++					       state != AIROHA_WINDOW_HW_BUSY,
++					       10, AIROHA_NATIVE_WINDOW_ACK_US,
++					       false, ppe);
++		if (err)
++			return false;
++	}
++	if (state == AIROHA_WINDOW_HW_LOOKUP)
++		return false;
++	if (!airoha_native_window_slot(ppe, slot))
++		return false;
++	state = airoha_native_window_hw_state(ppe);
++	if (state == AIROHA_WINDOW_HW_LOOKUP)
++		return false;
++	/* A fresh BUSY pulse at recheck starts a second bounded wait, not
++	 * a blind command. This still has a finite total 10ms upper bound.
++	 */
++	if (state == AIROHA_WINDOW_HW_BUSY) {
++		err = read_poll_timeout_atomic(airoha_native_window_hw_state,
++					       state,
++					       state != AIROHA_WINDOW_HW_BUSY,
++					       10, AIROHA_NATIVE_WINDOW_ACK_US,
++					       false, ppe);
++		if (err)
++			return false;
++		if (state != AIROHA_WINDOW_HW_IDLE)
++			return false;
++	}
++	if (!airoha_native_window_slot(ppe, slot))
++		return false;
++	if (!airoha_native_window_config_stable(ppe))
++		return false;
++	return true;
++}
++
++/* The first nonzero read distinguishes exact from absent command echo.
++ * Do not write until the mode is known. A later mismatch stops the PPE.
++ */
++static int airoha_native_window_command(struct airoha_ppe *ppe, u16 slot,
++					bool wr)
++{
++	struct airoha_native_window *d = &ppe->native_window;
++	const u32 addr = FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, slot);
++	const u32 direction = wr ? PPE_SRAM_CTRL_WR_MASK : 0;
++	const u32 mask = PPE_SRAM_CTRL_ENTRY_MASK | PPE_SRAM_CTRL_WR_MASK;
++	u32 val;
++	int err = 0;
++
++	if (!airoha_native_window_frozen(ppe, slot))
++		return -ESTALE;
++	if (wr && !d->echo_mode)
++		return -ESTALE;
++	airoha_fe_wr(ppe->eth, REG_PPE_RAM_CTRL(0),
++		     addr | direction | PPE_SRAM_CTRL_REQ_MASK);
++	val = airoha_fe_rr(ppe->eth, REG_PPE_RAM_CTRL(0));
++	if (!(val & PPE_SRAM_CTRL_ACK_MASK)) {
++		err = read_poll_timeout_atomic(airoha_fe_rr, val,
++					       val & PPE_SRAM_CTRL_ACK_MASK, 10,
++					       AIROHA_NATIVE_WINDOW_ACK_US,
++					       false, ppe->eth,
++					       REG_PPE_RAM_CTRL(0));
++	}
++	if (!err) {
++		u32 expected = addr | direction;
++		u32 echoed = val & mask;
++
++		/* Zero expected is not evidence for either mode. Nonzero
++		 * commands discriminate exact echo from no echo at all.
++		 * Never accept a nonzero mismatch, or a switch after the
++		 * read-only transaction qualified the control-port mode.
++		 */
++		if (!d->echo_mode && expected) {
++			if (echoed == expected)
++				d->echo_mode = 1;
++			else if (!echoed)
++				d->echo_mode = 2;
++		}
++		if ((!d->echo_mode && echoed) ||
++		    (d->echo_mode == 1 && echoed != expected) ||
++		    (d->echo_mode == 2 && echoed) ||
++		    (!d->echo_mode && expected)) {
++			err = -EIO;
++		}
++	}
++	if (err) {
++		airoha_ppe_sram_failed(ppe, slot, wr, err);
++		return err;
++	}
++	return 0;
++}
++
++static int airoha_native_window_read(struct airoha_ppe *ppe, u16 slot,
++				     struct airoha_foe_entry *row)
++{
++	u32 words[sizeof(*row) / sizeof(u32)];
++	unsigned int i;
++	int err;
++
++	static_assert(sizeof(*row) == 80);
++	err = airoha_native_window_command(ppe, slot, false);
++	if (err)
++		return err;
++	for (i = 0; i < ARRAY_SIZE(words); i++)
++		words[i] = airoha_fe_rr(ppe->eth, REG_PPE_RAM_ENTRY(0, i));
++	memcpy(row, words, sizeof(words));
++	return 0;
++}
++
++/* Use a distinct INVALID slot for readback. Never write this slot. */
++static int airoha_native_window_sentinel(struct airoha_ppe *ppe, u16 slot,
++					 const struct airoha_foe_entry *owned,
++					 struct airoha_native_window_anchor *a)
++{
++	unsigned int i;
++	int err;
++
++	a->slot = slot;
++	a->row = *owned;
++	for (i = 0; i < AIROHA_NATIVE_WINDOW_SENTINELS; i++) {
++		a->sentinel_slot = slot ^ BIT(i);
++		err = airoha_native_window_read(ppe, a->sentinel_slot,
++						&a->sentinel);
++		if (err)
++			return err;
++		if (FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, a->sentinel.ib1) ==
++			    AIROHA_FOE_STATE_INVALID &&
++		    memcmp(&a->row, &a->sentinel, sizeof(a->row)))
++			return 0;
++	}
++	return -ENOSPC;
++}
++
++/* Read a distinct row first so stale data cannot pass verification. */
++static int
++airoha_native_window_contrast(struct airoha_ppe *ppe, u16 slot,
++			      const struct airoha_native_window_anchor *a,
++			      struct airoha_foe_entry *row)
++{
++	struct airoha_foe_entry witness;
++	const struct airoha_foe_entry *want;
++	u16 before;
++	int err;
++
++	if (slot == a->slot) {
++		before = a->sentinel_slot;
++		want = &a->sentinel;
++	} else {
++		before = a->slot;
++		want = &a->row;
++	}
++	if (before == slot)
++		return -EINVAL;
++	err = airoha_native_window_read(ppe, before, &witness);
++	if (err)
++		return err;
++	if (memcmp(&witness, want, sizeof(witness)))
++		goto stale;
++	err = airoha_native_window_read(ppe, slot, row);
++	if (err)
++		return err;
++	if (!memcmp(row, &witness, sizeof(*row)))
++		goto stale;
++	return 0;
++stale:
++	return -EIO;
++}
