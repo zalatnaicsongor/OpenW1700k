@@ -7,7 +7,7 @@ ownership when a failed write leaves the hardware state unknown.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/airoha/airoha_l2_hw.h
-@@ -0,0 +1,740 @@
+@@ -0,0 +1,806 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#include <linux/bitmap.h>
 +#include <linux/vmalloc.h>
@@ -60,8 +60,8 @@ ownership when a failed write leaves the hardware state unknown.
 +	return false;
 +}
 +
-+static bool airoha_l2_hw_context_locked(struct airoha_l2_hw *hw,
-+					const struct airoha_l2_candidate *c)
++static bool airoha_l2_hw_scope_locked(struct airoha_l2_hw *hw,
++				      const struct airoha_l2_candidate *c)
 +{
 +	struct airoha_ppe *ppe = hw->ppe;
 +	u32 generation;
@@ -74,10 +74,16 @@ ownership when a failed write leaves the hardware state unknown.
 +	       !net_ap_native_policy_busy(&init_net) &&
 +	       c->path_epoch == ppe->l2_path_epoch &&
 +	       c->policy_epoch == net_ap_native_policy_generation(&init_net) &&
-+	       time_after(c->fdb_until, jiffies) &&
 +	       airoha_l2_classifier_ready_locked(ppe, &generation) &&
 +	       generation == c->npu_generation &&
 +	       !airoha_l2_hw_revoked_alias_locked(hw, c);
++}
++
++static bool airoha_l2_hw_context_locked(struct airoha_l2_hw *hw,
++					const struct airoha_l2_candidate *c)
++{
++	return airoha_l2_hw_scope_locked(hw, c) &&
++	       time_after(c->fdb_until, jiffies);
 +}
 +
 +/* Only bank 0 supports native writes. Exclude the statistics area. */
@@ -169,7 +175,7 @@ ownership when a failed write leaves the hardware state unknown.
 +static int
 +airoha_l2_hw_restore_locked(struct airoha_l2_hw *hw,
 +			    const struct airoha_l2_candidate *current_scope,
-+			    struct airoha_l2_owner *o)
++			    struct airoha_l2_owner *o, bool expired)
 +{
 +	struct airoha_ppe *ppe = hw->ppe;
 +	const u32 en = PPE_SRAM_TABLE_EN_MASK | PPE_DRAM_TABLE_EN_MASK;
@@ -195,7 +201,7 @@ ownership when a failed write leaves the hardware state unknown.
 +	 * current epoch under this lock. All affected rows must already
 +	 * be non-forwarding. Unknown/global changes abort this path.
 +	 */
-+	if (hw->detaching) {
++	if (hw->detaching || expired) {
 +		u64 policy = net_ap_native_policy_generation(&init_net);
 +		unsigned int live = 0;
 +
@@ -208,13 +214,24 @@ ownership when a failed write leaves the hardware state unknown.
 +			    keep->scope.policy_epoch != policy ||
 +			    keep->scope.npu_generation != generation)
 +				return -ESTALE;
++			/* Expiry has no preceding scoped revocation to validate
++			 * the retained owners. Never renew a sibling's deadline.
++			 */
++			if (expired &&
++			    (!keep->cookie || keep->slot != slot ||
++			     !keep->write_attempted || !keep->lookup_attempted ||
++			     keep->radio_state >= AIROHA_L2_RADIO_COMPLETED))
++				return -ESTALE;
 +			if (keep->state == AIROHA_L2_OWNER_ACTIVE &&
 +			    !keep->gate_closed &&
-+			    keep->radio_state == AIROHA_L2_RADIO_CURRENT)
++			    keep->radio_state == AIROHA_L2_RADIO_CURRENT) {
++				if (expired && !airoha_l2_admit(&keep->scope, jiffies))
++					return -ESTALE;
 +				live++;
-+			else if (keep->state != AIROHA_L2_OWNER_DETACHED ||
-+				 !keep->gate_closed)
++			} else if (keep->state != AIROHA_L2_OWNER_DETACHED ||
++				   !keep->gate_closed) {
 +				return -ESTALE;
++			}
 +		}
 +		if (live != ppe->l2_live)
 +			return -ESTALE;
@@ -410,6 +427,43 @@ ownership when a failed write leaves the hardware state unknown.
 +	return err;
 +}
 +
++/* Only a queued first bind can expire without a row operation. Its
++ * deadline says nothing about the other owners in this frozen window.
++ */
++static int airoha_l2_hw_expire_locked(struct airoha_l2_hw *hw)
++{
++	const struct airoha_l2_sample *s = &hw->sample;
++	struct airoha_ppe *ppe = hw->ppe;
++	const struct airoha_l2_owner *o;
++	int err;
++
++	lockdep_assert_held(&ppe_lock);
++	if (ppe->lookup_quarantined || ppe->sram_cmd_pending)
++		goto uncertain;
++	if (hw->detaching || hw->drain_waiting || !hw->window_cookie ||
++	    !ppe->invalidating || !ppe->l2_window || !ppe->ap_registered ||
++	    s->observed.npu_generation != hw->generation ||
++	    !airoha_l2_hw_scope_locked(hw, &s->observed))
++		goto close;
++	if (s->slot != hw->last_slot || !s->cookie ||
++	    !airoha_native_window_frozen(ppe, s->slot))
++		goto uncertain;
++	o = &hw->owner[s->slot];
++	if (o->state != AIROHA_L2_OWNER_FREE || o->write_attempted ||
++	    o->gate_closed || o->radio_state != AIROHA_L2_RADIO_CURRENT ||
++	    !airoha_l2_hw_unreserve_locked(hw, s->slot, s->cookie))
++		goto uncertain;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
++	err = airoha_l2_hw_restore_locked(hw, NULL, NULL, true);
++	if (err != -ESTALE)
++		return err ?: -ESTALE;
++close:
++	return airoha_l2_hw_prechange_locked(hw) ?: -ESTALE;
++uncertain:
++	airoha_ppe_quarantine_tables(ppe);
++	return -EIO;
++}
++
 +/* Complete at most one row per work invocation, never hold RTNL across
 + * the sleepable FE-idle phase or across ACTIVE forwarding.
 + */
@@ -441,6 +495,18 @@ ownership when a failed write leaves the hardware state unknown.
 +	}
 +	if (!hw->idle_ready || !hw->frozen)
 +		goto out;
++	if (hw->sample.slot >= PPE_SRAM_NUM_ENTRIES) {
++		airoha_ppe_quarantine_tables(ppe);
++		err = -EIO;
++		goto out;
++	}
++	/* With no sibling, the ordinary abort already restores an empty window. */
++	if (!hw->rebinding &&
++	    !time_after(hw->sample.observed.fdb_until, jiffies) &&
++	    bitmap_weight(hw->reserved, PPE_SRAM_NUM_ENTRIES) > 1) {
++		err = airoha_l2_hw_expire_locked(hw);
++		goto out;
++	}
 +	/* Keep the sample owned across both unlocked path resolutions. */
 +	hw->pending = AIROHA_L2_PUBLISHING;
 +	sample = hw->sample;
@@ -512,7 +578,7 @@ ownership when a failed write leaves the hardware state unknown.
 +		err = err ?: -ESTALE;
 +		goto abort;
 +	}
-+	err = airoha_l2_hw_restore_locked(hw, &after, o);
++	err = airoha_l2_hw_restore_locked(hw, &after, o, false);
 +	if (err)
 +		goto abort;
 +	if (!airoha_l2_owner_activate(o, &after, true, jiffies)) {
@@ -545,7 +611,7 @@ ownership when a failed write leaves the hardware state unknown.
 +		airoha_l2_hw_prechange_locked(hw);
 +	}
 +	if (hw->frozen && !hw->uncertain && !hw->closing &&
-+	    airoha_l2_hw_restore_locked(hw, NULL, NULL))
++	    airoha_l2_hw_restore_locked(hw, NULL, NULL, false))
 +		err = -EIO;
 +out:
 +	spin_unlock_bh(&ppe_lock);
@@ -650,7 +716,7 @@ ownership when a failed write leaves the hardware state unknown.
 +			err = -EINPROGRESS;
 +			goto out;
 +		}
-+	err = airoha_l2_hw_restore_locked(hw, NULL, NULL);
++	err = airoha_l2_hw_restore_locked(hw, NULL, NULL, false);
 +	if (err == -ESTALE)
 +		airoha_l2_hw_prechange_locked(hw);
 +	goto out;
@@ -738,7 +804,7 @@ ownership when a failed write leaves the hardware state unknown.
 +	hw->pending = AIROHA_L2_PUBLISH_NONE;
 +	err = !bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES) ?
 +		      -EINPROGRESS :
-+		      airoha_l2_hw_restore_locked(hw, NULL, NULL);
++		      airoha_l2_hw_restore_locked(hw, NULL, NULL, false);
 +	goto out;
 +stale:
 +	err = -ESTALE;
