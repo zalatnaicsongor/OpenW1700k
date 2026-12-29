@@ -1,0 +1,124 @@
+Subject: [PATCH] wifi: mac80211: validate AP forwarding and the active PTK under RCU
+
+Resolve the station on the exact interface and check authorization, fast
+RX and the uploaded transmit key. Reject stale lookups while the station
+is moving or being removed.
+
+---
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -7200,6 +7205,26 @@ void ieee80211_stop_tx_ba_cb_irqsafe(struct ieee80211_vif *vif, const u8 *ra,
+ struct ieee80211_sta *ieee80211_find_sta(struct ieee80211_vif *vif,
+ 					 const u8 *addr);
+ 
++/**
++ * ieee80211_sta_ap_bridge_dev - actual authorized three-address AP interface
++ * @sta: peer whose fast-RX state is being queried
++ *
++ * Return: the exact ordinary AP netdev, or NULL if normal fast forwarding
++ * is not allowed. The caller must hold rcu_read_lock() throughout use.
++ */
++struct net_device *ieee80211_sta_ap_bridge_dev(struct ieee80211_sta *sta);
++
++/**
++ * ieee80211_sta_tx_ptk_matches - current hardware-uploaded pairwise TX key
++ * @sta: peer under RCU
++ * @key_idx: driver-reported current hardware key index
++ *
++ * Return: whether the ordinary 802.3 transmit path's current pairwise
++ * data key is uploaded, not tainted and matches the supplied index.
++ * The caller must hold rcu_read_lock().
++ */
++bool ieee80211_sta_tx_ptk_matches(struct ieee80211_sta *sta, u8 key_idx);
++
+ /**
+  * ieee80211_sta_flow_prio - look up the user priority of a flow
+  *
+--- a/net/mac80211/iface.c
++++ b/net/mac80211/iface.c
+@@ -1044,7 +1044,7 @@ static int ieee80211_netdev_fill_forward_path(struct net_device_path_ctx *ctx,
+ 			goto out;
+ 		if (is_multicast_ether_addr(ctx->daddr))
+ 			goto out;
+-		sta = sta_info_get_bss(sdata, ctx->daddr);
++		sta = sta_info_get(sdata, ctx->daddr);
+ 		break;
+ 	case NL80211_IFTYPE_AP:
+ 		if (is_multicast_ether_addr(ctx->daddr))
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -5089,6 +5089,63 @@ void ieee80211_check_fast_rx(struct sta_info *sta)
+ 		kfree_rcu(old, rcu_head);
+ }
+ 
++struct net_device *ieee80211_sta_ap_bridge_dev(struct ieee80211_sta *pubsta)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++	struct ieee80211_sub_if_data *sdata;
++	struct ieee80211_fast_rx *fast;
++
++	if (READ_ONCE(sta->removed))
++		return NULL;
++	/* Pair with the release in ieee80211_sta_bridge_policy_thaw(). */
++	if (smp_load_acquire(&sta->bridge_policy_changing))
++		return NULL;
++
++	fast = rcu_dereference(sta->fast_rx);
++	sdata = READ_ONCE(sta->sdata);
++
++	if (!fast || fast->vif_type != NL80211_IFTYPE_AP ||
++	    !fast->internal_forward ||
++	    !test_sta_flag(sta, WLAN_STA_AUTHORIZED) ||
++	    !test_sta_flag(sta, WLAN_STA_DECAP_OFFLOAD) ||
++	    !READ_ONCE(sta->uploaded) || READ_ONCE(sta->dead) ||
++	    sdata->vif.type != NL80211_IFTYPE_AP || fast->dev != sdata->dev ||
++	    (READ_ONCE(sdata->flags) & IEEE80211_SDATA_DONT_BRIDGE_PACKETS))
++		return NULL;
++
++	return fast->dev;
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ap_bridge_dev);
++
++bool ieee80211_sta_tx_ptk_matches(struct ieee80211_sta *pubsta, u8 key_idx)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++	struct ieee80211_key *key;
++	u8 idx = READ_ONCE(sta->ptk_idx);
++	unsigned int flags;
++
++	if (idx != key_idx || idx >= ARRAY_SIZE(sta->ptk) ||
++	    idx == INVALID_PTK_KEYIDX)
++		return false;
++	key = rcu_dereference(sta->ptk[idx]);
++	if (!key || key->sta != sta || key->conf.keyidx != idx ||
++	    !(READ_ONCE(key->conf.flags) & IEEE80211_KEY_FLAG_PAIRWISE))
++		return false;
++	flags = READ_ONCE(key->flags);
++	if (!(flags & KEY_FLAG_UPLOADED_TO_HARDWARE) || (flags & KEY_FLAG_TAINTED))
++		return false;
++	switch (key->conf.cipher) {
++	case WLAN_CIPHER_SUITE_CCMP:
++	case WLAN_CIPHER_SUITE_CCMP_256:
++	case WLAN_CIPHER_SUITE_GCMP:
++	case WLAN_CIPHER_SUITE_GCMP_256:
++		return true;
++	default:
++		return false;
++	}
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_tx_ptk_matches);
++
+ void ieee80211_clear_fast_rx(struct sta_info *sta)
+ {
+ 	struct ieee80211_fast_rx *old;
+--- a/net/mac80211/sta_info.c
++++ b/net/mac80211/sta_info.c
+@@ -1419,7 +1419,7 @@ static int __must_check __sta_info_destroy_part1(struct sta_info *sta)
+ 	}
+ 
+ 	list_del_rcu(&sta->list);
+-	sta->removed = true;
++	WRITE_ONCE(sta->removed, true);
+ 
+ 	if (sta->uploaded)
+ 		drv_sta_pre_rcu_remove(local, sta->sdata, sta);
