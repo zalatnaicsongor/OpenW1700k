@@ -1,0 +1,17 @@
+Subject: [PATCH] firewall4: omit flowtables when the PPE owns bridge forwarding
+
+Both inet and bridge flowtables attach ingress hooks, which preclude
+native forwarding. Return an empty device list even for restored UCI
+settings. Keep the rules that remove old tables on reload.
+
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -2431,6 +2431,8 @@
+ 
+ 		delete defs.syn_flood;
+ 
++		defs.flow_offloading = false;
++		defs.flow_offloading_hw = false;
+ 		this.state.defaults = defs;
+ 	},
+ 
