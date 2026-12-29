@@ -1,0 +1,415 @@
+Subject: [PATCH] net: airoha: feed LAN2 learns to the PPE from GDM4
+
+Use the ingress descriptor to identify the learned row. Keep fragments
+together across NAPI polls, discard incomplete chains and retry failed
+refills so software forwarding can continue.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -3,6 +3,7 @@
+  * Copyright (c) 2024 AIROHA Inc
+  * Author: Lorenzo Bianconi <lorenzo@kernel.org>
+  */
++#include <linux/if_vlan.h>
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_reserved_mem.h>
+@@ -12,6 +13,7 @@
+ #include <linux/u64_stats_sync.h>
+ #include <net/dst_metadata.h>
+ #include <net/ip6_checksum.h>
++#include <net/net_namespace.h>
+ #include <net/page_pool/helpers.h>
+ #include <net/pkt_cls.h>
+ #include <net/tcp.h>
+@@ -19,6 +21,7 @@
+ 
+ #include "airoha_regs.h"
+ #include "airoha_eth.h"
++#include "airoha_l2_sg.h"
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset)
+ {
+@@ -750,10 +753,9 @@ airoha_qdma_get_gdm_dev(struct airoha_eth *eth, struct airoha_qdma_desc *desc)
+ 
+ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
+ 				  struct airoha_qdma_desc *desc,
+-				  u32 msg1, u32 len)
++				  u32 msg1, u32 msg2, u32 len)
+ {
+ 	u32 th_off, tcp_ack_seq, data_off, agg_count = 1;
+-	u32 msg2 = le32_to_cpu(READ_ONCE(desc->msg2));
+ 	struct skb_shared_info *shinfo;
+ 	struct sk_buff *skb = q->skb;
+ 	u16 tcp_win, l2_len;
+@@ -883,19 +885,104 @@ static int airoha_qdma_lro_rx_skb(struct airoha_queue *q,
+ 	return 0;
+ }
+ 
++/* A single descriptor must identify both the frame and its PPE slot. */
++static bool airoha_qdma_rx_msg2_valid(bool first, bool more, bool lro_queue,
++				      bool en7581, u32 msg1, u32 msg2)
++{
++	return first && !more && en7581 &&
++	       FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1) ==
++		       HSGMII_LAN_7581_ETH_SRCPORT &&
++	       (!lro_queue || FIELD_GET(QDMA_ETH_RXMSG_AGG_COUNT_MASK, msg2) <= 1);
++}
++
++/* Accept one complete IPv4 frame spanning exactly two descriptors. */
++static bool airoha_qdma_native_sg_valid(const struct sk_buff *skb,
++					const struct airoha_native_rx_chain *first,
++				       const struct airoha_native_rx_chain *last,
++				       bool same_direct_dev)
++{
++	unsigned int first_len = FIELD_GET(QDMA_DESC_LEN_MASK, first->ctrl);
++	unsigned int last_len = FIELD_GET(QDMA_DESC_LEN_MASK, last->ctrl);
++	unsigned int ip_offset = 0;
++	struct vlan_hdr _vhdr;
++	const struct vlan_hdr *vhdr;
++	struct iphdr _iph;
++	const struct iphdr *iph;
++	u16 tci;
++
++	if (!first->valid || !last->valid || !same_direct_dev || !skb->dev ||
++	    !skb_is_nonlinear(skb) || skb_is_gso(skb) || skb_vlan_tag_present(skb) ||
++	    skb->priority || !skb_mac_header_was_set(skb) ||
++	    skb_mac_header(skb) < skb->head || skb_mac_header(skb) > skb->data ||
++	    skb->data - skb_mac_header(skb) != ETH_HLEN ||
++	    !skb_rx_queue_recorded(skb) || skb_get_rx_queue(skb) != first->qid ||
++	    (u32)skb->dev->ifindex != first->in_idx || !net_eq(dev_net(skb->dev), &init_net) ||
++	    netdev_uses_dsa(skb->dev) || is_vlan_dev(skb->dev) ||
++	    skb_shinfo(skb)->nr_frags != 1 || skb_shinfo(skb)->frag_list ||
++	    skb->data_len != last_len || skb_frag_size(&skb_shinfo(skb)->frags[0]) != last_len ||
++	    skb_headlen(skb) + ETH_HLEN != first_len ||
++	    skb->protocol != eth_hdr(skb)->h_proto)
++		return false;
++
++	/* eth_type_trans() leaves the inline VLAN header at skb->data. */
++	if (skb->protocol == htons(ETH_P_8021Q)) {
++		if (skb_headlen(skb) < VLAN_HLEN)
++			return false;
++		vhdr = skb_header_pointer(skb, 0, sizeof(_vhdr), &_vhdr);
++		if (!vhdr || vhdr->h_vlan_encapsulated_proto != htons(ETH_P_IP))
++			return false;
++		tci = ntohs(vhdr->h_vlan_TCI);
++		if (!tci || (tci & ~VLAN_VID_MASK) || tci == VLAN_VID_MASK)
++			return false;
++		ip_offset = VLAN_HLEN;
++	} else if (skb->protocol != htons(ETH_P_IP)) {
++		return false;
++	}
++	if (skb->len < ip_offset || skb->len - ip_offset > ETH_DATA_LEN)
++		return false;
++	iph = skb_header_pointer(skb, ip_offset, sizeof(_iph), &_iph);
++	if (!iph || iph->version != 4 || iph->ihl < 5 ||
++	    (unsigned int)iph->ihl * 4 > skb_headlen(skb) - ip_offset ||
++	    ntohs(iph->tot_len) != skb->len - ip_offset)
++		return false;
++	return airoha_native_sg_check(first, last, skb->len + ETH_HLEN);
++}
++
++static inline void airoha_qdma_sg_clear(struct airoha_queue *q)
++{
++	q->native_sg.valid = false;
++}
++
++static bool airoha_qdma_rx_csum_ok(u32 msg1)
++{
++	u32 sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1);
++	u32 ip = msg1 & (QDMA_ETH_RXMSG_IP4_MASK | QDMA_ETH_RXMSG_IP6_MASK);
++
++	/* The receive parser does not provide trustworthy checksums for
++	 * QDMA loopback traffic. Also exclude NPU pingpong (sport 7).
++	 */
++	if (sport < 2 || (sport >= 5 && sport <= 7))
++		return false;
++
++	return (ip == QDMA_ETH_RXMSG_IP4_MASK || ip == QDMA_ETH_RXMSG_IP6_MASK) &&
++	       (msg1 & QDMA_ETH_RXMSG_L4_VALID_MASK) &&
++	       !(msg1 & (QDMA_ETH_RXMSG_IP4F_MASK | QDMA_ETH_RXMSG_L4F_MASK));
++}
++
+ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ {
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+ 	int qid = q - &q->qdma->q_rx[0], done = 0;
+ 	struct airoha_eth *eth = q->qdma->eth;
+ 
+-	while (done < budget) {
++	while (q->queued && done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+-		u32 hash, reason, msg1, desc_ctrl;
++		u32 hash, reason, msg1, desc_ctrl, msg2 = 0;
+ 		struct airoha_gdm_dev *dev;
+-		struct net_device *netdev;
+-		int data_len, len;
++		struct net_device *netdev = NULL;
++		bool more, first = false, native_sg_valid = false;
++		int len;
+ 		struct page *page;
+ 
+ 		desc_ctrl = le32_to_cpu(READ_ONCE(desc->ctrl));
+@@ -906,22 +993,35 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 
+ 		q->tail = (q->tail + 1) % q->ndesc;
+ 		q->queued--;
++		/* Count consumed descriptors, not just delivered packets, so
++		 * a malformed scatter chain cannot evade the NAPI budget.
++		 */
++		done++;
+ 
+ 		dma_sync_single_for_cpu(eth->dev, e->dma_addr, e->dma_len,
+ 					dir);
+ 
+ 		page = virt_to_head_page(e->buf);
+-		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
+-		data_len = q->skb ? AIROHA_RX_LEN(q->buf_size) : e->dma_len;
+-		if (!len || data_len < len)
+-			goto free_frag;
++		more = desc_ctrl & QDMA_DESC_MORE_MASK;
++		if (!q->skb || q->rx_discard)
++			airoha_qdma_sg_clear(q);
++		if (q->rx_discard) {
++			q->rx_discard = more;
++			page_pool_put_full_page(q->page_pool, page, true);
++			continue;
++		}
+ 
+ 		dev = airoha_qdma_get_gdm_dev(eth, desc);
+ 		if (IS_ERR(dev))
+ 			goto free_frag;
++		netdev = netdev_from_priv(dev);
++
++		len = FIELD_GET(QDMA_DESC_LEN_MASK, desc_ctrl);
++		if ((desc_ctrl & QDMA_DESC_DROP_MASK) || !len ||
++		    len > e->dma_len || (!q->skb && len < ETH_HLEN))
++			goto free_frag;
+ 
+ 		msg1 = le32_to_cpu(READ_ONCE(desc->msg1));
+-		netdev = netdev_from_priv(dev);
+ 
+ 		if (!q->skb) { /* first buffer */
+ 			q->skb = napi_build_skb(e->buf - AIROHA_RX_HEADROOM,
+@@ -933,17 +1033,38 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 			__skb_put(q->skb, len);
+ 			skb_mark_for_recycle(q->skb);
+ 			q->skb->dev = netdev;
+-			q->skb->ip_summed = CHECKSUM_UNNECESSARY;
++			q->skb->ip_summed = CHECKSUM_NONE;
++			/* Use descriptor checksum status only for an ordinary
++			 * complete frame. LRO below sets its own checksum state.
++			 */
++			if ((netdev->features & NETIF_F_RXCSUM) &&
++			    !(desc_ctrl & QDMA_DESC_MORE_MASK) &&
++			    airoha_qdma_rx_csum_ok(msg1))
++				q->skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 			skb_record_rx_queue(q->skb, qid);
+ 
+-			if (airoha_qdma_lro_rx_skb(q, desc, msg1, len)) {
+-				dev_core_stats_rx_dropped_inc(netdev);
+-				dev_kfree_skb(q->skb);
+-				q->skb = NULL;
+-				continue;
+-			}
++			msg2 = le32_to_cpu(READ_ONCE(desc->msg2));
++			first = true;
++			if (airoha_qdma_lro_rx_skb(q, desc, msg1, msg2, len))
++				goto free_skb;
+ 
+ 			q->skb->protocol = eth_type_trans(q->skb, netdev);
++			/* Save the descriptor before returning it to DMA. */
++			if (more && airoha_is_7581(eth) && eth->ppe &&
++			    !airoha_qdma_is_lro_queue(q) &&
++			    dev->port->id == AIROHA_GDM4_IDX && dev->port->devs[0] == dev &&
++			    !netdev_uses_dsa(netdev)) {
++				bool learn = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1) ==
++					PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED;
++
++				if (learn && e->dma_len <= U16_MAX)
++					q->native_sg = (struct airoha_native_rx_chain) {
++						.ctrl = desc_ctrl, .msg1 = msg1,
++						.in_idx = netdev->ifindex, .dma_len = e->dma_len,
++						.valid = true, .qdma = q->qdma - &eth->qdma[0],
++						.qid = qid,
++					};
++			}
+ 		} else { /* scattered frame */
+ 			struct skb_shared_info *shinfo = skb_shinfo(q->skb);
+ 			int nr_frags = shinfo->nr_frags;
+@@ -956,8 +1077,29 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 					q->buf_size);
+ 		}
+ 
+-		if (FIELD_GET(QDMA_DESC_MORE_MASK, desc_ctrl))
++		if (more) {
++			if (!first)
++				airoha_qdma_sg_clear(q);
+ 			continue;
++		}
++
++		if (!first && q->native_sg.valid && eth->ppe) {
++			struct airoha_native_rx_chain last = {
++				.ctrl = desc_ctrl, .msg1 = msg1,
++				.in_idx = netdev->ifindex,
++				.dma_len = e->dma_len <= U16_MAX ? e->dma_len : 0,
++				.valid = q->native_sg.valid,
++				.qdma = q->qdma - &eth->qdma[0], .qid = qid,
++			};
++			bool same_direct_dev = netdev == q->skb->dev &&
++				!netdev_uses_dsa(netdev) && !airoha_qdma_is_lro_queue(q) &&
++				dev->port->id == AIROHA_GDM4_IDX && dev->port->devs[0] == dev;
++
++			native_sg_valid = airoha_qdma_native_sg_valid(q->skb,
++								      &q->native_sg, &last,
++								     same_direct_dev);
++		}
++		airoha_qdma_sg_clear(q);
+ 
+ 		if (netdev_uses_dsa(netdev)) {
+ 			struct airoha_gdm_port *port = dev->port;
+@@ -982,36 +1124,72 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 				     PKT_HASH_TYPE_L4);
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+-		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED)
+-			airoha_ppe_check_skb(&eth->ppe->dev, q->skb, hash,
+-					     false);
++		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED) {
++			bool msg2_valid = airoha_qdma_rx_msg2_valid(first, more,
++							airoha_qdma_is_lro_queue(q),
++							airoha_is_7581(eth), msg1, msg2);
++
++			airoha_ppe_check_gdm_skb(&eth->ppe->dev, q->skb, hash,
++						 FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1), msg1,
++				msg2_valid, native_sg_valid);
++		}
+ 
+-		done++;
+ 		napi_gro_receive(&q->napi, q->skb);
+ 		q->skb = NULL;
+ 		continue;
+ free_frag:
++		page_pool_put_full_page(q->page_pool, page, true);
++free_skb:
++		airoha_qdma_sg_clear(q);
+ 		if (q->skb) {
++			netdev = q->skb->dev;
+ 			dev_kfree_skb(q->skb);
+ 			q->skb = NULL;
+ 		}
+-		page_pool_put_full_page(q->page_pool, page, true);
++		if (netdev)
++			dev_core_stats_rx_dropped_inc(netdev);
++
++		/* A failed descriptor invalidates the entire frame. Discard
++		 * any remaining buffers, including across NAPI invocations.
++		 */
++		q->rx_discard = more;
+ 	}
+ 	airoha_qdma_fill_rx_queue(q);
+ 
+ 	return done;
+ }
+ 
++static void airoha_qdma_rx_retry(struct timer_list *t)
++{
++	struct airoha_queue *q = timer_container_of(q, t, rx_retry);
++
++	napi_schedule(&q->napi);
++}
++
+ static int airoha_qdma_rx_napi_poll(struct napi_struct *napi, int budget)
+ {
+ 	struct airoha_queue *q = container_of(napi, struct airoha_queue, napi);
+ 	int cur, done = 0;
+ 
++	if (!budget)
++		return 0;
++
+ 	do {
+ 		cur = airoha_qdma_rx_process(q, budget - done);
+ 		done += cur;
+ 	} while (cur && done < budget);
+ 
++	/* An empty ring cannot generate another RX_DONE. Keep the page
++	 * pool and descriptor writes in NAPI even on the retry path.
++	 */
++	if (q->queued < q->ndesc - 1) {
++		q->rx_retry_delay = clamp_t(unsigned long, 2 * q->rx_retry_delay,
++					    1, msecs_to_jiffies(100));
++		timer_reduce(&q->rx_retry, jiffies + q->rx_retry_delay);
++	} else {
++		q->rx_retry_delay = 0;
++	}
++
+ 	if (done < budget && napi_complete(napi)) {
+ 		struct airoha_qdma *qdma = q->qdma;
+ 		int i, qid = q - &qdma->q_rx[0];
+@@ -1072,6 +1250,7 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 
+ 	q->buf_size = lro_q ? pp_params.max_len : pp_params.max_len / 2;
+ 	q->ndesc = ndesc;
++	timer_setup(&q->rx_retry, airoha_qdma_rx_retry, 0);
+ 	netif_napi_add(eth->napi_dev, &q->napi, airoha_qdma_rx_napi_poll);
+ 
+ 	airoha_qdma_wr(qdma, REG_RX_RING_BASE(qid), dma_addr);
+@@ -1091,7 +1270,8 @@ static int airoha_qdma_init_rx_queue(struct airoha_queue *q,
+ 		airoha_qdma_set(qdma, REG_RX_SCATTER_CFG(qid),
+ 				RX_RING_SG_EN_MASK);
+ 
+-	airoha_qdma_fill_rx_queue(q);
++	if (!airoha_qdma_fill_rx_queue(q))
++		return -ENOMEM;
+ 
+ 	return 0;
+ }
+@@ -1102,6 +1282,13 @@ static void airoha_qdma_cleanup_rx_queue(struct airoha_queue *q)
+ 	struct airoha_eth *eth = qdma->eth;
+ 	int qid = q - &qdma->q_rx[0];
+ 
++	airoha_qdma_sg_clear(q);
++	if (q->skb) {
++		dev_kfree_skb_any(q->skb);
++		q->skb = NULL;
++	}
++	q->rx_discard = false;
++
+ 	while (q->queued) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+@@ -1834,6 +2021,7 @@ static void airoha_qdma_cleanup(struct airoha_eth *eth,
+ 		if (!qdma->q_rx[i].ndesc)
+ 			continue;
+ 
++		timer_shutdown_sync(&qdma->q_rx[i].rx_retry);
+ 		netif_napi_del(&qdma->q_rx[i].napi);
+ 		airoha_qdma_cleanup_rx_queue(&qdma->q_rx[i]);
+ 		if (qdma->q_rx[i].page_pool) {
+@@ -1920,6 +2108,8 @@ static void airoha_qdma_start_napi(struct airoha_qdma *qdma)
+ 			continue;
+ 
+ 		napi_enable(&qdma->q_rx[i].napi);
++		if (qdma->q_rx[i].queued < qdma->q_rx[i].ndesc - 1)
++			napi_schedule(&qdma->q_rx[i].napi);
+ 	}
+ }
+ 
+@@ -1935,6 +2125,7 @@ static void airoha_qdma_stop_napi(struct airoha_qdma *qdma)
+ 			continue;
+ 
+ 		napi_disable(&qdma->q_rx[i].napi);
++		timer_delete_sync(&qdma->q_rx[i].rx_retry);
+ 	}
+ }
+ 
+@@ -4105,6 +4296,7 @@ static int airoha_register_gdm_devices(struct airoha_eth *eth)
+ 	}
+ 
+ 	set_bit(DEV_STATE_REGISTERED, &eth->state);
++	airoha_l2_start(eth);
+ 
+ 	return 0;
+ }
