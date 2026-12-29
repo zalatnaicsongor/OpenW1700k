@@ -15,7 +15,16 @@ PKG_MIRROR_HASH:=4c4be85104ea899f7bc98a77095769b22d3ce5530dd32a0dc026fd69b52561b
 PKG_MAINTAINER:=
 PKG_LICENSE:=ISC
 
+PKG_PREPARED_DEPENDS += CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+
 include $(INCLUDE_DIR)/package.mk
+
+ifdef CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+  define Build/Patch
+	$(Build/Patch/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-w1700k,w1700k/)
+  endef
+endif
 
 define Package/firewall4
   SECTION:=net

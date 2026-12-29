@@ -30,7 +30,16 @@ PKG_CONFIG_DEPENDS += \
 STAMP_CONFIGURED_DEPENDS := $(STAGING_DIR)/usr/include/mac80211-backport/backport/autoconf.h
 
 include $(INCLUDE_DIR)/kernel.mk
+PKG_PREPARED_DEPENDS += CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+
 include $(INCLUDE_DIR)/package.mk
+
+ifdef CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+  define Build/Patch
+	$(Build/Patch/Default)
+	$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-w1700k,w1700k/)
+  endef
+endif
 include $(INCLUDE_DIR)/cmake.mk
 
 CMAKE_SOURCE_DIR:=$(PKG_BUILD_DIR)/tools

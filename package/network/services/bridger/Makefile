@@ -30,7 +30,7 @@ define Package/bridger
   SECTION:=utils
   CATEGORY:=Base system
   TITLE:=Bridge forwarding accelerator
-  DEPENDS:=+libbpf +libubox +libubus +libudebug +libnl-tiny +kmod-sched-core +kmod-sched-flower +kmod-sched-bpf +kmod-sched-act-vlan +BRIDGER_CLIENT_BRIDGE:kmod-tun $(BPF_DEPENDS)
+  DEPENDS:=@!KERNEL_NET_AIROHA_W1700K_L2 +libbpf +libubox +libubus +libudebug +libnl-tiny +kmod-sched-core +kmod-sched-flower +kmod-sched-bpf +kmod-sched-act-vlan +BRIDGER_CLIENT_BRIDGE:kmod-tun $(BPF_DEPENDS)
 endef
 
 define Package/bridger/config
