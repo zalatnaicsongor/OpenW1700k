@@ -1,0 +1,101 @@
+Subject: [PATCH] net: pcs: airoha: keep W1700K Ethernet MAC quiescent before setup
+
+The W1700K can intermittently lose receive traffic after reboot with
+carrier present. Affected boots have XFI/MPI receive progress but a
+stalled GDM4 MBI handoff. The FE's busy state appears before the first
+PHY attachment and PCS setup. Keeping the Ethernet MAC in reset until
+ordinary PCS setup narrows this unconfigured interval and has suppressed
+early receive errors in a bounded comparison. This does not establish a
+particular initiating hardware transaction.
+
+The Ethernet PCS owns the MAC reset, so assert it in probe, before
+publishing the PCS provider, rather than adding a second reset owner in
+the FE. Preserve an optional or already asserted reset. If probe changes
+the reset state, unwind that assertion if ordinary setup does not release
+it; provider teardown precedes the reset cleanup. Leave normal PCS
+reset, release, link-up and link-down sequences unchanged.
+
+Limit this change to the tested AN7581 Ethernet PCS on W1700K. It changes
+only the initial PCS provider lifetime, not a later FE-only reprobe.
+
+---
+--- a/drivers/net/pcs/airoha/pcs-airoha-common.c
++++ b/drivers/net/pcs/airoha/pcs-airoha-common.c
+@@ -178,6 +178,9 @@
+ 					  priv->rsts);
+ 	if (ret)
+ 		return ret;
++
++	if (READ_ONCE(priv->probe_mac_reset))
++		WRITE_ONCE(priv->probe_mac_reset, false);
+ 
+ 	return 0;
+ }
+@@ -1230,6 +1233,46 @@
+ 	return 0;
+ }
+ 
++/* Drop only a reset asserted by probe and not yet released by setup. */
++static void airoha_pcs_release_probe_mac_reset(void *data)
++{
++	struct airoha_pcs_priv *priv = data;
++	int ret;
++
++	if (!priv->probe_mac_reset)
++		return;
++
++	ret = reset_control_deassert(priv->rsts[0].rstc);
++	if (ret)
++		dev_warn(priv->dev, "failed to release probe MAC reset: %d\n", ret);
++}
++
++static int airoha_pcs_hold_probe_mac_reset(struct airoha_pcs_priv *priv)
++{
++	struct reset_control *rst = priv->rsts[0].rstc;
++	struct device *dev = priv->dev;
++	int ret;
++
++	if (!rst || !device_is_compatible(dev, "airoha,an7581-pcs-eth") ||
++	    !of_machine_is_compatible("gemtek,w1700k-ubi"))
++		return 0;
++
++	/* Keep the Ethernet MAC in reset until the first PCS setup. */
++	ret = reset_control_status(rst);
++	if (ret < 0)
++		return dev_err_probe(dev, ret, "failed to get MAC reset status\n");
++	if (ret)
++		return 0;
++
++	ret = reset_control_assert(rst);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to assert MAC reset\n");
++
++	priv->probe_mac_reset = true;
++	return devm_add_action_or_reset(dev, airoha_pcs_release_probe_mac_reset,
++				       priv);
++}
++
+ static int airoha_pcs_probe(struct platform_device *pdev)
+ {
+ 	const struct airoha_pcs_match_data *data;
+@@ -1359,6 +1402,10 @@
+ 		}
+ 	}
+ 
++	ret = airoha_pcs_hold_probe_mac_reset(priv);
++	if (ret)
++		return ret;
++
+ 	platform_set_drvdata(pdev, priv);
+ 
+ 	provider = devm_fwnode_pcs_add_provider(dev, dev_fwnode(dev),
+--- a/drivers/net/pcs/airoha/pcs-airoha.h
++++ b/drivers/net/pcs/airoha/pcs-airoha.h
+@@ -1660,6 +1660,7 @@
+ 	struct phy *phy;
+ 
+ 	bool manual_rx_calib;
++	bool probe_mac_reset;
+ };
+ 
+ struct airoha_pcs_port {
