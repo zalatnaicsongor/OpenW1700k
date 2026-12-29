@@ -468,7 +468,7 @@ bypass only invalidates forwarding for the affected peers.
 +			if (link)
 +				WRITE_ONCE(link->port_secure, false);
 +		}
-+		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
++		mt76_npu_ppe_invalidate_forwarding(&dev->mt76, sta->addr);
  		mt7996_sta_scs_sync(dev, sta);
 +		mt7996_npu_bypass_check(dev);
  		mutex_unlock(&dev->mt76.mutex);
