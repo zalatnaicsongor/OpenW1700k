@@ -1,8 +1,5 @@
 #!/bin/sh
 
-# Explicit L2 measurement profile: skip only classifier-specific reloads.
-[ -e /usr/share/w1700k/l2-focused.profile ] && exit 0
-
 [ "$ACTION" = ifup ] || exit 0
 [ "$INTERFACE" = lan ] || exit 0
 
