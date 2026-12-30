@@ -1,0 +1,366 @@
+Subject: [PATCH] bridge: invalidate learned paths before topology changes
+
+An FDB hit alone cannot establish forwarding permission after a port,
+STP or VLAN update. Hold the change count across the operation and any
+switchdev rollback.
+
+---
+--- a/net/bridge/br.c
++++ b/net/bridge/br.c
+@@ -273,6 +273,7 @@ br_toggle_fdb_local_vlan_0(struct net_bridge *br, bool on,
+ 	if (br_opt_get(br, BROPT_FDB_LOCAL_VLAN_0) == on)
+ 		return 0;
+ 
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 	err = br_fdb_toggle_local_vlan_0(br, on, extack);
+ 	if (err)
+ 		return err;
+@@ -389,6 +390,10 @@ void br_boolopt_multi_get(const struct net_bridge *br,
+ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on)
+ {
+ 	bool cur = !!br_opt_get(br, opt);
++	bool path_change = opt == BROPT_VLAN_ENABLED || opt == BROPT_MST_ENABLED ||
++		opt == BROPT_MRP_ENABLED || opt == BROPT_CFM_ENABLED ||
++		opt == BROPT_NF_CALL_IPTABLES || opt == BROPT_NF_CALL_IP6TABLES ||
++		opt == BROPT_NF_CALL_ARPTABLES;
+ 
+ 	br_debug(br, "toggle option: %d state: %d -> %d\n",
+ 		 opt, cur, on);
+@@ -396,10 +401,16 @@ void br_opt_toggle(struct net_bridge *br, enum net_bridge_opts opt, bool on)
+ 	if (cur == on)
+ 		return;
+ 
++	if (opt == BROPT_VLAN_ENABLED)
++		br_ap_vlan_policy_change_begin(br);
++	else if (path_change)
++		br_ap_change_begin(br, NULL);
+ 	if (on)
+ 		set_bit(opt, &br->options);
+ 	else
+ 		clear_bit(opt, &br->options);
++	if (path_change)
++		br_ap_change_end(br);
+ }
+ 
+ static void __net_exit br_net_exit_rtnl(struct net *net,
+--- a/net/bridge/br_if.c
++++ b/net/bridge/br_if.c
+@@ -199,6 +199,7 @@ int nbp_backup_change(struct net_bridge_port *p,
+ 	if (old_backup == backup_p)
+ 		return 0;
+ 
++	br_ap_change_begin(p->br, NULL);
+ 	/* if the backup link is already set, clear it */
+ 	if (old_backup)
+ 		old_backup->backup_redirected_cnt--;
+@@ -206,6 +207,7 @@ int nbp_backup_change(struct net_bridge_port *p,
+ 	if (backup_p)
+ 		backup_p->backup_redirected_cnt++;
+ 	rcu_assign_pointer(p->backup_port, backup_p);
++	br_ap_change_end(p->br);
+ 
+ 	return 0;
+ }
+@@ -335,6 +337,8 @@ static void del_nbp(struct net_bridge_port *p)
+ 	struct net_bridge *br = p->br;
+ 	struct net_device *dev = p->dev;
+ 
++	/* Port membership changes the reachable native forwarding domain. */
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 	sysfs_remove_link(br->ifobj, p->dev->name);
+ 
+ 	nbp_delete_promisc(p);
+@@ -600,6 +604,8 @@ int br_add_if(struct net_bridge *br, struct net_device *dev,
+ 		return -EOPNOTSUPP;
+ 	}
+ 
++	/* Fence before publishing a new member, through all rollback paths. */
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 	p = new_nbp(br, dev);
+ 	if (IS_ERR(p))
+ 		return PTR_ERR(p);
+--- a/net/bridge/br_mrp.c
++++ b/net/bridge/br_mrp.c
+@@ -511,6 +511,7 @@ int br_mrp_add(struct net_bridge *br, struct br_mrp_instance *instance)
+ 	if (!mrp)
+ 		return -ENOMEM;
+ 
++	br_ap_change_begin(br, NULL);
+ 	mrp->ring_id = instance->ring_id;
+ 	mrp->prio = instance->prio;
+ 
+@@ -539,11 +540,12 @@ int br_mrp_add(struct net_bridge *br, struct br_mrp_instance *instance)
+ 	if (err)
+ 		goto delete_mrp;
+ 
++	br_ap_change_end(br);
+ 	return 0;
+ 
+ delete_mrp:
+ 	br_mrp_del_impl(br, mrp);
+-
++	br_ap_change_end(br);
+ 	return err;
+ }
+ 
+--- a/net/bridge/br_mst.c
++++ b/net/bridge/br_mst.c
+@@ -230,9 +230,12 @@ int br_mst_set_enabled(struct net_bridge *br, bool on,
+ 	if (br_opt_get(br, BROPT_MST_ENABLED) == on)
+ 		return 0;
+ 
++	br_ap_change_begin(br, NULL);
+ 	err = switchdev_port_attr_set(br->dev, &attr, extack);
+-	if (err && err != -EOPNOTSUPP)
++	if (err && err != -EOPNOTSUPP) {
++		br_ap_change_end(br);
+ 		return err;
++	}
+ 
+ 	if (on)
+ 		static_branch_inc(&br_mst_used);
+@@ -240,6 +243,7 @@ int br_mst_set_enabled(struct net_bridge *br, bool on,
+ 		static_branch_dec(&br_mst_used);
+ 
+ 	br_opt_toggle(br, BROPT_MST_ENABLED, on);
++	br_ap_change_end(br);
+ 	return 0;
+ }
+ 
+--- a/net/bridge/br_netlink.c
++++ b/net/bridge/br_netlink.c
+@@ -943,7 +943,7 @@ static void br_set_port_flag(struct net_bridge_port *p, struct nlattr *tb[],
+ }
+ 
+ /* Process bridge protocol info on port */
+-static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
++static int __br_setport(struct net_bridge_port *p, struct nlattr *tb[],
+ 		      struct netlink_ext_ack *extack)
+ {
+ 	unsigned long old_flags, changed_mask;
+@@ -1091,6 +1091,17 @@ static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
+ 	return 0;
+ }
+ 
++static int br_setport(struct net_bridge_port *p, struct nlattr *tb[],
++		      struct netlink_ext_ack *extack)
++{
++	int err;
++
++	br_ap_change_begin(p->br, NULL);
++	err = __br_setport(p, tb, extack);
++	br_ap_change_end(p->br);
++	return err;
++}
++
+ /* Change state and parameters on port. */
+ int br_setlink(struct net_device *dev, struct nlmsghdr *nlh, u16 flags,
+ 	       struct netlink_ext_ack *extack)
+--- a/net/bridge/br_stp.c
++++ b/net/bridge/br_stp.c
+@@ -42,7 +42,11 @@ void br_set_state(struct net_bridge_port *p, unsigned int state)
+ 	if (test_bit(BR_MRP_AWARE_BIT, &p->flags))
+ 		return;
+ 
+-	p->state = state;
++	if (READ_ONCE(p->state) != state) {
++		br_ap_change_begin(p->br, NULL);
++		WRITE_ONCE(p->state, state);
++		br_ap_change_end(p->br);
++	}
+ 	if (br_opt_get(p->br, BROPT_MST_ENABLED)) {
+ 		err = br_mst_set_state(p, 0, state, NULL);
+ 		if (err)
+@@ -632,14 +636,19 @@ int br_set_ageing_time(struct net_bridge *br, clock_t ageing_time)
+ 	unsigned long t = clock_t_to_jiffies(ageing_time);
+ 	int err;
+ 
++	/* Shortening FDB lifetime changes which known pairs are valid. */
++	br_ap_change_begin(br, NULL);
+ 	err = __set_ageing_time(br->dev, t);
+-	if (err)
++	if (err) {
++		br_ap_change_end(br);
+ 		return err;
++	}
+ 
+ 	spin_lock_bh(&br->lock);
+ 	br->bridge_ageing_time = t;
+ 	br->ageing_time = t;
+ 	spin_unlock_bh(&br->lock);
++	br_ap_change_end(br);
+ 
+ 	mod_delayed_work(system_long_wq, &br->gc_work, 0);
+ 
+--- a/net/bridge/br_stp_if.c
++++ b/net/bridge/br_stp_if.c
+@@ -208,8 +208,11 @@ int br_stp_set_enabled(struct net_bridge *br, unsigned long val,
+ 	}
+ 
+ 	if (val) {
+-		if (br->stp_enabled == BR_NO_STP)
++		if (br->stp_enabled == BR_NO_STP) {
++			br_ap_change_begin(br, NULL);
+ 			br_stp_start(br);
++			br_ap_change_end(br);
++		}
+ 	} else {
+ 		if (br->stp_enabled != BR_NO_STP)
+ 			br_stp_stop(br);
+--- a/net/bridge/br_sysfs_br.c
++++ b/net/bridge/br_sysfs_br.c
+@@ -35,6 +35,7 @@ static ssize_t store_bridge_parm(struct device *d,
+ {
+ 	struct net_bridge *br = to_bridge(d);
+ 	struct netlink_ext_ack extack = {0};
++	bool vlan_policy_change;
+ 	unsigned long val;
+ 	int err;
+ 
+@@ -48,9 +49,18 @@ static ssize_t store_bridge_parm(struct device *d,
+ 	if (!rtnl_trylock())
+ 		return restart_syscall();
+ 
++	/* Only this successful real VLAN toggle has the matching typed
++	 * pre/post notifications. Every other setter and no-op stays generic.
++	 */
++	vlan_policy_change = set == br_vlan_filter_toggle &&
++			     br_vlan_enabled(br->dev) != !!val;
+ 	err = (*set)(br, val, &extack);
+-	if (!err)
+-		netdev_state_change(br->dev);
++	if (!err) {
++		if (vlan_policy_change)
++			netdev_state_change_bridge_vlan(br->dev);
++		else
++			netdev_state_change(br->dev);
++	}
+ 	if (extack._msg) {
+ 		if (err)
+ 			br_err(br, "%s\n", extack._msg);
+--- a/net/bridge/br_sysfs_if.c
++++ b/net/bridge/br_sysfs_if.c
+@@ -69,14 +69,17 @@ static int store_flag(struct net_bridge_port *p, unsigned long v,
+ 		flags &= ~mask;
+ 
+ 	if (flags != p->flags) {
++		br_ap_change_begin(p->br, NULL);
+ 		err = br_switchdev_set_port_flag(p, flags, mask, &extack);
+ 		if (err) {
++			br_ap_change_end(p->br);
+ 			netdev_err(p->dev, "%s\n", extack._msg);
+ 			return err;
+ 		}
+ 
+ 		p->flags = flags;
+ 		br_port_flags_change(p, mask);
++		br_ap_change_end(p->br);
+ 	}
+ 	return 0;
+ }
+--- a/net/bridge/br_vlan.c
++++ b/net/bridge/br_vlan.c
+@@ -779,6 +779,7 @@ int br_vlan_add(struct net_bridge *br, u16 vid, u16 flags, bool *changed,
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_vlan_policy_mutation, ap_mutation)(br);
+ 
+ 	*changed = false;
+ 	vg = br_vlan_group(br);
+@@ -822,6 +823,7 @@ int br_vlan_delete(struct net_bridge *br, u16 vid)
+ 	struct net_bridge_vlan *v;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_vlan_policy_mutation, ap_mutation)(br);
+ 
+ 	vg = br_vlan_group(br);
+ 	v = br_vlan_find(vg, vid);
+@@ -842,6 +844,7 @@ void br_vlan_flush(struct net_bridge *br)
+ 	struct net_bridge_vlan_group *vg;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	vg = br_vlan_group(br);
+ 	__vlan_flush(br, NULL, vg);
+@@ -900,6 +903,7 @@ int br_vlan_filter_toggle(struct net_bridge *br, unsigned long val,
+ 
+ 	if (br_opt_get(br, BROPT_VLAN_ENABLED) == !!val)
+ 		return 0;
++	CLASS(br_ap_vlan_policy_mutation, ap_mutation)(br);
+ 
+ 	br_opt_toggle(br, BROPT_VLAN_ENABLED, !!val);
+ 
+@@ -917,6 +921,7 @@ int br_vlan_filter_toggle(struct net_bridge *br, unsigned long val,
+ 		br_multicast_toggle_vlan_snooping(br, false, NULL);
+ 	}
+ 
++	call_netdevice_notifiers(NETDEV_BRIDGE_VLAN_POLICY_CHANGE, br->dev);
+ 	return 0;
+ }
+ 
+@@ -955,6 +960,7 @@ int __br_vlan_set_proto(struct net_bridge *br, __be16 proto,
+ 
+ 	if (br->vlan_proto == proto)
+ 		return 0;
++	CLASS(br_ap_mutation, ap_mutation)(br);
+ 
+ 	err = switchdev_port_attr_set(br->dev, &attr, extack);
+ 	if (err && err != -EOPNOTSUPP)
+@@ -987,6 +993,7 @@ int __br_vlan_set_proto(struct net_bridge *br, __be16 proto,
+ 		}
+ 	}
+ 
++	call_netdevice_notifiers(NETDEV_VLAN_CHANGE, br->dev);
+ 	return 0;
+ 
+ err_filt:
+@@ -1315,6 +1322,7 @@ int nbp_vlan_add(struct net_bridge_port *port, u16 vid, u16 flags,
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_vlan_policy_mutation, ap_mutation)(port->br);
+ 
+ 	*changed = false;
+ 	vlan = br_vlan_find(nbp_vlan_group(port), vid);
+@@ -1358,6 +1366,7 @@ int nbp_vlan_delete(struct net_bridge_port *port, u16 vid)
+ 	struct net_bridge_vlan *v;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_vlan_policy_mutation, ap_mutation)(port->br);
+ 
+ 	v = br_vlan_find(nbp_vlan_group(port), vid);
+ 	if (!v)
+@@ -1374,6 +1383,7 @@ void nbp_vlan_flush(struct net_bridge_port *port)
+ 	struct net_bridge_vlan_group *vg;
+ 
+ 	ASSERT_RTNL();
++	CLASS(br_ap_mutation, ap_mutation)(port->br);
+ 
+ 	vg = nbp_vlan_group(port);
+ 	__vlan_flush(port->br, port, vg);
+@@ -1941,6 +1951,12 @@ void br_vlan_notify(const struct net_bridge *br,
+ 	/* right now notifications are done only with rtnl held */
+ 	ASSERT_RTNL();
+ 
++	/* This is a post event, not proof of a preceding typed mutation.
++	 * The consumer may preserve a verified already-detached domain only.
++	 * Always identify the actual bridge, including port notifications.
++	 */
++	call_netdevice_notifiers(NETDEV_BRIDGE_VLAN_POLICY_CHANGE, p ? p->br->dev : br->dev);
++
+ 	if (p) {
+ 		ifindex = p->dev->ifindex;
+ 		vg = nbp_vlan_group(p);
+--- a/net/bridge/br_vlan_options.c
++++ b/net/bridge/br_vlan_options.c
+@@ -286,6 +286,8 @@ int br_vlan_process_options(const struct net_bridge *br,
+ 		return -ENOENT;
+ 	}
+ 
++	/* The API takes a const bridge, but the guarded entry is mutable. */
++	CLASS(br_ap_mutation, ap_mutation)(p ? p->br : range_start->br);
+ 	pvid = br_get_pvid(vg);
+ 	for (vid = range_start->vid; vid <= range_end->vid; vid++) {
+ 		bool changed = false;
