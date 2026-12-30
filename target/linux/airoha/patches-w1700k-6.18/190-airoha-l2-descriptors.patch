@@ -1,0 +1,224 @@
+Subject: [PATCH] net: airoha: describe type 2 entries and validate split RX frames
+
+Keep the native entry layout separate from the existing bridge format.
+Only use a split frame to identify a learned slot when both descriptors
+agree on the port, reason and index.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -14,6 +14,9 @@
+ #include <linux/netdevice.h>
+ #include <linux/reset.h>
+ #include <linux/soc/airoha/airoha_offload.h>
++#include <linux/timer.h>
++#include <linux/unaligned.h>
++#include <linux/workqueue.h>
+ #include <net/dsa.h>
+ 
+ #define AIROHA_MAX_NUM_GDM_PORTS	4
+@@ -205,6 +208,17 @@ struct airoha_queue_entry {
+ 	u16 dma_len;
+ };
+ 
++/* First descriptor of a split RX frame.
++ * No packet copy or pointer retained; clear across skb reset/discard.
++ */
++struct airoha_native_rx_chain {
++	u32 ctrl, msg1;
++	u32 in_idx;
++	u16 dma_len;
++	u8 qdma, qid;
++	bool valid;
++};
++
+ struct airoha_queue {
+ 	struct airoha_qdma *qdma;
+ 
+@@ -223,8 +237,12 @@ struct airoha_queue {
+ 	bool flushing;
+ 
+ 	struct napi_struct napi;
++	struct timer_list rx_retry;
++	unsigned long rx_retry_delay;
+ 	struct page_pool *page_pool;
+ 	struct sk_buff *skb;
++	bool rx_discard;
++	struct airoha_native_rx_chain native_sg;
+ 
+ 	struct list_head tx_list;
+ };
+@@ -389,6 +407,19 @@ struct airoha_foe_bridge {
+ 	struct airoha_foe_mac_info l2;
+ };
+ 
++struct airoha_native_l2 {
++	u32 dmac_hi;
++	u16 in_vlan, dmac_lo;
++	u32 hsk, smac_hi;
++	u16 pad, smac_lo;
++	u32 reserved[4];
++	u32 data, ib2;
++	u16 vlan1, etype;
++	u32 pad13;
++	u16 vlan2, pad14;
++	u32 pad15, meter, tail[3];
++};
++
+ struct airoha_foe_ipv4_tuple {
+ 	u32 src_ip;
+ 	u32 dest_ip;
+@@ -465,6 +496,7 @@ struct airoha_foe_entry {
+ 			u32 ib1;
+ 			union {
+ 				struct airoha_foe_bridge bridge;
++				struct airoha_native_l2 native_l2;
+ 				struct airoha_foe_ipv4 ipv4;
+ 				struct airoha_foe_ipv4_dslite dslite;
+ 				struct airoha_foe_ipv6 ipv6;
+@@ -548,12 +580,31 @@ struct airoha_flow_table_entry {
+ };
+ 
+ struct airoha_wdma_info {
++	bool native_bridge_ok;
++	u8 native_protected_radio;
++	u8 native_key_idx;
+ 	u8 idx;
+ 	u8 queue;
+ 	u16 wcid;
+ 	u8 bss;
++	u8 peer[ETH_ALEN];
+ };
+ 
++static inline bool airoha_native_radio_valid(u8 radio)
++{
++	return radio == DEV_PATH_MTK_NATIVE_RADIO_5GHZ ||
++	       radio == DEV_PATH_MTK_NATIVE_RADIO_6GHZ;
++}
++
++static inline bool airoha_native_wdma_protected(const struct airoha_wdma_info *wifi)
++{
++	/* Both upper physical radios share the verified native
++	 * WDMA1 action, but must never alias as the same owner identity.
++	 */
++	return airoha_native_radio_valid(wifi->native_protected_radio) &&
++	       wifi->idx == 1 && wifi->native_key_idx < 4;
++}
++
+ /* RX queue to IRQ mapping: BIT(q) in IRQ(n) */
+ #define RX_IRQ0_BANK_PIN_MASK			0xbb9f
+ #define RX_IRQ1_BANK_PIN_MASK			0xffe00000
+@@ -634,7 +685,17 @@ struct airoha_gdm_port {
+ #define AIROHA_RXD4_PPE_CPU_REASON	GENMASK(20, 16)
+ #define AIROHA_RXD4_FOE_ENTRY		GENMASK(15, 0)
+ 
++struct airoha_native_window {
++	u32 echo_mode;
++	u32 frozen_hash[2], frozen_table[2], frozen_flow[2], frozen_global[2];
++	bool frozen_valid;
++};
++
++struct airoha_l2_queue;
++struct airoha_l2_hw;
++
+ struct airoha_ppe {
++	struct airoha_native_window native_window;
+ 	struct airoha_ppe_dev dev;
+ 	struct airoha_eth *eth;
+ 
+@@ -642,8 +703,30 @@ struct airoha_ppe {
+ 	dma_addr_t foe_dma;
+ 
+ 	struct rhashtable l2_flows;
+-
++	struct notifier_block vlan_notifier;
++	struct notifier_block ap_nb;
++	bool ap_registered;
++	struct notifier_block npu_notifier;
++	struct airoha_npu *npu;
++	unsigned long recovery_retry;
++	u64 l2_path_epoch;
++	struct airoha_l2_queue *l2;
++	struct delayed_work l2_parser_work;
++	u32 l2_parser_generation;
++	u8 l2_parser_owned;
++	bool l2_parser_ready, l2_parser_stop;
++	bool l2_window; /* lookup frozen for an SRAM update */
++	struct airoha_l2_hw *l2_hw_detached;
++	u32 l2_live;
+ 	struct hlist_head *foe_flow;
++	bool invalidating;
++	bool lookup_quarantined;
++	u8 sram_cmd_pending; /* PPE banks with an unacknowledged RAM_CTRL request */
++	bool recovering;
++	bool stopping;
++	bool npu_init_attempted;
++	bool foe_dma_exposed;
++	bool stats_dma_exposed;
+ 	u16 *foe_check_time;
+ 
+ 	struct airoha_foe_stats *foe_stats;
+@@ -768,8 +851,12 @@ void airoha_ppe_set_cpu_port(struct airoha_gdm_dev *dev, u8 ppe_id, u8 fport);
+ bool airoha_ppe_is_enabled(struct airoha_eth *eth, int index);
+ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 			  u16 hash, bool rx_wlan);
++void airoha_ppe_check_gdm_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
++			      u16 hash, u8 sport, u32 msg1,
++			      bool msg2_valid, bool native_sg_valid);
+ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data);
+ int airoha_ppe_init(struct airoha_eth *eth);
++void airoha_l2_start(struct airoha_eth *eth);
+ void airoha_ppe_deinit(struct airoha_eth *eth);
+ void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr);
+ u32 airoha_ppe_get_total_num_entries(struct airoha_ppe *ppe);
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_sg.h
+@@ -0,0 +1,48 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#ifndef AIROHA_NATIVE_SG_H
++#define AIROHA_NATIVE_SG_H
++
++/* dma_len is the posted capacity. The descriptor reports bytes consumed. */
++#define AIROHA_NATIVE_SG_POSTED_LEN 1664U
++#define AIROHA_NATIVE_SG_FIRST_LEN 1024U
++#define AIROHA_NATIVE_SG_FRAME_MAX (ETH_HLEN + VLAN_HLEN + ETH_DATA_LEN)
++
++/* Both descriptors must identify the same GDM, reason and slot. */
++static inline bool
++airoha_native_sg_check(const struct airoha_native_rx_chain *a,
++		       const struct airoha_native_rx_chain *z,
++		       unsigned int frame_len)
++{
++	u32 sa = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, a->msg1);
++	u32 sz = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, z->msg1);
++	u32 ra = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, a->msg1);
++	u32 rz = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, z->msg1);
++	u32 ha = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, a->msg1);
++	u32 hz = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, z->msg1);
++	unsigned int first_len = FIELD_GET(QDMA_DESC_LEN_MASK, a->ctrl);
++	unsigned int last_len = FIELD_GET(QDMA_DESC_LEN_MASK, z->ctrl);
++
++	if (!a->in_idx || a->in_idx != z->in_idx || a->qdma || z->qdma ||
++	    a->qid != z->qid || a->qid >= 24 ||
++	    !(a->ctrl & QDMA_DESC_DONE_MASK) ||
++	    !(z->ctrl & QDMA_DESC_DONE_MASK) ||
++	    !(a->ctrl & QDMA_DESC_MORE_MASK) ||
++	    (z->ctrl & QDMA_DESC_MORE_MASK) ||
++	    ((a->ctrl | z->ctrl) & QDMA_DESC_DROP_MASK) ||
++	    a->dma_len != AIROHA_NATIVE_SG_POSTED_LEN ||
++	    z->dma_len != a->dma_len ||
++	    first_len != AIROHA_NATIVE_SG_FIRST_LEN || first_len > a->dma_len ||
++	    !last_len || last_len > z->dma_len ||
++	    frame_len != first_len + last_len ||
++	    frame_len > AIROHA_NATIVE_SG_FRAME_MAX)
++		return false;
++	if (sa != HSGMII_LAN_7581_ETH_SRCPORT || sz != sa)
++		return false;
++	if (ra != PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED || rz != ra)
++		return false;
++	if (ha >= PPE_SRAM_NUM_ENTRIES || hz != ha)
++		return false;
++	return true;
++}
++
++#endif
