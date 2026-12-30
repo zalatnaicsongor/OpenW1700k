@@ -706,6 +706,18 @@ define KernelPackage/airoha-eth/description
   Includes PPE (Packet Processing Engine) for hardware offloading.
 endef
 
+define KernelPackage/airoha-eth/config
+config KERNEL_NET_AIROHA_W1700K_L2
+	bool "W1700K LAN2 to Wi-Fi bridge offload"
+	depends on TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi
+	depends on PACKAGE_kmod-airoha-eth=y && PACKAGE_kmod-mt7996-firmware=y
+	help
+	  Use the PPE for eligible downstream unicast traffic to MT7996
+	  stations. Both PPE banks serve the bridge, so this PPE cannot
+	  also offload routed flows. Keep LAN2 as the only wired bridge
+	  port. See target/linux/airoha/w1700k-l2.md for setup.
+endef
+
 $(eval $(call KernelPackage,airoha-eth))
 
 
