@@ -13,7 +13,7 @@ HOST = '127.0.0.1'
 DEVICE = 'synthetic:static-receiver'
 MARK = 'synthetic'
 VERSION = {'class': 'VERSION', 'release': '3.26.1-test', 'rev': MARK,
-           'proto_major': 14, 'proto_minor': 0}
+           'proto_major': 3, 'proto_minor': 15}
 WATCH_COMMAND = b'?WATCH={"enable":true,"json":true};'
 WATCH_REPLY = {'class': 'WATCH', 'enable': True, 'json': True, 'nmea': False, 'raw': 0}
 DEVICES = {'class': 'DEVICES', 'devices': [{'class': 'DEVICE', 'path': DEVICE}]}

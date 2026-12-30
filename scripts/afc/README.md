@@ -8,7 +8,7 @@ python3 scripts/afc/afc_poc.py demo --case gap
 python3 -B -m unittest discover -s scripts/afc
 ```
 
-No OpenWrt build, GPS receiver, radio, Internet connection or Python packages are needed. The demo starts a one-shot static gpsd fixture on an ephemeral loopback TCP port. It exchanges ordinary gpsd VERSION/WATCH/DEVICES/TPV messages and collects three distinct complete fixes. The mock inquiry uses the observed coordinates, referenced height and error estimates. It is an example, not a provider request.
+No OpenWrt build, GPS receiver, radio, Internet connection or third-party Python packages are needed. The local mutual TLS test uses the OpenSSL command-line tool. The demo starts a one-shot static gpsd fixture on an ephemeral loopback TCP port. It exchanges ordinary gpsd VERSION/WATCH/DEVICES/TPV messages and collects three distinct complete fixes. The mock inquiry uses the observed coordinates, referenced height and error estimates. It is an example, not a provider request.
 
 The successful example calculates channel 5 (5975 MHz, occupying 5965–5985 MHz). Its two fictional ranges allow −2 and −4 dBm/MHz respectively. The more restrictive value applies to the whole channel; integrating it over 20 MHz gives 9.01 dBm, clipped to the fictional device cap of **9 dBm**. The output says `may_transmit: false`. Try `--case no-fix`, `denied`, `expired` or `gap`: none returns a power value. A stale reply cannot be reused after a change of fix or receiver.
 
@@ -20,7 +20,7 @@ The demo does not connect to port 2947. To observe an actual receiver, configure
 python3 scripts/afc/afc_poc.py observe --device /dev/ttyACM0
 ```
 
-This reader speaks the gpsd 3.26.1 JSON protocol (14.0) at `127.0.0.1:2947`. It prints status transitions, not coordinates. Without an independently known UTC error bound it reports `clock-unverified`. If you have measured that bound, supply it in milliseconds using `--utc-error-ms N` (0–250); do not infer it from GPSD's fix. A stable observation is still **not** a trusted AFC location. The reader does not send an inquiry, write hostapd configuration or change the radio.
+This reader speaks the gpsd 3.26.1 JSON protocol (3.15) at `127.0.0.1:2947`. It prints status transitions, not coordinates. Without Linux CLOCK_BOOTTIME or an independently known UTC error bound it reports `clock-unverified`. If you have measured that bound, supply it in milliseconds using `--utc-error-ms N` (0–250); the total including clock sampling must stay within 250 ms. A stable observation is still **not** a trusted AFC location. The reader does not send an inquiry, write hostapd configuration or change the radio.
 
 Height above ellipsoid and height above mean sea level are retained separately; neither is relative to the antenna's local ground. GPSD's error estimates are hints, not an attested uncertainty region. The [gpsd TPV protocol](https://gpsd.io/gpsd_json.html#_tpv) describes the fields.
 
@@ -42,3 +42,21 @@ make -j1 V=s package/feeds/packages/gpsd/compile
 This adds no service, provider URL, credentials, transmit setting or kernel change. Without the AFC option, hostapd's AFC client is not compiled. The common JSON parser does reject malformed input more strictly even when AFC is off. Normal low-power indoor operation is unchanged.
 
 The optional native client and relay are separate from the Python dry run: the latter cannot configure either one. Hostapd reply validation is not RF enforcement. Live standard-power operation would need a permitted jurisdiction and device, qualified installation/location data, a real authorized provider, and verified enforcement of channel and power caps, grant expiry and revocation on the radio. None of those is established by this demo.
+
+## Replay through gpsd 3.26.1
+
+Run `python3 scripts/afc/replay_gpsfake.py` with matching gpsd, [gpsfake](https://gpsd.io/gpsfake.html) and Python gps bindings on the development host. For an upstream SCons build put the build directory containing gpsfake on PATH and set GPSD_HOME and PYTHONPATH to that directory. The OpenWrt r4 feed disables Python and omits gpsfake, including from gpsd-clients.
+
+The test writes a temporary static NMEA log, starts gpsfake on an ephemeral port and checks its TCP watcher output. gpsd reads a pseudo-terminal. The historical clock is local to the test. The C API is 14.0 and the JSON protocol is 3.15. Missing datum, uncertain time or incomplete fixes remain unusable.
+
+## Read-only inquiry
+
+`provider.Controller` runs outside hostapd. It defaults to no inquiry. An integrator must supply a live Observer, the current independent UTC bound in nanoseconds via a callback and a trusted qualifier. For the exact device and observed fix the qualifier must return None unless it independently verifies receiver identity, 95% horizontal and vertical uncertainty, antenna height above ground, installation, jurisdiction, certified device, radio limits and provider access. GPSD alone cannot supply that evidence. No qualifier or endpoint is shipped.
+
+The returned Installation selects one authenticated HTTPS endpoint, its CA and client certificate, operator-declared wire version, ruleset and one contiguous unpunctured channel. The [provider](https://www.wi-fi.com/wi-fi-afc) specifies access. See [WINNF-TS-3007](https://winnforum.org/specifications/) for frequency and channel inquiries. Direct mutual TLS binds each response to the selected endpoint and HTTP status. The native afcd stream does not convey those to its caller.
+
+Call `update()` on source/config changes and at `next_wake_ns` (absolute CLOCK_BOOTTIME). The earlier of observation expiry and 80% of remaining lifetime schedules the next check. Use only its current return value. Revoke on teardown. A failed renewal drops the old advisory. The controller requires a fresh nonce and checks the same qualified observation before and after the exchange. It subtracts UTC uncertainty and the round trip from expiry.
+
+A positive advisory identifies wiphy, physical radio, channel geometry, session, generation and boot deadline. Each occupied tuple gives half-open kHz bounds and the lowest applicable PSD in hundredths of dBm/MHz across that span. EIRP is a separate ceiling in hundredths of dBm. Both limits apply. No driver transport or apply/revoke acknowledgement exists. `may_transmit` stays false.
+
+AN7581 hostapd rejects SP and indoor SP before changing configuration, with or without AFC compiled. Non-SP manual inquiries fail. The optional helper requires HTTPS. Neither native component dumps AFC bodies to debug output.

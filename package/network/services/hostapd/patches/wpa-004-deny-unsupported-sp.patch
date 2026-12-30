@@ -1,0 +1,75 @@
+--- a/hostapd/config_file.c
++++ b/hostapd/config_file.c
+@@ -4029,6 +4029,14 @@
+ 			return 1;
+ 		}
+ 	} else if (os_strcmp(buf, "he_6ghz_reg_pwr_type") == 0) {
++#ifdef CONFIG_AN7581_NO_SP
++		/* No acknowledged all-TX expiry fence. Reject SET before mutation. */
++		if (os_strcmp(pos, "0") && os_strcmp(pos, "2") &&
++		    os_strcmp(pos, "3")) {
++			wpa_printf(MSG_ERROR, "Unsupported 6 GHz power type");
++			return 1;
++		}
++#endif /* CONFIG_AN7581_NO_SP */
+ 		conf->he_6ghz_reg_pwr_type = atoi(pos);
+ 		if (conf->he_6ghz_reg_pwr_type > HE_REG_INFO_6GHZ_AP_TYPE_MAX) {
+ 			wpa_printf(MSG_ERROR,
+--- a/hostapd/ctrl_iface.c
++++ b/hostapd/ctrl_iface.c
+@@ -4442,6 +4442,8 @@
+ 
+ static int hostapd_ctrl_afc_send_request(struct hostapd_data *hapd, char *cmd)
+ {
++	if (!he_reg_is_sp(hapd->iconf->he_6ghz_reg_pwr_type))
++		return -1;
+ 	hostapd_afc_send_request(hapd->iface);
+ 	return 0;
+ }
+--- a/src/ap/afc.c
++++ b/src/ap/afc.c
+@@ -385,7 +385,6 @@
+ 	json_end_array(req_obj);
+ 
+ 	json_end_object(req_obj);
+-	wpa_hexdump_ascii_buf(MSG_MSGDUMP, "AFC: Pending request", req_obj);
+ 
+ 	wpabuf_free(location_obj);
+ 	wpabuf_free(op_class_list_obj);
+@@ -717,7 +716,6 @@
+ 
+ 	hostapd_afc_delete_data_from_server(iface);
+ 	iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+-	wpa_hexdump_ascii(MSG_MSGDUMP, "AFC: Received reply", reply, len);
+ 
+ 	if (memchr(reply, '\0', len))
+ 		goto fail;
+--- a/afc/afcd.c
++++ b/afc/afcd.c
+@@ -67,7 +67,6 @@
+ 	int ret = CURLE_FAILED_INIT;
+ 	CURL *curl;
+ 
+-	wpa_printf(MSG_DEBUG, "Sending AFC request to %s", url);
+ 
+ 	curl = curl_easy_init();
+ 	if (!curl)
+@@ -265,9 +264,7 @@
+ 		}
+ 		buf[BUFSIZE - 1] = '\0';
+ 
+-		wpa_printf(MSG_DEBUG, "Received request: %s", buf);
+ 		if (!afcd_send_request(&ctx, buf)) {
+-			wpa_printf(MSG_DEBUG, "Received reply: %s", ctx.buf);
+ 			send(fd, ctx.buf, ctx.buf_len, MSG_NOSIGNAL);
+ 			free(ctx.buf);
+ 		}
+@@ -366,7 +363,7 @@
+ 		}
+ 	}
+ 
+-	if (!url) {
++	if (!url || os_strncmp(url, "https://", 8) != 0) {
+ 		usage();
+ 		goto out;
+ 	}

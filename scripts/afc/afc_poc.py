@@ -53,6 +53,8 @@ def demo(case):
 
 
 def observe(args):
+    from provider import clock as sample
+
     generation_state = None
 
     def publish(result):
@@ -65,8 +67,9 @@ def observe(args):
             generation_state = state
 
     def clock():
-        return gpsd.ClockSample(time.time_ns(), time.monotonic_ns(),
-                                None if args.utc_error_ms is None else args.utc_error_ms * 10**6)
+        if args.utc_error_ms is None or not hasattr(time, "CLOCK_BOOTTIME"):
+            return gpsd.ClockSample(time.time_ns(), time.monotonic_ns(), None)
+        return sample(args.utc_error_ms * 10**6)
 
     # These are diagnostic thresholds, not AFC location accuracy requirements.
     policy = gpsd.Policy(args.device, 5*10**9, 250*10**6, 5., 5., 50., 100.)

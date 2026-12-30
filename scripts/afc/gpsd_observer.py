@@ -305,8 +305,8 @@ class Observer:
 
 def version(obj):
     if (obj.get("class") != "VERSION" or type(obj.get("proto_major")) is not int
-            or obj["proto_major"] != 14 or type(obj.get("proto_minor")) is not int
-            or obj["proto_minor"] != 0):
+            or obj["proto_major"] != 3 or type(obj.get("proto_minor")) is not int
+            or obj["proto_minor"] != 15):
         raise InputError("unsupported-gpsd-version")
 
 
