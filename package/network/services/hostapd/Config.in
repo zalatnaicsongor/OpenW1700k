@@ -40,6 +40,36 @@ config DRIVER_11AX_SUPPORT
 	default n
 	select WPA_MBO_SUPPORT
 
+config WPA_AFC_SUPPORT
+	bool "Build hostapd AFC client support"
+	depends on PACKAGE_hostapd-common && DRIVER_11AX_SUPPORT
+	depends on PACKAGE_hostapd || \
+	           PACKAGE_hostapd-basic || \
+	           PACKAGE_hostapd-basic-openssl || \
+	           PACKAGE_hostapd-basic-wolfssl || \
+	           PACKAGE_hostapd-basic-mbedtls || \
+	           PACKAGE_hostapd-mini || \
+	           PACKAGE_hostapd-openssl || \
+	           PACKAGE_hostapd-wolfssl || \
+	           PACKAGE_hostapd-mbedtls || \
+	           PACKAGE_wpad || \
+	           PACKAGE_wpad-basic || \
+	           PACKAGE_wpad-basic-openssl || \
+	           PACKAGE_wpad-basic-wolfssl || \
+	           PACKAGE_wpad-basic-mbedtls || \
+	           PACKAGE_wpad-mini || \
+	           PACKAGE_wpad-openssl || \
+	           PACKAGE_wpad-wolfssl || \
+	           PACKAGE_wpad-mbedtls || \
+	           PACKAGE_wpad-mesh-openssl || \
+	           PACKAGE_wpad-mesh-wolfssl || \
+	           PACKAGE_wpad-mesh-mbedtls
+	default n
+	help
+	  Compile the existing hostapd AFC client in AP-containing variants.
+	  This is a developer build option, not frequency or power permission.
+	  It adds no runtime configuration, service or GPSD dependency.
+
 config DRIVER_11BE_SUPPORT
 	bool
 	default n

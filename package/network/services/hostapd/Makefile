@@ -28,6 +28,7 @@ PKG_CONFIG_DEPENDS:= \
 	CONFIG_WPA_RFKILL_SUPPORT \
 	CONFIG_DRIVER_11AC_SUPPORT \
 	CONFIG_DRIVER_11AX_SUPPORT \
+	CONFIG_WPA_AFC_SUPPORT \
 	CONFIG_DRIVER_11BE_SUPPORT \
 	CONFIG_WPA_ENABLE_WEP
 
@@ -47,10 +48,15 @@ LOCAL_TYPE=$(strip \
 		hostapd \
 		)))
 
+# The optional upstream AFCD helper is its own build variant, not an AP.
+ifeq ($(BUILD_VARIANT),afcd)
+  LOCAL_TYPE:=afcd
+endif
+
 # hostapd-utils and wpa-cli can be packed by several variants, which are
 # built in parallel. Only pack them in the first selected variant that
 # builds them, so the variants do not write the same files.
-HOSTAPD_UTILS_VARIANT=$(firstword $(filter-out supplicant-%,$(ALL_VARIANTS)))
+HOSTAPD_UTILS_VARIANT=$(firstword $(filter-out supplicant-% afcd,$(ALL_VARIANTS)))
 WPA_CLI_VARIANT=$(firstword $(filter wpad-% supplicant-%,$(ALL_VARIANTS)))
 
 LOCAL_AND_LIB_VARIANT=$(patsubst hostapd-%,%,\
@@ -81,6 +87,7 @@ endif
 include $(INCLUDE_DIR)/package.mk
 
 TARGET_LDFLAGS_C:=$(TARGET_LDFLAGS)
+TARGET_CPPFLAGS_C:=$(TARGET_CPPFLAGS)
 
 STAMP_CONFIGURED:=$(STAMP_CONFIGURED)_$(CONFIG_WPA_MSG_MIN_PRIORITY)
 
@@ -104,6 +111,10 @@ ifneq ($(LOCAL_VARIANT),mini)
   endif
 endif
 
+
+# Append only to the copied hostapd config. Multicall already merges hostapd
+# and supplicant flags, so both sides see the same shared AP declarations.
+HOSTAPD_AFC_CONFIG=$(if $(and $(filter y,$(CONFIG_WPA_AFC_SUPPORT)),$(filter y,$(CONFIG_DRIVER_11AX_SUPPORT)),$(filter hostapd wpad,$(LOCAL_TYPE))),CONFIG_AFC=y)
 
 CORE_DEPENDS = +ucode +libucode \
 	+ucode-mod-fs +ucode-mod-nl80211 +ucode-mod-rtnl +ucode-mod-ubus +ucode-mod-uloop \
@@ -519,6 +530,22 @@ define Package/hostapd-common
   SUBMENU:=WirelessAPD
 endef
 
+define Package/afcd
+  SECTION:=net
+  CATEGORY:=Network
+  SUBMENU:=WirelessAPD
+  TITLE:=Upstream hostap AFC transport helper (optional)
+  URL:=https://w1.fi/hostapd/
+  DEPENDS:=@WPA_AFC_SUPPORT +PACKAGE_afcd:libcurl +PACKAGE_afcd:ca-bundle
+  DEFAULT:=n
+  VARIANT:=afcd
+endef
+
+define Package/afcd/description
+ Existing hostap AFC relay helper, separately selected for developer builds.
+ No service, configuration or provider credentials are installed by this package.
+endef
+
 define Package/hostapd-utils
   SECTION:=net
   CATEGORY:=Network
@@ -596,8 +623,7 @@ ifneq ($(wildcard $(PKG_BUILD_DIR)/.config_*),$(subst .configured_,.config_,$(ST
   endef
 endif
 
-define Build/Configure
-	$(Build/Configure/rebuild)
+define Build/Configure/hostap
 	$(CP) $(NL80211_UAPI) $(PKG_BUILD_DIR)/src/drivers/nl80211_copy.h
 	$(if $(wildcard ./files/hostapd-$(CONFIG_VARIANT).config), \
 		$(CP) ./files/hostapd-$(CONFIG_VARIANT).config $(PKG_BUILD_DIR)/hostapd/.config \
@@ -605,6 +631,12 @@ define Build/Configure
 	$(if $(wildcard ./files/wpa_supplicant-$(CONFIG_VARIANT).config), \
 		$(CP) ./files/wpa_supplicant-$(CONFIG_VARIANT).config $(PKG_BUILD_DIR)/wpa_supplicant/.config
 	)
+	$(if $(HOSTAPD_AFC_CONFIG),printf '%s\n' '$(HOSTAPD_AFC_CONFIG)' >> $(PKG_BUILD_DIR)/hostapd/.config)
+endef
+
+define Build/Configure
+	$(Build/Configure/rebuild)
+	$(if $(filter afcd,$(BUILD_VARIANT)),rm -f $(PKG_BUILD_DIR)/afc/afcd,$(Build/Configure/hostap))
 endef
 
 TARGET_CPPFLAGS := \
@@ -695,9 +727,19 @@ define Build/Compile/supplicant-full-mbedtls
 	)
 endef
 
+# The upstream afc Makefile adds -lcurl to LIBS itself. Do not call
+# Build/RunMake here (it replaces LIBS with the AP/supplicant libraries).
+define Build/Compile/afcd
+	CFLAGS="$(TARGET_CPPFLAGS_C) $(TARGET_CFLAGS)" \
+	$(MAKE) $(PKG_JOBS) -C $(PKG_BUILD_DIR)/afc \
+		$(TARGET_CONFIGURE_OPTS) \
+		LDFLAGS="$(TARGET_LDFLAGS_C)" \
+		afcd
+endef
+
 define Build/Compile
 	$(Build/Compile/$(LOCAL_TYPE))
-	$(Build/Compile/$(BUILD_VARIANT))
+	$(if $(filter-out $(LOCAL_TYPE),$(BUILD_VARIANT)),$(Build/Compile/$(BUILD_VARIANT)))
 endef
 
 define Install/hostapd/full
@@ -757,6 +799,11 @@ define Package/hostapd-common/postinst
 if [ -z "$${IPKG_INSTROOT}" ]; then
   killall -s HUP ubusd || true
 fi
+endef
+
+define Package/afcd/install
+	$(INSTALL_DIR) $(1)/usr/sbin
+	$(INSTALL_BIN) $(PKG_BUILD_DIR)/afc/afcd $(1)/usr/sbin/afcd
 endef
 
 define Package/hostapd/install
@@ -887,3 +934,4 @@ $(eval $(call BuildPackage,eapol-test))
 $(eval $(call BuildPackage,eapol-test-openssl))
 $(eval $(call BuildPackage,eapol-test-wolfssl))
 $(eval $(call BuildPackage,eapol-test-mbedtls))
+$(eval $(call BuildPackage,afcd))
