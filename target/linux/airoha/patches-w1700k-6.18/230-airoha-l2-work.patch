@@ -8,7 +8,7 @@ unrelated stations keep their bindings when the scope is known.
 ---
 --- /dev/null
 +++ b/drivers/net/ethernet/airoha/airoha_l2_queue.h
-@@ -0,0 +1,858 @@
+@@ -0,0 +1,905 @@
 +/* SPDX-License-Identifier: GPL-2.0-only */
 +#include <linux/bitmap.h>
 +#include <linux/vmalloc.h>
@@ -414,6 +414,41 @@ unrelated stations keep their bindings when the scope is known.
 +	       (wcid >= 0 && wcid == c->wifi.wcid);
 +}
 +
++/* A never-started radio allocation cannot own a current or old FE action.
++ * Check every retained incarnation before choosing forwarding-only scope.
++ */
++static bool airoha_l2_unstarted_disjoint_locked(struct airoha_ppe *ppe,
++						const u8 *addr, int wcid)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : NULL;
++	unsigned long i;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++	if (!addr || !is_valid_ether_addr(addr) || wcid < 0 ||
++	    wcid > FIELD_MAX(AIROHA_FOE_MAC_WDMA_WCID) || !hw ||
++	    hw->closing || hw->uncertain || hw->rebinding ||
++	    hw->pending == AIROHA_L2_PUBLISHING ||
++	    (hw->pending && hw->detaching))
++		return false;
++	if (hw->pending &&
++	    (hw->sample.slot >= PPE_SRAM_NUM_ENTRIES ||
++	     hw->sample.observed.wifi.wcid == wcid))
++		return false;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		const struct airoha_l2_owner *o = &hw->owner[i];
++
++		if (hw->pending && i == hw->sample.slot)
++			continue; /* NEW first-bind sample was checked above */
++		if (o->scope.wifi.wcid == wcid ||
++		    (ether_addr_equal(addr, o->scope.wifi.peer) &&
++		     o->radio_state != AIROHA_L2_RADIO_CURRENT))
++			return false;
++	}
++	return true;
++}
++
 +static bool airoha_l2_scope_match(const struct airoha_l2_candidate *c,
 +				  const u8 *addr, int wcid, int vid,
 +				  bool vlan_domain, bool target_only)
@@ -672,6 +707,18 @@ unrelated stations keep their bindings when the scope is known.
 +					   const u8 *addr, u32 br_idx, int wcid,
 +					   enum airoha_l2_change_scope scope)
 +{
++	/* Only a disjoint allocation can keep the live radio action.
++	 * Otherwise preserve the original wildcard PRE or exact final WCID.
++	 */
++	if (scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE ||
++	    scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_FINAL) {
++		bool disjoint = airoha_l2_unstarted_disjoint_locked(ppe, addr, wcid);
++
++		if (disjoint || scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE)
++			wcid = -1;
++		scope = disjoint ? AIROHA_L2_CHANGE_WIFI_FORWARDING :
++				   AIROHA_L2_CHANGE_ADDR;
++	}
 +	return airoha_l2_revoke_locked(ppe, addr, br_idx, wcid, scope, -1,
 +				       NULL);
 +}

@@ -24,7 +24,7 @@ resetting the NPU.
  #include <net/dst_metadata.h>
  #include <net/ipv6.h>
  #include <net/pkt_cls.h>
-@@ -22,6 +27,69 @@
+@@ -22,6 +27,71 @@
   */
  DEFINE_MUTEX(flow_offload_mutex);
  static DEFINE_SPINLOCK(ppe_lock);
@@ -41,6 +41,8 @@ resetting the NPU.
 +	AIROHA_L2_CHANGE_WIFI_STATION_REMOVED,
 +	AIROHA_L2_CHANGE_WIFI_KEY_PRECHANGE,
 +	AIROHA_L2_CHANGE_WIFI_KEY_INSTALLED,
++	AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE,
++	AIROHA_L2_CHANGE_WIFI_UNSTARTED_FINAL,
 +};
 +
 +static bool airoha_l2_scoped_change_locked(struct airoha_ppe *ppe,
@@ -94,7 +96,7 @@ resetting the NPU.
  
  static const struct rhashtable_params airoha_flow_table_params = {
  	.head_offset = offsetof(struct airoha_flow_table_entry, node),
-@@ -106,34 +174,31 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
+@@ -106,34 +176,31 @@ void airoha_ppe_set_xmit_frame_size(struct airoha_gdm_dev *dev)
  {
  	struct airoha_gdm_port *port = dev->port;
  	struct airoha_eth *eth = dev->eth;
@@ -139,7 +141,7 @@ resetting the NPU.
  }
  
  static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
-@@ -153,6 +218,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
+@@ -153,6 +220,8 @@ static void airoha_ppe_hw_init(struct airoha_ppe *ppe)
  	sram_ppe_num_data_entries =
  		PPE_RAM_NUM_ENTRIES_SHIFT(sram_ppe_num_data_entries);
  
@@ -148,7 +150,7 @@ resetting the NPU.
  	for (i = 0; i < eth->soc->num_ppe; i++) {
  		airoha_fe_wr(eth, REG_PPE_TB_BASE(i),
  			     ppe->foe_dma + sram_tb_size);
-@@ -288,10 +355,19 @@ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
+@@ -288,10 +357,19 @@ static int airoha_ppe_flow_mangle_ipv4(const struct flow_action_entry *act,
  	return 0;
  }
  
@@ -169,7 +171,7 @@ resetting the NPU.
  	struct net_device_path_ctx ctx = {
  		.dev = dev,
  	};
-@@ -309,6 +385,8 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
+@@ -309,6 +387,8 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
  	if (err)
  		return err;
  
@@ -178,7 +180,7 @@ resetting the NPU.
  	path = &stack.path[stack.num_paths - 1];
  	if (path->type != DEV_PATH_MTK_WDMA)
  		return -EINVAL;
-@@ -316,6 +394,18 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
+@@ -316,6 +396,18 @@ static int airoha_ppe_get_wdma_info(struct net_device *dev, const u8 *addr,
  	info->idx = path->mtk_wdma.wdma_idx;
  	info->bss = path->mtk_wdma.bss;
  	info->wcid = path->mtk_wdma.wcid;
@@ -197,7 +199,7 @@ resetting the NPU.
  
  	return 0;
  }
-@@ -693,6 +783,23 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
+@@ -693,6 +785,23 @@ static void airoha_ppe_foe_flow_stats_update(struct airoha_ppe *ppe,
  		FIELD_PREP(AIROHA_FOE_IB2_NBQ, nbq);
  }
  
@@ -221,7 +223,7 @@ resetting the NPU.
  static struct airoha_foe_entry *
  airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
  {
-@@ -700,21 +807,28 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
+@@ -700,21 +809,28 @@ airoha_ppe_foe_get_entry_locked(struct airoha_ppe *ppe, u32 hash)
  
  	lockdep_assert_held(&ppe_lock);
  
@@ -255,7 +257,7 @@ resetting the NPU.
  
  		for (i = 0; i < sizeof(struct airoha_foe_entry) / sizeof(*hwe);
  		     i++)
-@@ -759,7 +873,12 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -759,7 +875,12 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  	struct airoha_foe_entry *hwe = ppe->foe + hash * sizeof(*hwe);
  	bool ppe2 = hash >= PPE_SRAM_NUM_ENTRIES;
  	u32 *ptr = (u32 *)hwe, val;
@@ -269,7 +271,7 @@ resetting the NPU.
  
  	for (i = 0; i < sizeof(*hwe) / sizeof(*ptr); i++)
  		airoha_fe_wr(ppe->eth, REG_PPE_RAM_ENTRY(ppe2, i), ptr[i]);
-@@ -769,10 +888,107 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
+@@ -769,10 +890,107 @@ static int airoha_ppe_foe_commit_sram_entry(struct airoha_ppe *ppe, u32 hash)
  		     FIELD_PREP(PPE_SRAM_CTRL_ENTRY_MASK, hash) |
  		     PPE_SRAM_CTRL_WR_MASK | PPE_SRAM_CTRL_REQ_MASK);
  
@@ -381,7 +383,7 @@ resetting the NPU.
  }
  
  static int airoha_ppe_foe_commit_entry(struct airoha_ppe *ppe,
-@@ -1410,7 +1626,7 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
+@@ -1413,7 +1631,7 @@ void airoha_ppe_foe_entry_get_stats(struct airoha_ppe *ppe, u32 hash,
  	rcu_read_lock();
  
  	npu = rcu_dereference(eth->npu);
@@ -390,7 +392,7 @@ resetting the NPU.
  		u64 packets = ppe->foe_stats[index].packets;
  		u64 bytes = ppe->foe_stats[index].bytes;
  		struct airoha_foe_stats npu_stats;
-@@ -1476,10 +1692,14 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
+@@ -1479,10 +1697,14 @@ static int airoha_ppe_flush_sram_entries(struct airoha_ppe *ppe)
  	for (i = 0; i < sram_num_entries; i++) {
  		int err;
  
@@ -405,7 +407,7 @@ resetting the NPU.
  	}
  
  	return 0;
-@@ -1520,52 +1740,190 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
+@@ -1523,52 +1745,190 @@ static int airoha_ppe_wait_for_npu_init(struct airoha_eth *eth)
  	return err;
  }
  
@@ -609,7 +611,7 @@ resetting the NPU.
  	/* Netfilter flowtable can try to offload flower rules while not all
  	 * the net_devices are registered or initialized. Delay offloading
  	 * until all net_devices are registered in the system.
-@@ -1592,7 +1950,7 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -1595,7 +1955,7 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
  	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
  	u16 now, diff;
  
@@ -618,7 +620,7 @@ resetting the NPU.
  		return;
  
  	now = (u16)jiffies;
-@@ -1604,6 +1962,345 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+@@ -1607,6 +1967,348 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
  	airoha_ppe_foe_insert_entry(ppe, skb, hash, rx_wlan);
  }
  
@@ -645,10 +647,11 @@ resetting the NPU.
 +}
 +
 +static void airoha_ppe_invalidate_rules(struct airoha_ppe *ppe, bool wifi,
-+					const u8 *addr, int wcid)
++					const u8 *addr, int wcid,
++					enum airoha_l2_change_scope scope)
 +{
 +	mutex_lock(&flow_offload_mutex);
-+	airoha_ppe_invalidate_rules_locked(ppe, wifi, addr, wcid, AIROHA_L2_CHANGE_ADDR, 0);
++	airoha_ppe_invalidate_rules_locked(ppe, wifi, addr, wcid, scope, 0);
 +	mutex_unlock(&flow_offload_mutex);
 +}
 +
@@ -705,14 +708,13 @@ resetting the NPU.
 +static void airoha_ppe_invalidate_wlan(struct airoha_ppe_dev *dev,
 +				       const u8 *addr, int wcid)
 +{
-+	airoha_ppe_invalidate_rules(dev->priv, true, addr, wcid);
++	airoha_ppe_invalidate_rules(dev->priv, true, addr, wcid, AIROHA_L2_CHANGE_ADDR);
 +}
 +
 +static void airoha_ppe_wlan_action_event(struct airoha_ppe_dev *dev,
 +					 const u8 *addr, int wcid,
 +				       enum airoha_ppe_wlan_action event)
 +{
-+	struct airoha_ppe *ppe = dev->priv;
 +	enum airoha_l2_change_scope scope;
 +
 +	switch (event) {
@@ -729,9 +731,7 @@ resetting the NPU.
 +		return;
 +	}
 +
-+	mutex_lock(&flow_offload_mutex);
-+	airoha_ppe_invalidate_rules_locked(ppe, true, addr, wcid, scope, 0);
-+	mutex_unlock(&flow_offload_mutex);
++	airoha_ppe_invalidate_rules(dev->priv, true, addr, wcid, scope);
 +}
 +
 +/* The peer is frozen by mac80211 before AP VLAN/isolation policy changes.
@@ -740,12 +740,17 @@ resetting the NPU.
 +static void airoha_ppe_invalidate_wlan_forwarding(struct airoha_ppe_dev *dev,
 +						  const u8 *addr)
 +{
-+	struct airoha_ppe *ppe = dev->priv;
++	airoha_ppe_invalidate_rules(dev->priv, true, addr, -1,
++				    AIROHA_L2_CHANGE_WIFI_FORWARDING);
++}
 +
-+	mutex_lock(&flow_offload_mutex);
-+	airoha_ppe_invalidate_rules_locked(ppe, true, addr, -1,
-+					   AIROHA_L2_CHANGE_WIFI_FORWARDING, 0);
-+	mutex_unlock(&flow_offload_mutex);
++static void airoha_ppe_invalidate_wlan_unstarted(struct airoha_ppe_dev *dev,
++						 const u8 *addr, int wcid,
++						 bool final)
++{
++	airoha_ppe_invalidate_rules(dev->priv, true, addr, wcid,
++				    final ? AIROHA_L2_CHANGE_WIFI_UNSTARTED_FINAL :
++					    AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE);
 +}
 +
 +/* The native action has no queue field. Accept queue zero only. */
@@ -964,7 +969,7 @@ resetting the NPU.
  void airoha_ppe_init_upd_mem(struct airoha_gdm_dev *dev, const u8 *addr)
  {
  	struct airoha_gdm_port *port = dev->port;
-@@ -1679,6 +2376,43 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
+@@ -1682,6 +2384,43 @@ void airoha_ppe_put_dev(struct airoha_ppe_dev *dev)
  }
  EXPORT_SYMBOL_GPL(airoha_ppe_put_dev);
  
@@ -1008,12 +1013,13 @@ resetting the NPU.
  int airoha_ppe_init(struct airoha_eth *eth)
  {
  	int foe_size, err, ppe_num_stats_entries;
-@@ -1691,14 +2425,24 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1694,14 +2433,25 @@ int airoha_ppe_init(struct airoha_eth *eth)
  
  	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
  	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
 +	ppe->dev.ops.invalidate_wlan = airoha_ppe_invalidate_wlan;
 +	ppe->dev.ops.invalidate_wlan_forwarding = airoha_ppe_invalidate_wlan_forwarding;
++	ppe->dev.ops.invalidate_wlan_unstarted = airoha_ppe_invalidate_wlan_unstarted;
 +	ppe->dev.ops.wlan_action_event = airoha_ppe_wlan_action_event;
 +	ppe->vlan_notifier.notifier_call = airoha_ppe_vlan_event;
  	ppe->dev.priv = ppe;
@@ -1035,7 +1041,7 @@ resetting the NPU.
  	if (!ppe->foe)
  		return -ENOMEM;
  
-@@ -1711,9 +2455,9 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1714,9 +2464,9 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	ppe_num_stats_entries = airoha_ppe_get_total_num_stats_entries(ppe);
  	if (ppe_num_stats_entries > 0) {
  		foe_size = ppe_num_stats_entries * sizeof(*ppe->foe_stats);
@@ -1048,7 +1054,7 @@ resetting the NPU.
  		if (!ppe->foe_stats)
  			return -ENOMEM;
  	}
-@@ -1739,9 +2483,27 @@ int airoha_ppe_init(struct airoha_eth *eth)
+@@ -1742,9 +2492,27 @@ int airoha_ppe_init(struct airoha_eth *eth)
  	err = airoha_ppe_debugfs_init(ppe);
  	if (err)
  		goto error_l2_flow_table_destroy;
@@ -1077,7 +1083,7 @@ resetting the NPU.
  error_l2_flow_table_destroy:
  	rhashtable_destroy(&ppe->l2_flows);
  error_flow_table_destroy:
-@@ -1752,21 +2514,87 @@ error_flow_table_destroy:
+@@ -1755,21 +2523,87 @@ error_flow_table_destroy:
  
  void airoha_ppe_deinit(struct airoha_eth *eth)
  {
@@ -1110,7 +1116,7 @@ resetting the NPU.
 +
 +	unregister_netdevice_notifier(&ppe->vlan_notifier);
 +	debugfs_remove(ppe->debugfs_dir);
-+	airoha_ppe_invalidate_rules(ppe, false, NULL, -1);
++	airoha_ppe_invalidate_rules(ppe, false, NULL, -1, AIROHA_L2_CHANGE_ADDR);
  
  	mutex_lock(&flow_offload_mutex);
  
