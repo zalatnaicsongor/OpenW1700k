@@ -837,15 +837,7 @@ RX state.
  	return ret;
  }
  
-@@ -2705,13 +2826,16 @@ mt7996_mac_reset_sta_iter(void *data, struct ieee80211_sta *sta)
- 
- 		msta_link = mt76_dereference(msta->link[i], &dev->mt76);
- 		if (msta_link) {
-+			msta_link->native_hw_attempted = true;
-+			msta_link->native_remove_vif = NULL;
- 			msta_link->sta_rec_active = false;
- 			msta_link->sta_rec_reserved = false;
- 			msta_link->bf_active = false;
+@@ -2711,7 +2832,8 @@ mt7996_mac_reset_sta_iter(void *data, struct ieee80211_sta *sta)
  			msta_link->epcs = false;
  			WRITE_ONCE(msta_link->twt.btwt_mask, 0);
  		}
@@ -855,7 +847,7 @@ RX state.
  	}
  	msta->epcs_resync = false;
  
-@@ -2818,10 +2942,11 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2818,10 +2940,11 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	struct ieee80211_hw *hw = mt76_hw(dev);
  	struct mt7996_twt_flow *flow, *tmp;
  	struct mt7996_phy *phy;
@@ -868,7 +860,7 @@ RX state.
  
  	set_bit(MT76_RESTART, &dev->mphy.state);
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
-@@ -2839,14 +2964,32 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2839,14 +2962,32 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	wiphy_unlock(hw->wiphy);
  
  	mutex_lock(&dev->mt76.mutex);
@@ -902,7 +894,7 @@ RX state.
  
  	if (dev->rdd2_phy)
  		cfg80211_background_cac_abort(dev->rdd2_phy->mt76->hw->wiphy);
-@@ -2889,21 +3032,10 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
+@@ -2889,21 +3030,10 @@ mt7996_mac_full_reset(struct mt7996_dev *dev)
  	dev->twt.btwt_mask = 0;
  	memset(dev->epcs_slot, 0, sizeof(dev->epcs_slot));
  
@@ -926,7 +918,7 @@ RX state.
  
  	mutex_unlock(&dev->mt76.mutex);
  
-@@ -2927,43 +3059,29 @@ mt7996_mac_reset_reconf_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
+@@ -2927,43 +3057,29 @@ mt7996_mac_reset_reconf_iter(void *data, u8 *mac, struct ieee80211_vif *vif)
  }
  
  static void
@@ -985,7 +977,7 @@ RX state.
  	mutex_unlock(&dev->mt76.mutex);
  	wiphy_unlock(mt76_hw(dev)->wiphy);
  
-@@ -2979,6 +3097,7 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
+@@ -2979,6 +3095,7 @@ void mt7996_mac_full_reset_queue(struct mt7996_dev *dev)
  
  	set_bit(MT76_MCU_RESET, &dev->mphy.state);
  	dev->recovery.restart = true;
@@ -993,7 +985,7 @@ RX state.
  	wake_up(&dev->mt76.mcu.wait);
  	queue_work(dev->mt76.wq, &dev->reset_work);
  	wake_up(&dev->reset_wait);
-@@ -2990,33 +3109,47 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -2990,33 +3107,47 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	struct ieee80211_hw *hw;
  	struct mt7996_dev *dev;
  	struct mt7996_phy *phy;
@@ -1056,7 +1048,7 @@ RX state.
  		return;
  	}
  
-@@ -3027,7 +3160,6 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3027,7 +3158,6 @@ void mt7996_mac_reset_work(struct work_struct *work)
  		 wiphy_name(hw->wiphy));
  
  	mt7996_wed_stop(dev);
@@ -1064,7 +1056,7 @@ RX state.
  	ieee80211_stop_queues(mt76_hw(dev));
  
  	set_bit(MT76_RESET, &dev->mphy.state);
-@@ -3047,27 +3179,30 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3047,27 +3177,30 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	mutex_lock(&dev->mt76.mutex);
  
  	mt76_worker_disable(&dev->mt76.tx_worker);
@@ -1108,7 +1100,7 @@ RX state.
  
  	mt7996_tx_token_put(dev);
  	idr_init(&dev->mt76.token);
-@@ -3105,13 +3240,25 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3105,13 +3238,25 @@ void mt7996_mac_reset_work(struct work_struct *work)
  				     MT_INT_TX_RX_DONE_EXT);
  	}
  
@@ -1136,7 +1128,7 @@ RX state.
  
  	mt76_put_kept_links(&dev->mt76);
  
-@@ -3131,6 +3278,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3131,6 +3276,9 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	mutex_unlock(&dev->mt76.mutex);
  	wiphy_unlock(hw->wiphy);
  
@@ -1146,7 +1138,7 @@ RX state.
  	mt7996_for_each_phy(dev, phy)
  		ieee80211_queue_delayed_work(hw, &phy->mt76->mac_work,
  					     MT7996_WATCHDOG_TIME);
-@@ -3139,7 +3289,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
+@@ -3139,7 +3287,7 @@ void mt7996_mac_reset_work(struct work_struct *work)
  	return;
  
  abort:
@@ -1155,7 +1147,7 @@ RX state.
  }
  
  /* firmware coredump */
-@@ -3211,7 +3361,7 @@ skip_coredump:
+@@ -3211,7 +3359,7 @@ skip_coredump:
  	queue_work(dev->mt76.wq, &dev->reset_work);
  }
  
@@ -1164,7 +1156,7 @@ RX state.
  {
  	spin_lock_bh(&dev->mt76.lock);
  
-@@ -3221,8 +3371,13 @@ void mt7996_reset(struct mt7996_dev *dev)
+@@ -3221,8 +3369,13 @@ void mt7996_reset(struct mt7996_dev *dev)
  	if (dev->recovery.hw_full_reset)
  		goto out;
  
@@ -1179,7 +1171,7 @@ RX state.
  		dev->recovery.restart = true;
  		dev_info(dev->mt76.dev,
  			 "%s indicated firmware crash, attempting recovery\n",
-@@ -3236,7 +3391,8 @@ void mt7996_reset(struct mt7996_dev *dev)
+@@ -3236,7 +3389,8 @@ void mt7996_reset(struct mt7996_dev *dev)
  		goto out;
  	}
  
@@ -1189,7 +1181,7 @@ RX state.
  		set_bit(MT76_MCU_RESET, &dev->mphy.state);
  		wake_up(&dev->mt76.mcu.wait);
  	}
-@@ -3473,31 +3629,79 @@ static void mt7996_mac_airtime_request(struct mt7996_phy *phy)
+@@ -3473,31 +3627,79 @@ static void mt7996_mac_airtime_request(struct mt7996_phy *phy)
  static void
  mt7996_mac_token_check(struct mt7996_dev *dev)
  {
@@ -1286,7 +1278,7 @@ RX state.
  }
  
  void mt7996_mac_work(struct work_struct *work)
-@@ -3526,6 +3730,7 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3526,6 +3728,7 @@ void mt7996_mac_work(struct work_struct *work)
  			if (mtk_wed_device_active(&phy->dev->mt76.mmio.wed))
  				mt7996_mcu_get_all_sta_info(phy,
  							    UNI_ALL_STA_TXRX_MSDU_COUNT);
@@ -1294,7 +1286,7 @@ RX state.
  		}
  	}
  
-@@ -3533,7 +3738,6 @@ void mt7996_mac_work(struct work_struct *work)
+@@ -3533,7 +3736,6 @@ void mt7996_mac_work(struct work_struct *work)
  
  	mt76_beacon_mon_check(mphy);
  	mt76_tx_status_check(mphy->dev, false);
@@ -1302,7 +1294,7 @@ RX state.
  
  	ieee80211_queue_delayed_work(mphy->hw, &mphy->mac_work,
  				     MT7996_WATCHDOG_TIME);
-@@ -3837,6 +4041,7 @@ void mt7996_mac_add_twt_setup(struct ieee80211_hw *hw,
+@@ -3837,6 +4039,7 @@ void mt7996_mac_add_twt_setup(struct ieee80211_hw *hw,
  	if (mt7996_mac_twt_param_equal(msta_link, twt_agrt))
  		goto unlock;
  
@@ -1310,7 +1302,7 @@ RX state.
  	ret = mt7996_mac_twt_table_id(dev, link, msta_link);
  	if (ret < 0)
  		goto unlock;
-@@ -4107,6 +4312,7 @@ int mt7996_mac_btwt_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -4107,6 +4310,7 @@ int mt7996_mac_btwt_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  		goto out;
  	}
  
