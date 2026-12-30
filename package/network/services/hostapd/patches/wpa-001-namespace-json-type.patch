@@ -1,0 +1,24 @@
+diff --git a/src/utils/json.h b/src/utils/json.h
+--- a/src/utils/json.h
++++ b/src/utils/json.h
+@@ -10,7 +10,7 @@
+ #define JSON_H
+ 
+ struct json_token {
+-	enum json_type {
++	enum wpa_json_type {
+ 		JSON_VALUE,
+ 		JSON_OBJECT,
+ 		JSON_ARRAY,
+diff --git a/src/utils/json.c b/src/utils/json.c
+--- a/src/utils/json.c
++++ b/src/utils/json.c
+@@ -634,7 +634,7 @@
+ }
+ 
+ 
+-static const char * json_type_str(enum json_type type)
++static const char * json_type_str(enum wpa_json_type type)
+ {
+ 	switch (type) {
+ 	case JSON_VALUE:
