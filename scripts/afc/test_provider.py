@@ -238,6 +238,33 @@ class TestInquiry(unittest.TestCase):
             self.assertIsNone(self.controller.update())
             self.assertIsNone(self.controller.next_wake_ns)
 
+    def test_cached_advisory_tracks_growing_clock_uncertainty(self):
+        # A 1s synthetic reply, then still-qualified clock uncertainty grows.
+        # Neither the receiver nor location changes.
+        def short_reply(raw, device):
+            doc = answer(json.loads(raw))
+            row = doc["availableSpectrumInquiryResponses"][0]
+            row["availabilityExpireTime"] = "2000-01-01T12:00:01Z"
+            return json.dumps(doc).encode()
+        self.obs.policy = replace(self.obs.policy, max_clock_bound_ns=250_000_000)
+        with patch.object(Provider, "post", side_effect=short_reply) as post:
+            start = self.now.mono_ns
+            first = self.controller.update()
+            self.assertEqual(first.expires_boottime_ns, start + NS)
+            self.advance(600_000_000)
+            self.now = replace(self.now, bound_ns=250_000_000)
+            shortened = self.controller.update()
+            self.assertIsNotNone(shortened)
+            self.assertEqual(shortened.generation, first.generation)
+            self.assertEqual(shortened.expires_boottime_ns, start + 750_000_000)
+            self.assertEqual(self.controller.next_wake_ns, start + 720_000_000)
+            self.assertEqual(post.call_count, 1)
+            self.assertFalse(shortened.may_transmit)
+            self.advance(190_000_000)
+            self.assertIsNone(self.controller.update())
+            self.assertIsNone(self.controller.next_wake_ns)
+            self.assertEqual(post.call_count, 2)
+
     def test_lost_during_request(self):
         def changed(raw, device):
             event()

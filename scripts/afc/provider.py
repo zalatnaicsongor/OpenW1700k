@@ -211,7 +211,7 @@ class Controller:
         self.revoke()
 
     def revoke(self):
-        self._site = self._reply = self.next_wake_ns = None
+        self._site = self._reply = self.next_wake_ns = self._expiry_utc = None
         self.generation += 1
 
     def _current(self):
@@ -229,7 +229,16 @@ class Controller:
             start, site = self._current()
             if (self._reply and same_installation(self._site, site)
                     and start.mono_ns < self.next_wake_ns):
-                return self._reply
+                # A fresh clock bound can move the conservative UTC cutoff
+                # earlier even when the location and grant are unchanged.
+                remaining = self._expiry_utc - start.utc_ns - start.bound_ns
+                if remaining > 0:
+                    deadline = min(self._reply.expires_boottime_ns, start.mono_ns + remaining)
+                    if deadline < self._reply.expires_boottime_ns:
+                        self._reply = replace(self._reply, expires_boottime_ns=deadline)
+                        self.next_wake_ns = min(self.next_wake_ns,
+                                                start.mono_ns + (deadline - start.mono_ns) * 4 // 5)
+                    return self._reply
             self.revoke()
             generation = self.generation
             nonce = secrets.token_hex(16)
@@ -243,6 +252,7 @@ class Controller:
             require(0 < remaining <= 86400 * NS)
             deadline = end.mono_ns + remaining
             self._site = current
+            self._expiry_utc = expiry - rtt
             self._reply = Advisory(site.radio, self.session, generation, (segment,), eirp, deadline)
             age_limit = self.observer.policy.max_age_ns
             self.next_wake_ns = min(end.mono_ns + remaining * 4 // 5,
