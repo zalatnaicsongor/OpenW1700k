@@ -1,0 +1,687 @@
+diff --git a/src/ap/afc.c b/src/ap/afc.c
+--- a/src/ap/afc.c
++++ b/src/ap/afc.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "utils/includes.h"
++#include <limits.h>
+ #include <sys/un.h>
+ #include <time.h>
+ 
+@@ -20,9 +21,9 @@
+ #include "hw_features.h"
+ 
+ #define HOSTAPD_AFC_RETRY_TIMEOUT	180
+-#define HOSTAPD_AFC_TIMEOUT		86400 /* 24h */
+ #define HOSTAPD_AFC_BUFSIZE		8192
+ 
++static void hostapd_afc_delete_data_from_server(struct hostapd_iface *iface);
+ static void hostapd_afc_timeout_handler(void *eloop_ctx, void *timeout_ctx);
+ 
+ 
+@@ -225,7 +226,7 @@
+ 	     chan += oper_class->inc) {
+ 		char ch_str[32];
+ 
+-		if (chan + chan_offset > oper_class->max_chan)
++		if (chan + 2 * chan_offset > oper_class->max_chan)
+ 			break;
+ 
+ 		os_snprintf(ch_str, sizeof(ch_str), "%s%d",
+@@ -416,26 +417,30 @@
+ 
+ 		freq_range_obj = json_get_member(freq_obj, "frequencyRange");
+ 		if (!freq_range_obj || freq_range_obj->type != JSON_OBJECT)
+-			continue;
++			goto invalid;
+ 
+ 		token = json_get_member(freq_range_obj, "lowFrequency");
+ 		if (!token || token->type != JSON_NUMBER)
+-			continue;
++			goto invalid;
+ 		low_freq = token->number;
+ 
+ 		token = json_get_member(freq_range_obj, "highFrequency");
+ 		if (!token || token->type != JSON_NUMBER)
+-			continue;
++			goto invalid;
+ 		high_freq = token->number;
++		if (low_freq <= 0 || high_freq <= low_freq)
++			goto invalid;
+ 
+ 		token = json_get_member(freq_obj, "maxPsd");
+ 		if (!token)
+ 			token = json_get_member(freq_obj, "maxPSD");
+ 		if (!token || (token->type != JSON_DOUBLE &&
+ 			       token->type != JSON_NUMBER))
+-			continue;
++			goto invalid;
+ 		max_psd = token->type == JSON_DOUBLE ?
+ 			token->dnumber : (double) token->number;
++		if (!(max_psd >= INT_MIN / 2 && max_psd <= INT_MAX / 2))
++			goto invalid;
+ 
+ 		tmp = os_realloc_array(f, count + 1, sizeof(*f));
+ 		if (!tmp) {
+@@ -453,6 +458,10 @@
+ 	iface->afc.num_freq_range = count;
+ 
+ 	return 0;
++
++invalid:
++	os_free(f);
++	return -EINVAL;
+ }
+ 
+ 
+@@ -524,6 +533,7 @@
+ hostad_afc_parse_available_chan_info(struct hostapd_iface *iface,
+ 				     struct json_token *chan_info)
+ {
++	static const int bw_class[] = { 131, 132, 133, 134, 137 };
+ 	struct afc_chan_info_elem *c = NULL;
+ 	struct json_token *chan_obj;
+ 	int count = 0;
+@@ -531,77 +541,166 @@
+ 	for (chan_obj = chan_info->child; chan_obj;
+ 	     chan_obj = chan_obj->sibling) {
+ 		struct json_token *chan_cfi, *max_eirp;
+-		struct json_token *token, *chan_arr, *power_arr;
++		struct json_token *token, *chan_arr, *power_arr, *prev;
+ 		int op_class;
+ 
+ 		token = json_get_member(chan_obj, "globalOperatingClass");
+ 		if (!token || token->type != JSON_NUMBER)
+-			continue;
++			goto invalid;
+ 		op_class = token->number;
++		if (op_class != 136 &&
++		    (op_class < 131 || op_class > 137 || op_class == 135))
++			goto invalid;
++		for (prev = chan_info->child; prev != chan_obj;
++		     prev = prev->sibling) {
++			token = json_get_member(prev, "globalOperatingClass");
++			if (token->number == op_class)
++				goto invalid;
++		}
+ 
+ 		chan_cfi = json_get_member(chan_obj, "channelCfi");
+ 		if (!chan_cfi || chan_cfi->type != JSON_ARRAY)
+-			continue;
++			goto invalid;
+ 
+ 		max_eirp = json_get_member(chan_obj, "maxEirp");
+ 		if (!max_eirp || max_eirp->type != JSON_ARRAY)
+-			continue;
++			goto invalid;
+ 
+ 		chan_arr = chan_cfi->child;
+ 		power_arr = max_eirp->child;
+ 		while (chan_arr && power_arr) {
+-			int channel, ret;
++			int channel, ret, bw;
+ 			double power;
+ 
+ 			if (chan_arr->type != JSON_NUMBER ||
+ 			    (power_arr->type != JSON_DOUBLE &&
+-			     power_arr->type != JSON_NUMBER)) {
+-				wpa_printf(MSG_DEBUG,
+-					   "AFC: Failed to parse array at opclass %d",
+-					   op_class);
+-				break;
++			     power_arr->type != JSON_NUMBER))
++				goto invalid;
++			channel = chan_arr->number;
++			if (channel < 1 || channel > 233)
++				goto invalid;
++			bw = center_idx_to_bw_6ghz(channel);
++			if (op_class == 136 ? channel != 2 :
++			    (channel == 2 || bw < 0 || bw_class[bw] != op_class))
++				goto invalid;
++			/* An 80 MHz center must leave room for its edge channel. */
++			if (op_class == 133 && channel + 6 > 233)
++				goto invalid;
++			for (token = chan_cfi->child; token != chan_arr;
++			     token = token->sibling) {
++				if (token->number == channel)
++					goto invalid;
+ 			}
+-
+-			channel = chan_arr->number;
+ 			power = power_arr->type == JSON_DOUBLE ?
+ 				power_arr->dnumber : (double) power_arr->number;
+-
++			if (!(power >= INT_MIN / 2 && power <= INT_MAX / 2))
++				goto invalid;
+ 			ret = hostad_afc_update_chan_info(&c, &count, op_class,
+ 							  channel, power);
+-			if (ret) {
+-				iface->afc.chan_info_list = NULL;
+-				iface->afc.num_chan_info = 0;
++			if (ret)
+ 				return ret;
+-			}
+ 			chan_arr = chan_arr->sibling;
+ 			power_arr = power_arr->sibling;
+ 		}
++		if (chan_arr || power_arr)
++			goto invalid;
+ 	}
+ 	os_free(iface->afc.chan_info_list);
+ 	iface->afc.chan_info_list = c;
+ 	iface->afc.num_chan_info = count;
+ 
+ 	return 0;
+-}
+-
+-
+-static int hostad_afc_get_timeout(struct json_token *obj)
++
++invalid:
++	os_free(c);
++	return -EINVAL;
++}
++
++
++static bool hostapd_afc_unique_members(const struct json_token *token)
++{
++	const struct json_token *child, *other;
++
++	for (child = token->child; child; child = child->sibling) {
++		if (token->type == JSON_OBJECT) {
++			if (!child->name)
++				return false;
++			for (other = token->child; other != child;
++			     other = other->sibling) {
++				if (os_strcmp(other->name, child->name) == 0)
++					return false;
++			}
++		}
++		if (!hostapd_afc_unique_members(child))
++			return false;
++	}
++	return true;
++}
++
++
++static int hostapd_afc_parse_expiry(const char *text, os_time_t *expiry)
+ {
+ 	int year, month, day, hour, min, sec;
+-	os_time_t t;
++	char canonical[21];
++	struct os_tm tm;
++
++	if (os_strlen(text) != 20 ||
++	    sscanf(text, "%4d-%2d-%2dT%2d:%2d:%2dZ",
++		   &year, &month, &day, &hour, &min, &sec) != 6 ||
++	    os_mktime(year, month, day, hour, min, sec, expiry) < 0 ||
++	    os_gmtime(*expiry, &tm) < 0 ||
++	    os_snprintf(canonical, sizeof(canonical),
++			"%04d-%02d-%02dT%02d:%02d:%02dZ",
++			tm.year, tm.month, tm.day, tm.hour, tm.min, tm.sec) != 20 ||
++	    os_strcmp(canonical, text) != 0)
++		return -EINVAL;
++	return 0;
++}
++
++
++static int hostapd_afc_renewal_timeout(os_time_t expiry)
++{
+ 	struct os_time now;
+-
+-	if (sscanf(obj->string, "%d-%d-%dT%d:%d:%dZ",
+-		   &year, &month, &day, &hour, &min, &sec) != 6)
+-		return HOSTAPD_AFC_TIMEOUT;
+-
+-	if (os_mktime(year, month, day, hour, min, sec, &t) < 0)
+-		return HOSTAPD_AFC_TIMEOUT;
+-
+-	os_get_time(&now);
+-
+-	return t < now.sec ?
+-		HOSTAPD_AFC_RETRY_TIMEOUT : (t - now.sec) * 80 / 100;
++	os_time_t remaining;
++
++	if (os_get_time(&now) < 0 || now.sec < 0 || expiry <= now.sec)
++		return -EINVAL;
++
++	remaining = MIN(expiry - now.sec, INT_MAX);
++	return MAX(1, remaining / 5 * 4 + remaining % 5 * 4 / 5);
++}
++
++
++static bool hostapd_afc_covers_channel(struct hostapd_iface *iface,
++				       const struct hostapd_channel_data *chan)
++{
++	unsigned int i;
++
++	for (i = 0; i < iface->afc.num_freq_range; i++) {
++		if (chan->freq >= iface->afc.freq_range[i].low_freq &&
++		    chan->freq <= iface->afc.freq_range[i].high_freq)
++			return true;
++	}
++	for (i = 0; i < iface->afc.num_chan_info; i++) {
++		if (chan->chan == iface->afc.chan_info_list[i].chan)
++			return true;
++	}
++	return false;
++}
++
++
++static struct hostapd_hw_modes *
++hostapd_afc_get_6ghz_mode(struct hostapd_iface *iface)
++{
++	int i;
++
++	for (i = 0; i < iface->num_hw_features; i++) {
++		struct hostapd_hw_modes *mode = &iface->hw_features[i];
++
++		if (mode->mode == HOSTAPD_MODE_IEEE80211A && mode->is_6ghz)
++			return mode;
++	}
++	return NULL;
+ }
+ 
+ 
+@@ -609,144 +708,123 @@
+ hostapd_afc_parse_reply(struct hostapd_iface *iface, char *reply, size_t len)
+ {
+ 	struct hostapd_config *iconf = iface->conf;
+-	int request_timeout = -1, ret = -EINVAL;
+-	struct json_token *root = NULL, *reply_obj, *token;
+-
++	struct json_token *root = NULL, *entries, *entry, *token;
++	struct hostapd_hw_modes *mode;
++	os_time_t expiry;
++	unsigned int j;
++	int i, timeout;
++	char request_id[16];
++
++	hostapd_afc_delete_data_from_server(iface);
++	iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+ 	wpa_hexdump_ascii(MSG_MSGDUMP, "AFC: Received reply", reply, len);
+ 
++	if (memchr(reply, '\0', len))
++		goto fail;
++	root = json_parse(reply, len);
++	if (!root || root->type != JSON_OBJECT ||
++	    !hostapd_afc_unique_members(root))
++		goto fail;
++
++	token = json_get_member(root, "version");
++	if (!token || token->type != JSON_STRING ||
++	    !iconf->afc.request.version ||
++	    os_strcmp(iconf->afc.request.version, token->string) != 0)
++		goto fail;
++
++	entries = json_get_member(root, "availableSpectrumInquiryResponses");
++	if (!entries || entries->type != JSON_ARRAY || !entries->child ||
++	    entries->child->sibling)
++		goto fail;
++	entry = entries->child;
++
++	os_snprintf(request_id, sizeof(request_id), "%u", iface->afc.request_id);
++	token = json_get_member(entry, "requestId");
++	if (!token || token->type != JSON_STRING ||
++	    os_strcmp(request_id, token->string) != 0)
++		goto fail;
++
++	token = json_get_member(entry, "rulesetId");
++	if (!token || token->type != JSON_STRING)
++		goto fail;
++	for (j = 0; j < iconf->afc.n_cert_ids; j++) {
++		if (os_strcmp(iconf->afc.cert_ids[j].ruleset, token->string) == 0)
++			break;
++	}
++	if (j == iconf->afc.n_cert_ids)
++		goto fail;
++
++	token = json_get_member(json_get_member(entry, "response"),
++				"responseCode");
++	if (!token || token->type != JSON_NUMBER || token->number != 0)
++		goto fail;
++
++	token = json_get_member(entry, "availabilityExpireTime");
++	if (!token || token->type != JSON_STRING ||
++	    hostapd_afc_parse_expiry(token->string, &expiry) < 0 ||
++	    hostapd_afc_renewal_timeout(expiry) < 0)
++		goto fail;
++
++	token = json_get_member(entry, "availableFrequencyInfo");
++	if (token && token->type != JSON_NULL &&
++	    (token->type != JSON_ARRAY ||
++	     hostad_afc_parse_available_freq_info(iface, token)))
++		goto fail;
++
++	token = json_get_member(entry, "availableChannelInfo");
++	if (token && token->type != JSON_NULL &&
++	    (token->type != JSON_ARRAY ||
++	     hostad_afc_parse_available_chan_info(iface, token)))
++		goto fail;
++
++	mode = hostapd_afc_get_6ghz_mode(iface);
++	if (!mode)
++		goto fail;
++	for (i = 0; i < mode->num_channels; i++) {
++		const struct hostapd_channel_data *chan = &mode->channels[i];
++
++		if (is_6ghz_freq(chan->freq) &&
++		    hostapd_afc_covers_channel(iface, chan))
++			break;
++	}
++	if (i == mode->num_channels)
++		goto fail;
++
++	timeout = hostapd_afc_renewal_timeout(expiry);
++	if (timeout < 0)
++		goto fail;
+ 	iface->afc_response = os_malloc(len + 1);
+-	if (!iface->afc_response) {
+-		wpa_printf(MSG_ERROR,
+-			   "AFC: Failed to alloc memory for storing reply");
+-		return -ENOMEM;
+-	}
++	if (!iface->afc_response)
++		goto fail;
+ 	os_memcpy(iface->afc_response, reply, len);
+ 	iface->afc_response[len] = '\0';
+-
+-	root = json_parse(reply, len);
+-	if (!root) {
+-		wpa_printf(MSG_ERROR, "AFC: Failed to parse reply payload");
+-		goto fail;
+-	}
+-
+-	token = json_get_member(root, "version");
+-	if (!token || token->type != JSON_STRING) {
+-		wpa_printf(MSG_ERROR, "AFC: Missing version in reply");
+-		goto fail;
+-	}
+-	if (iconf->afc.request.version &&
+-	    os_strcmp(iconf->afc.request.version, token->string) != 0) {
+-		wpa_printf(MSG_ERROR, "AFC: Mismatch in reply version");
+-		goto fail;
+-	}
+-
+-	reply_obj = json_get_member(root, "availableSpectrumInquiryResponses");
+-	if (!reply_obj || reply_obj->type != JSON_ARRAY) {
+-		wpa_printf(MSG_ERROR,
+-			   "AFC: Missing availableSpectrumInquiry in reply");
+-		goto fail;
+-	}
+-
+-	for (token = reply_obj->child; token; token = token->sibling) {
+-		struct json_token *reply_elem, *response;
+-		int status = -EINVAL, timeout;
+-		unsigned int j;
+-		char request_id_str[16];
+-
+-		reply_elem = json_get_member(token, "requestId");
+-		if (!reply_elem || reply_elem->type != JSON_STRING) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Missing requestId in reply element");
+-			continue;
+-		}
+-
+-		snprintf(request_id_str, sizeof(request_id_str), "%u",
+-			 iface->afc.request_id);
+-		if (os_strcmp(request_id_str, reply_elem->string) != 0) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: RequestId mismatch in reply element");
+-			continue;
+-		}
+-
+-		reply_elem = json_get_member(token, "rulesetId");
+-		if (!reply_elem || reply_elem->type != JSON_STRING) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Missing rulesetId in reply element");
+-			continue;
+-		}
+-
+-		for (j = 0; j < iconf->afc.n_cert_ids; j++) {
+-			if (os_strcmp(iconf->afc.cert_ids[j].ruleset,
+-				      reply_elem->string) == 0)
+-				break;
+-		}
+-
+-		if (j == iconf->afc.n_cert_ids) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: RulesetId mismatch in reply element");
+-			continue;
+-		}
+-
+-		response = json_get_member(token, "response");
+-		if (!response || response->type != JSON_OBJECT) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Missing response field in reply element");
+-			continue;
+-		}
+-
+-		reply_elem = json_get_member(response, "shortDescription");
+-		if (reply_elem && reply_elem->type == JSON_STRING)
+-			wpa_printf(MSG_DEBUG, "AFC: Reply element: %s",
+-				   reply_elem->string);
+-
+-		reply_elem = json_get_member(response, "responseCode");
+-		if (reply_elem && reply_elem->type == JSON_NUMBER)
+-			status = reply_elem->number;
+-
+-		if (status < 0) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Reply invalid responseCode: %d",
+-				   status);
+-			continue;
+-		}
+-		reply_elem = json_get_member(token, "availableFrequencyInfo");
+-		if (reply_elem && reply_elem->type == JSON_ARRAY &&
+-		    hostad_afc_parse_available_freq_info(iface, reply_elem)) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Failed to parse availableFrequencyInfo");
+-			continue;
+-		}
+-
+-		reply_elem = json_get_member(token, "availableChannelInfo");
+-		if (reply_elem && reply_elem->type == JSON_ARRAY &&
+-		    hostad_afc_parse_available_chan_info(iface, reply_elem)) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Failed to parse availableChannelInfo");
+-			continue;
+-		}
+-
+-		reply_elem = json_get_member(token, "availabilityExpireTime");
+-		if (!reply_elem || reply_elem->type != JSON_STRING) {
+-			wpa_printf(MSG_DEBUG,
+-				   "AFC: Missing expire time, use default timeout");
+-			continue;
+-		}
+-
+-		timeout = hostad_afc_get_timeout(reply_elem);
+-		if (request_timeout < 0 || timeout < request_timeout)
+-			request_timeout = timeout;
+-
+-		ret = status;
+-	}
+-
++	iface->afc.expiry = expiry;
++	iface->afc.timeout = timeout;
+ 	iface->afc.data_valid = true;
+-	iface->afc.timeout = request_timeout;
+-	if (iface->afc.timeout < 0)
+-		iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
++	json_free(root);
++	return 0;
+ 
+ fail:
++	hostapd_afc_delete_data_from_server(iface);
+ 	json_free(root);
+-	return ret;
++	return -EINVAL;
++}
++
++
++static bool hostapd_afc_use_cached_data(struct hostapd_iface *iface)
++{
++	int timeout;
++
++	if (!iface->afc.data_valid)
++		return false;
++
++	timeout = hostapd_afc_renewal_timeout(iface->afc.expiry);
++	if (timeout < 0) {
++		hostapd_afc_delete_data_from_server(iface);
++		return false;
++	}
++	iface->afc.timeout = timeout;
++	return true;
+ }
+ 
+ 
+@@ -767,10 +845,8 @@
+ 	int sockfd, ret;
+ 	fd_set read_set;
+ 
+-	if (iface->afc.data_valid) {
+-		/* AFC data already downloaded from the server */
++	if (hostapd_afc_use_cached_data(iface))
+ 		return 0;
+-	}
+ 
+ 	iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+ 	if (!iconf->afc.socket) {
+@@ -833,6 +909,8 @@
+ 	ret = recv(sockfd, buf, HOSTAPD_AFC_BUFSIZE - 1, 0);
+ 	if (!ret)
+ 		ret = -EIO;
++	else if (ret == HOSTAPD_AFC_BUFSIZE - 1)
++		ret = -EINVAL;
+ 	if (ret < 0)
+ 		goto close_sock;
+ 
+@@ -917,11 +995,11 @@
+ 		return 1;
+ 
+ 	if (iface->state == HAPD_IFACE_ACS)
+-		return 1;
++		return hostapd_afc_use_cached_data(iface) ? 1 : -EINVAL;
+ 
+ 	iface->afc.request_id = os_random();
+ 	ret = hostapd_afc_send_receive(iface);
+-	if (ret < 0) {
++	if (ret) {
+ 		/*
+ 		 * If the connection to the AFCD failed, reschedule for a
+ 		 * future attempt.
+@@ -933,8 +1011,11 @@
+ 	}
+ 
+ 	hostap_afc_disable_channels(iface);
+-	if (!hostapd_afc_has_usable_chans(iface))
++	if (!hostapd_afc_has_usable_chans(iface)) {
++		hostapd_afc_delete_data_from_server(iface);
++		iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+ 		goto resched;
++	}
+ 
+ 	ret = hostapd_is_usable_chans(iface);
+ 	if (ret != 1) {
+@@ -974,6 +1055,7 @@
+ 	iface->afc.chan_info_list = NULL;
+ 	iface->afc.freq_range = NULL;
+ 
++	iface->afc.expiry = 0;
+ 	iface->afc.data_valid = false;
+ }
+ 
+@@ -989,8 +1071,10 @@
+ 		goto restart_interface;
+ 	}
+ 
+-	if (hostapd_afc_send_receive(iface) < 0 ||
++	if (hostapd_afc_send_receive(iface) ||
+ 	    hostapd_afc_reset_channels(iface)) {
++		hostapd_afc_delete_data_from_server(iface);
++		iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+ 		restart_iface = false;
+ 		goto restart_interface;
+ 	}
+@@ -1007,7 +1091,8 @@
+ 		iface->freq = 0;
+ 		hostapd_set_and_check_bw320_offset(iface->conf, 0);
+ 	} else {
+-		wpa_msg(iface->bss[0]->msg_ctx, MSG_INFO, AFC_EVENT_COMPLETE);
++		hostapd_afc_delete_data_from_server(iface);
++		iface->afc.timeout = HOSTAPD_AFC_RETRY_TIMEOUT;
+ 	}
+ 
+ restart_interface:
+@@ -1035,43 +1120,18 @@
+ 
+ void hostap_afc_disable_channels(struct hostapd_iface *iface)
+ {
+-	struct hostapd_hw_modes *mode = NULL;
++	struct hostapd_hw_modes *mode = hostapd_afc_get_6ghz_mode(iface);
+ 	int i;
+ 
+-	for (i = 0; i < iface->num_hw_features; i++) {
+-		mode = &iface->hw_features[i];
+-		if (mode->mode == HOSTAPD_MODE_IEEE80211A &&
+-		    mode->is_6ghz)
+-			break;
+-	}
+-
+-	if (i == iface->num_hw_features ||
+-	    !he_reg_is_sp(iface->conf->he_6ghz_reg_pwr_type) ||
++	if (!mode || !he_reg_is_sp(iface->conf->he_6ghz_reg_pwr_type) ||
+ 	    !iface->afc.data_valid)
+ 		return;
+ 
+ 	for (i = 0; i < mode->num_channels; i++) {
+ 		struct hostapd_channel_data *chan = &mode->channels[i];
+-		unsigned int j;
+-
+-		if (!is_6ghz_freq(chan->freq))
+-			continue;
+-
+-		for (j = 0; j < iface->afc.num_freq_range; j++) {
+-			if (chan->freq >= iface->afc.freq_range[j].low_freq &&
+-			    chan->freq <= iface->afc.freq_range[j].high_freq)
+-				break;
+-		}
+-
+-		if (j != iface->afc.num_freq_range)
+-			continue;
+-
+-		for (j = 0; j < iface->afc.num_chan_info; j++) {
+-			if (chan->chan == iface->afc.chan_info_list[j].chan)
+-				break;
+-		}
+-
+-		if (j != iface->afc.num_chan_info)
++
++		if (!is_6ghz_freq(chan->freq) ||
++		    hostapd_afc_covers_channel(iface, chan))
+ 			continue;
+ 
+ 		chan->flag |= HOSTAPD_CHAN_DISABLED;
+@@ -1088,7 +1148,8 @@
+ 	unsigned int i;
+ 
+ 	if (!he_reg_is_sp(iface->conf->he_6ghz_reg_pwr_type) ||
+-	    !iface->afc.data_valid)
++	    !iface->afc.data_valid ||
++	    hostapd_afc_renewal_timeout(iface->afc.expiry) < 0)
+ 		return -EINVAL;
+ 
+ 	if (psd) {
+diff --git a/src/ap/hostapd.h b/src/ap/hostapd.h
+--- a/src/ap/hostapd.h
++++ b/src/ap/hostapd.h
+@@ -956,6 +956,7 @@
+ 	char *afc_response;
+ 	struct {
+ 		unsigned int request_id;
++		os_time_t expiry;
+ 		int timeout;
+ 		unsigned int num_freq_range;
+ 		struct afc_freq_range_elem {
