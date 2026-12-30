@@ -5,7 +5,7 @@ import re
 import secrets
 import ssl
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal, ROUND_FLOOR, InvalidOperation
 from urllib.parse import urlsplit
 
@@ -189,6 +189,16 @@ class Advisory:
     may_transmit: bool = field(default=False, init=False)
 
 
+def same_installation(a, b):
+    # GPSD reports consecutive timestamps even for a fixed antenna. Reuse an
+    # inquiry only while the independently qualified location and all other
+    # installation inputs are unchanged. Never reuse across a receiver epoch.
+    return (a is not None and b is not None
+            and a.fix.generation == b.fix.generation
+            and gps.point_tuple(a.fix) == gps.point_tuple(b.fix)
+            and replace(a, fix=b.fix) == b)
+
+
 class Controller:
     """Call on observer events and at next_wake_ns. Only update() returns current data."""
     driver_status = "unsupported"
@@ -217,7 +227,7 @@ class Controller:
     def update(self):
         try:
             start, site = self._current()
-            if (self._reply and self._site == site and self._site.fix is site.fix
+            if (self._reply and same_installation(self._site, site)
                     and start.mono_ns < self.next_wake_ns):
                 return self._reply
             self.revoke()
@@ -226,18 +236,18 @@ class Controller:
             raw = site.provider.post(site.request(nonce), site.device)
             expiry, segment, eirp = response(raw, site, nonce)
             end, current = self._current()
-            require(current == site and current.fix is site.fix and generation == self.generation)
+            require(same_installation(site, current) and generation == self.generation)
             rtt = end.mono_ns - start.mono_ns
             require(0 <= rtt <= 5 * NS)
             remaining = expiry - end.utc_ns - end.bound_ns - rtt
             require(0 < remaining <= 86400 * NS)
             deadline = end.mono_ns + remaining
-            self._site = site
+            self._site = current
             self._reply = Advisory(site.radio, self.session, generation, (segment,), eirp, deadline)
             age_limit = self.observer.policy.max_age_ns
             self.next_wake_ns = min(end.mono_ns + remaining * 4 // 5,
-                                    site.fix.received_ns + age_limit,
-                                    end.mono_ns + site.fix.epoch_ns + age_limit - end.utc_ns - end.bound_ns)
+                                    current.fix.received_ns + age_limit,
+                                    end.mono_ns + current.fix.epoch_ns + age_limit - end.utc_ns - end.bound_ns)
             return self._reply
         except (ValueError, KeyError, TypeError, IndexError, OverflowError, InvalidOperation,
                 RecursionError, OSError, http.client.HTTPException):

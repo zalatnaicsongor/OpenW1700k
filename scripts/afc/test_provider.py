@@ -1,10 +1,12 @@
 """SDI responses stay on the test host, including the mutual TLS exchange."""
+import datetime as dt
 import json
 import ssl
 import subprocess
 import tempfile
 import threading
 import unittest
+from contextlib import contextmanager
 from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
@@ -37,6 +39,44 @@ def answer(request):
             {"frequencyRange": {"lowFrequency": 5970, "highFrequency": 5985}, "maxPsd": -2.009}
         ]
     }]}
+
+
+@contextmanager
+def loopback_server():
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            pass
+
+        def do_POST(self):
+            req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            data = self.server.reply(req)
+            self.send_response(self.server.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    with tempfile.TemporaryDirectory() as work, HTTPServer(("127.0.0.1", 0), Handler) as server:
+        cert, key = [str(Path(work) / x) for x in ("cert.pem", "key.pem")]
+        subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
+                        "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
+                        "-keyout", key, "-out", cert], check=True, stderr=subprocess.PIPE)
+        tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        tls.load_cert_chain(cert, key)
+        tls.load_verify_locations(cert)
+        tls.verify_mode = ssl.CERT_REQUIRED
+        server.socket = tls.wrap_socket(server.socket, server_side=True)
+        server.code = 200
+        server.reply = lambda req: json.dumps(answer(req)).encode()
+        provider = Provider(f"https://127.0.0.1:{server.server_port}/inquiry", "1.1", "fixture",
+                            "non-operational-test", "test", cert, cert, key)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            yield server, provider
+        finally:
+            server.shutdown()
+            thread.join()
 
 
 class TestInquiry(unittest.TestCase):
@@ -88,6 +128,22 @@ class TestInquiry(unittest.TestCase):
         with patch.object(Provider, "post", side_effect=TimeoutError):
             self.assertIsNone(c.update())
             self.assertIsNone(c.next_wake_ns)
+
+    def test_stable_new_epoch_does_not_repeat_inquiry(self):
+        def refresh():
+            self.advance(NS)
+            self.obs.ingest(example.f.fixture_tpv(example.f.NOW + dt.timedelta(seconds=1)), self.now)
+            self.site = replace(self.site, fix=self.obs.latest)
+        with patch.object(Provider, "post", self.send):
+            a = self.controller.update()
+            refresh()
+            self.assertIsNotNone(self.obs.latest)
+            self.assertIs(self.controller.update(), a)
+            self.assertEqual(len(self.requests), 1)
+            self.site = replace(self.site, radius95_m=20)
+            b = self.controller.update()
+            self.assertGreater(b.generation, a.generation)
+            self.assertEqual(len(self.requests), 2)
 
     def test_wrong_or_incomplete_reply(self):
         def bad(raw, device):
@@ -207,57 +263,26 @@ class TestInquiry(unittest.TestCase):
             post.assert_not_called()
 
     def test_mutual_tls(self):
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *args):
-                pass
-
-            def do_POST(self):
-                req = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
-                data = self.server.reply(req)
-                self.send_response(self.server.code)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(data)))
-                self.end_headers()
-                self.wfile.write(data)
-
-        with tempfile.TemporaryDirectory() as work, HTTPServer(("127.0.0.1", 0), Handler) as server:
-            cert, key = [str(Path(work) / x) for x in ("cert.pem", "key.pem")]
-            subprocess.run(["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
-                            "-subj", "/CN=localhost", "-addext", "subjectAltName=IP:127.0.0.1",
-                            "-keyout", key, "-out", cert], check=True, stderr=subprocess.PIPE)
-            tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
-            tls.load_cert_chain(cert, key)
-            tls.load_verify_locations(cert)
-            tls.verify_mode = ssl.CERT_REQUIRED
-            server.socket = tls.wrap_socket(server.socket, server_side=True)
+        with loopback_server() as (server, provider):
+            self.site = replace(self.site, provider=provider)
+            self.assertFalse(self.controller.update().may_transmit)
+            self.controller.revoke()
+            previous = []
+            def store(req):
+                previous.append(json.dumps(answer(req)).encode())
+                return previous[0]
+            server.reply = store
+            self.assertFalse(self.controller.update().may_transmit)
+            self.controller.revoke()
+            self.assertIsNone(self.controller.update())
+            def deny(req):
+                doc = answer(req)
+                doc["availableSpectrumInquiryResponses"][0]["response"]["responseCode"] = 101
+                return json.dumps(doc).encode()
+            server.reply = deny
+            self.assertIsNone(self.controller.update())
+            server.code = 403
+            self.assertIsNone(self.controller.update())
             server.code = 200
-            server.reply = lambda req: json.dumps(answer(req)).encode()
-            self.site = replace(self.site, provider=replace(self.site.provider, ca=cert, certificate=cert,
-                                key=key, endpoint=f"https://127.0.0.1:{server.server_port}/inquiry"))
-            thread = threading.Thread(target=server.serve_forever)
-            thread.start()
-            try:
-                self.assertFalse(self.controller.update().may_transmit)
-                self.controller.revoke()
-                previous = []
-                def store(req):
-                    previous.append(json.dumps(answer(req)).encode())
-                    return previous[0]
-                server.reply = store
-                self.assertFalse(self.controller.update().may_transmit)
-                self.controller.revoke()
-                self.assertIsNone(self.controller.update())
-                def deny(req):
-                    doc = answer(req)
-                    doc["availableSpectrumInquiryResponses"][0]["response"]["responseCode"] = 101
-                    return json.dumps(doc).encode()
-                server.reply = deny
-                self.assertIsNone(self.controller.update())
-                server.code = 403
-                self.assertIsNone(self.controller.update())
-                server.code = 200
-                server.reply = lambda req: b'{'
-                self.assertIsNone(self.controller.update())
-            finally:
-                server.shutdown()
-                thread.join()
+            server.reply = lambda req: b'{'
+            self.assertIsNone(self.controller.update())

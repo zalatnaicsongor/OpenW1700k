@@ -39,7 +39,7 @@ make -j1 V=s package/network/services/hostapd/compile
 make -j1 V=s package/feeds/packages/gpsd/compile
 ```
 
-This adds no service, provider URL, credentials, transmit setting or kernel change. Without the AFC option, hostapd's AFC client is not compiled. The common JSON parser does reject malformed input more strictly even when AFC is off. Normal low-power indoor operation is unchanged.
+This adds no service, provider URL, credentials or transmit setting. Without the AFC option, hostapd's AFC client is not compiled. The common JSON parser rejects malformed input more strictly even when AFC is off. On AN7581, MT7996 and cfg80211 also reject unsupported standard-power AP declarations; normal low-power indoor operation is unchanged. Build the matching mac80211 and mt76 packages together if selecting the driver guard.
 
 The optional native client and relay are separate from the Python dry run: the latter cannot configure either one. Hostapd reply validation is not RF enforcement. Live standard-power operation would need a permitted jurisdiction and device, qualified installation/location data, a real authorized provider, and verified enforcement of channel and power caps, grant expiry and revocation on the radio. None of those is established by this demo.
 
@@ -47,7 +47,7 @@ The optional native client and relay are separate from the Python dry run: the l
 
 Run `python3 scripts/afc/replay_gpsfake.py` with matching gpsd, [gpsfake](https://gpsd.io/gpsfake.html) and Python gps bindings on the development host. For an upstream SCons build put the build directory containing gpsfake on PATH and set GPSD_HOME and PYTHONPATH to that directory. The OpenWrt r4 feed disables Python and omits gpsfake, including from gpsd-clients.
 
-The test writes a temporary static NMEA log, starts gpsfake on an ephemeral port and checks its TCP watcher output. gpsd reads a pseudo-terminal. The historical clock is local to the test. The C API is 14.0 and the JSON protocol is 3.15. Missing datum, uncertain time or incomplete fixes remain unusable.
+The test writes a temporary static NMEA log, starts gpsfake on an ephemeral port and reads the real gpsd TCP watcher output from a pseudo-terminal. It then uses the actual reported fixture position as the inquiry location in the read-only controller and sends it to the same loopback mutual-TLS test endpoint used by the unit suite. The synthetic channel-5 response goes from 16 to 7 dBm EIRP and expires; `may_transmit` is false throughout. The only clock and provider credentials in this path are temporary test data. No provider outside loopback, radio or actual grant is used. The C API is 14.0 and the JSON protocol is 3.15.
 
 ## Read-only inquiry
 
@@ -55,8 +55,10 @@ The test writes a temporary static NMEA log, starts gpsfake on an ephemeral port
 
 The returned Installation selects one authenticated HTTPS endpoint, its CA and client certificate, operator-declared wire version, ruleset and one contiguous unpunctured channel. The [provider](https://www.wi-fi.com/wi-fi-afc) specifies access. See [WINNF-TS-3007](https://winnforum.org/specifications/) for frequency and channel inquiries. Direct mutual TLS binds each response to the selected endpoint and HTTP status. The native afcd stream does not convey those to its caller.
 
-Call `update()` on source/config changes and at `next_wake_ns` (absolute CLOCK_BOOTTIME). The earlier of observation expiry and 80% of remaining lifetime schedules the next check. Use only its current return value. Revoke on teardown. A failed renewal drops the old advisory. The controller requires a fresh nonce and checks the same qualified observation before and after the exchange. It subtracts UTC uncertainty and the round trip from expiry.
+Call `update()` on source/config changes and at `next_wake_ns` (absolute CLOCK_BOOTTIME). The earlier of observation expiry and 80% of remaining lifetime schedules the next check. Use only its current return value. Revoke on teardown. A failed renewal drops the old advisory. The controller requires a fresh nonce and checks the same receiver generation, exact position/height/error inputs and independently qualified installation before and after the exchange. New timestamps with identical inputs do not cause repeated inquiries or extend expiry. It subtracts UTC uncertainty and the round trip from expiry.
 
 A positive advisory identifies wiphy, physical radio, channel geometry, session, generation and boot deadline. Each occupied tuple gives half-open kHz bounds and the lowest applicable PSD in hundredths of dBm/MHz across that span. EIRP is a separate ceiling in hundredths of dBm. Both limits apply. No driver transport or apply/revoke acknowledgement exists. `may_transmit` stays false.
 
 AN7581 hostapd rejects SP and indoor SP before changing configuration, with or without AFC compiled. Non-SP manual inquiries fail. The optional helper requires HTTPS. Neither native component dumps AFC bodies to debug output.
+
+The selected AN7581 driver has no verified independent all-TX deadline or applied RF envelope acknowledgement. The admission guard refuses unsupported 6 GHz SP AP beacons; it is not an RF power/expiry implementation.

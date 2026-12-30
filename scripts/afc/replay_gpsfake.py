@@ -1,13 +1,73 @@
-"""Off-target gpsfake(1) smoke test. No provider, receiver, or real-time clock."""
+"""Off-target gpsfake(1) to a loopback AFC test server. No real grant or radio."""
+import datetime as dt
 import io
+import json
+import math
 import operator
 import socket
 import subprocess
 import tempfile
+from dataclasses import replace
 from functools import reduce
 from pathlib import Path
+from unittest.mock import patch
 
 import gpsd_observer as gps
+
+
+def inquiry(obs, now):
+    # The PTY replay's clock and identity belong only to this fixture.
+    # Reuse the same local mutual-TLS test endpoint as the unit suite.
+    from provider import Controller, Installation, NS, Radio
+    from test_provider import answer, loopback_server
+
+    received = []
+    initial = obs.latest
+    expire = dt.datetime.fromtimestamp((now.utc_ns + 4*NS)//NS, dt.timezone.utc)
+    expiry = expire.strftime("%Y-%m-%dT%H:%M:%SZ")
+    with loopback_server() as (server, provider):
+        def qualify(device, fix):
+            assert device == obs.policy.device and fix is obs.latest
+            return Installation(provider, Radio(0, 1, 5975, 5975, 20, 1600, 500),
+                                device, fix, math.ceil(fix.horizontal_hint_m), 4,
+                                math.ceil(fix.vertical_hint_m), 2, 5925, 6425)
+
+        def reply(request):
+            row = request["availableSpectrumInquiryRequests"][0]
+            center = row["location"]["ellipse"]["center"]
+            assert center == {"latitude": initial.latitude, "longitude": initial.longitude}
+            assert row["location"]["ellipse"]["majorAxis"] >= initial.horizontal_hint_m
+            assert row["deviceDescriptor"]["certificationId"][0]["id"] == "non-operational-test"
+            received.append(row["requestId"])
+            result = answer(request)
+            result["availableSpectrumInquiryResponses"][0]["availabilityExpireTime"] = expiry
+            if len(received) > 1:
+                result["availableSpectrumInquiryResponses"][0]["availableChannelInfo"][0]["maxEirp"] = [7]
+            return json.dumps(result).encode()
+
+        server.reply = reply
+        controller = Controller(obs, qualify, lambda: now.bound_ns)
+        with patch("provider.clock", side_effect=lambda bound: now):
+            assert Controller(obs).update() is None and not received
+            a = controller.update()
+            assert a is not None and not a.may_transmit and a.eirp == 1600
+            assert a.occupied == ((5965000, 5985000, -201),)
+            assert controller.driver_status == "unsupported"
+            delta = controller.next_wake_ns - now.mono_ns
+            now = replace(now, utc_ns=now.utc_ns+delta, mono_ns=now.mono_ns+delta)
+            b = controller.update()
+            assert b is not None and not b.may_transmit and b.eirp == 700
+            assert b.occupied == ((5965000, 5985000, -602),)
+            assert b.generation > a.generation and b.expires_boottime_ns == a.expires_boottime_ns
+            assert len(received) == 2 and received[0] != received[1]
+            delta = b.expires_boottime_ns - now.mono_ns
+            now = replace(now, utc_ns=now.utc_ns+delta, mono_ns=now.mono_ns+delta)
+            assert controller.update() is None and controller.next_wake_ns is None
+            assert len(received) == 3
+            return {"source": "gpsfake-pty-gpsd-json-3.15", "provider": "loopback-mtls-fixture",
+                    "channel": 5, "initial_eirp_centidbm": a.eirp,
+                    "lower_eirp_centidbm": b.eirp, "expired": True,
+                    "driver_status": controller.driver_status, "may_transmit": False}
 
 
 def replay():
@@ -54,7 +114,10 @@ def replay():
             obs.ingest(row, now)
             item = obs.result(now)
             assert not item.may_transmit and not item.readiness.metadata_ready
-            stable |= item.observed is not None
+            if item.observed is not None and not stable:
+                print(json.dumps(inquiry(obs, now), sort_keys=True))
+                stable = True
+                break
     obs.end("replay-ended")
     assert stable and obs.latest is None
     print("gpsfake PTY / gpsd JSON 3.15 / stable unattested 3D / disconnected / no TX")
