@@ -5,6 +5,10 @@ Invalidate affected entries before changing forwarding state, replacing
 keys or recycling a station index. A change to the optional 5 GHz
 bypass only invalidates forwarding for the affected peers.
 
+MT7996 records the AP link ID in the BSS WCID. Comparing the generic
+link_idx instead loses ordinary stations on nonzero AP links. Resolve
+the station and BSS under RCU using the same link ID.
+
 ---
 --- a/mt7996/main.c
 +++ b/mt7996/main.c
@@ -653,15 +657,16 @@ bypass only invalidates forwarding for the affected peers.
 + */
 +#ifdef CONFIG_MT7996_NPU
 +static struct net_device *
-+mt7996_native_bridge_peer(struct mt7996_dev *dev, struct mt7996_sta_link *link)
++mt7996_native_bridge_peer(struct mt7996_dev *dev, struct ieee80211_vif *vif,
++			  struct mt7996_sta_link *link)
 +{
 +	struct mt7996_sta *msta = link->sta;
 +	struct ieee80211_sta *sta = wcid_to_sta(&link->wcid);
-+	struct ieee80211_vif *vif;
 +	unsigned int id = link->wcid.link_id;
 +	u16 valid;
 +
-+	if (!msta || !msta->vif || !sta || (void *)sta->drv_priv != msta ||
++	if (!msta || msta->vif != (void *)vif->drv_priv ||
++	    !sta || (void *)sta->drv_priv != msta ||
 +	    mt76_wcid_ptr(dev, link->wcid.idx) != &link->wcid ||
 +	    mt7996_sta_link(msta, id) != link ||
 +	    READ_ONCE(msta->conn_state) != CONN_STATE_PORT_SECURE ||
@@ -671,7 +676,6 @@ bypass only invalidates forwarding for the affected peers.
 +	    !test_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid_flags))
 +		return NULL;
 +
-+	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
 +	valid = READ_ONCE(sta->valid_links);
 +	if (valid && (!READ_ONCE(link->wcid.link_valid) ||
 +		      !(valid & READ_ONCE(vif->active_links) & BIT(id)) ||
@@ -731,7 +735,7 @@ bypass only invalidates forwarding for the affected peers.
 +	}
 +	if (!is_mt7996(&dev->mt76) ||
 +	    sta_link->wcid.link_id != link_id ||
-+	    READ_ONCE(link->mt76.link_idx) != link_id ||
++	    link->msta_link.wcid.link_id != link_id ||
 +	    READ_ONCE(link->mt76.band_idx) != band ||
 +	    sta_link->wcid.offchannel || sta_link->wcid.sta_disabled ||
 +	    READ_ONCE(link->mt76.offchannel))
@@ -759,23 +763,30 @@ bypass only invalidates forwarding for the affected peers.
  static int
  mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  			     struct ieee80211_vif *vif,
-@@ -4741,12 +5097,13 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -4738,15 +5094,18 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++	struct mt7996_vif *mvif = (struct mt7996_vif *)vif->drv_priv;
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
  	struct mt7996_sta_link *msta_link;
  	struct mt7996_vif_link *link;
  	struct mtk_wed_device *wed;
 +	u8 link_id = READ_ONCE(msta->deflink_id);
  
 -	link = mt7996_vif_link(dev, vif, msta->deflink_id);
-+	link = mt7996_vif_link(dev, vif, link_id);
- 	if (!link)
+-	if (!link)
++	msta_link = mt7996_sta_link(msta, link_id);
++	if (!msta_link)
  		return -EIO;
  
 -	msta_link = mt7996_sta_link(msta, msta->deflink_id);
-+	msta_link = mt7996_sta_link(msta, link_id);
- 	if (!msta_link)
+-	if (!msta_link)
++	/* Use the same RCU slot as TX after the station lookup bounds the ID. */
++	link = (void *)rcu_dereference(mvif->mt76.link[link_id]);
++	if (!link)
  		return -EIO;
  
-@@ -4756,12 +5113,20 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -4756,12 +5115,20 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  
  	wed = mt7996_sta_wed(dev, msta_link);
  
@@ -797,7 +808,7 @@ bypass only invalidates forwarding for the affected peers.
  	    READ_ONCE(dev->npu_bypass_5g) &&
  	    msta_link->wcid.phy_idx == MT_BAND1)
  		return -ENODEV;
-@@ -4781,6 +5146,19 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -4781,6 +5148,19 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	path->mtk_wdma.bss = link->mt76.idx;
  	path->mtk_wdma.queue = 0;
  	path->mtk_wdma.wcid = msta_link->wcid.idx;
@@ -805,7 +816,7 @@ bypass only invalidates forwarding for the affected peers.
 +	ether_addr_copy(path->mtk_wdma.peer, sta->addr);
 +	path->mtk_wdma.native_bridge_ok =
 +		mt76_npu_device_active(&dev->mt76) && !mtk_wed_device_active(wed) &&
-+		mt7996_native_bridge_peer(dev, msta_link) == ctx->dev &&
++		mt7996_native_bridge_peer(dev, vif, msta_link) == ctx->dev &&
 +		mt7996_native_direct_action(sta, msta_link);
 +	path->mtk_wdma.native_key_idx = U8_MAX;
 +	path->mtk_wdma.native_protected_radio = DEV_PATH_MTK_NATIVE_RADIO_NONE;
@@ -817,7 +828,7 @@ bypass only invalidates forwarding for the affected peers.
  
  	if (ieee80211_hw_check(hw, SUPPORTS_AMSDU_IN_AMPDU) &&
  	    mtk_wed_is_amsdu_supported(wed))
-@@ -4792,20 +5170,18 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+@@ -4792,20 +5172,18 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
  	return 0;
  }
  
@@ -840,7 +851,7 @@ bypass only invalidates forwarding for the affected peers.
  }
  #endif
  
-@@ -5036,6 +5412,7 @@ mt7996_sta_set_epcs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+@@ -5036,6 +5414,7 @@ mt7996_sta_set_epcs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
  	if (!msta_link)
  		goto out;
  
@@ -848,7 +859,7 @@ bypass only invalidates forwarding for the affected peers.
  	if (epcs)
  		ret = mt7996_sta_epcs_enable(dev, vif, msta_link,
  					     link_sta->link_id, epcs);
-@@ -5098,6 +5475,7 @@ const struct ieee80211_ops mt7996_ops = {
+@@ -5098,6 +5477,7 @@ const struct ieee80211_ops mt7996_ops = {
  	.sta_statistics = mt7996_sta_statistics,
  	.link_sta_statistics = mt7996_link_sta_statistics,
  	.sta_set_4addr = mt7996_sta_set_4addr,
@@ -856,7 +867,7 @@ bypass only invalidates forwarding for the affected peers.
  	.sta_set_scs = mt7996_sta_set_scs,
  	.sta_set_decap_offload = mt7996_sta_set_decap_offload,
  	.sta_set_airtime_weight = mt7996_sta_set_airtime_weight,
-@@ -5115,7 +5493,7 @@ const struct ieee80211_ops mt7996_ops = {
+@@ -5115,7 +5495,7 @@ const struct ieee80211_ops mt7996_ops = {
  	.net_fill_forward_path = mt7996_net_fill_forward_path,
  	.flow_offload_flush = mt7996_flow_offload_flush,
  	.flow_offload_stats = mt7996_flow_offload_stats,
