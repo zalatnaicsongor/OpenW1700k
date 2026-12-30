@@ -1,0 +1,892 @@
+Subject: [PATCH] net: airoha: defer LAN2 learns and revoke affected entries
+
+Move path resolution and hardware waits out of RX. Coalesce work per
+slot and discard stale observations. Match station, key and FDB events
+to their owners. Check pending rows on forwarding changes too, so
+unrelated stations keep their bindings when the scope is known.
+
+---
+--- /dev/null
++++ b/drivers/net/ethernet/airoha/airoha_l2_queue.h
+@@ -0,0 +1,881 @@
++/* SPDX-License-Identifier: GPL-2.0-only */
++#include <linux/bitmap.h>
++#include <linux/vmalloc.h>
++#include "airoha_l2_owner.h"
++#include "airoha_l2_hw.h"
++
++struct airoha_l2_hint {
++	u8 src[ETH_ALEN], dst[ETH_ALEN];
++	u32 ingress, npu_generation;
++	u16 vid;
++	bool ipv4;
++	u32 learned_slot;
++	struct airoha_foe_entry learned;
++	u64 path_epoch, policy_epoch;
++};
++
++struct airoha_l2_queue_slot {
++	struct airoha_l2_hint hint;
++	bool processing;
++};
++
++struct airoha_l2_queue {
++	struct airoha_ppe *ppe;
++	struct delayed_work work;
++	struct airoha_l2_hw *hw;
++	struct notifier_block policy_nb;
++	DECLARE_BITMAP(pending, PPE_SRAM_NUM_ENTRIES);
++	unsigned int next;
++	struct airoha_l2_queue_slot slot[];
++};
++
++/* Accept untagged frames and a single C-tag without PCP or DEI. */
++static bool airoha_l2_frame_hint(const struct sk_buff *skb,
++				 struct airoha_l2_hint *hint)
++{
++	const struct ethhdr *eh;
++	__be16 proto;
++	u16 tci = 0;
++
++	if (!skb->dev || !skb_mac_header_was_set(skb) ||
++	    (unsigned int)skb->mac_header + ETH_HLEN >
++		    skb_tail_pointer(skb) - skb->head)
++		return false;
++	eh = eth_hdr(skb);
++	if (!is_valid_ether_addr(eh->h_source) ||
++	    !is_valid_ether_addr(eh->h_dest) ||
++	    ether_addr_equal(eh->h_source, eh->h_dest))
++		return false;
++	proto = eh->h_proto;
++	if (skb_vlan_tag_present(skb)) {
++		if (skb->vlan_proto != htons(ETH_P_8021Q) ||
++		    eth_type_vlan(proto))
++			return false;
++		tci = skb_vlan_tag_get(skb);
++		if (!tci)
++			return false;
++	} else if (eth_type_vlan(proto)) {
++		const u8 *p = (const u8 *)(eh + 1);
++
++		if (proto != htons(ETH_P_8021Q) ||
++		    p + VLAN_HLEN > skb_tail_pointer(skb))
++			return false;
++		tci = get_unaligned_be16(p);
++		proto = get_unaligned((const __be16 *)(p + 2));
++		if (!tci || eth_type_vlan(proto))
++			return false;
++	}
++	if ((tci & ~VLAN_VID_MASK) || tci == VLAN_VID_MASK)
++		return false;
++	*hint = (struct airoha_l2_hint){
++		.ingress = skb->dev->ifindex,
++		.vid = tci,
++		.ipv4 = proto == htons(ETH_P_IP),
++	};
++	ether_addr_copy(hint->src, eh->h_source);
++	ether_addr_copy(hint->dst, eh->h_dest);
++	return !!hint->ingress;
++}
++
++static bool airoha_l2_hint_same(const struct airoha_l2_hint *a,
++				const struct airoha_l2_hint *b)
++{
++	return a->ingress == b->ingress && a->vid == b->vid &&
++	       a->ipv4 == b->ipv4 && a->learned_slot == b->learned_slot &&
++	       airoha_l2_same_key(&a->learned, &b->learned) &&
++	       a->path_epoch == b->path_epoch &&
++	       a->policy_epoch == b->policy_epoch &&
++	       a->npu_generation == b->npu_generation &&
++	       ether_addr_equal(a->src, b->src) &&
++	       ether_addr_equal(a->dst, b->dst);
++}
++
++static void airoha_l2_queue_again_locked(struct airoha_l2_queue *q,
++					 unsigned long delay)
++{
++	lockdep_assert_held(&ppe_lock);
++	if (q->ppe->l2 != q || q->ppe->stopping || q->ppe->recovering ||
++	    q->ppe->l2_parser_stop)
++		return;
++	if (q->hw->uncertain || (q->hw->closing && q->hw->drain_waiting))
++		return;
++	if (q->hw->pending || q->hw->closing || q->hw->detaching ||
++	    !bitmap_empty(q->pending, PPE_SRAM_NUM_ENTRIES))
++		mod_delayed_work(system_wq, &q->work, delay);
++}
++
++static bool airoha_l2_hw_service(struct airoha_l2_queue *q)
++{
++	struct airoha_ppe *ppe = q->ppe;
++	struct airoha_l2_hw *hw = q->hw;
++	bool closing, detaching, wait;
++	int err;
++
++	spin_lock_bh(&ppe_lock);
++	if (ppe->l2 != q || hw->uncertain || hw->drain_waiting ||
++	    ppe->stopping || ppe->recovering || ppe->l2_parser_stop) {
++		spin_unlock_bh(&ppe_lock);
++		return true;
++	}
++	if (!hw->pending && !hw->closing && !hw->detaching) {
++		spin_unlock_bh(&ppe_lock);
++		return false;
++	}
++	wait = hw->frozen && !hw->idle_ready;
++	spin_unlock_bh(&ppe_lock);
++	/* Never sleep for FE idle with RTNL or flow mutex held. */
++	if (wait && airoha_l2_hw_wait_idle_unlocked(hw))
++		return true;
++	if (!rtnl_trylock())
++		goto retry;
++	if (!mutex_trylock(&flow_offload_mutex)) {
++		rtnl_unlock();
++		goto retry;
++	}
++	spin_lock_bh(&ppe_lock);
++	if (ppe->l2 != q || hw->uncertain || ppe->stopping || ppe->recovering ||
++	    ppe->l2_parser_stop) {
++		spin_unlock_bh(&ppe_lock);
++		mutex_unlock(&flow_offload_mutex);
++		rtnl_unlock();
++		return true;
++	}
++	closing = hw->closing;
++	detaching = hw->detaching;
++	spin_unlock_bh(&ppe_lock);
++	/* FE idle cannot prove that the radio has drained a transmitted frame. */
++	err = closing	? airoha_l2_hw_retire_never_opened(hw) :
++	      detaching ? airoha_l2_hw_detach_step(hw) :
++			  airoha_l2_hw_publish_finish(hw);
++	spin_lock_bh(&ppe_lock);
++	if (closing && err == -EAGAIN &&
++	    !airoha_l2_hw_never_exposed_locked(hw)) {
++		hw->drain_waiting = true;
++	}
++	airoha_l2_queue_again_locked(q, 0);
++	spin_unlock_bh(&ppe_lock);
++	mutex_unlock(&flow_offload_mutex);
++	rtnl_unlock();
++	return true;
++retry:
++	spin_lock_bh(&ppe_lock);
++	airoha_l2_queue_again_locked(q, 1);
++	spin_unlock_bh(&ppe_lock);
++	return true;
++}
++
++static void airoha_l2_work(struct work_struct *work)
++{
++	struct airoha_l2_queue *q = container_of(to_delayed_work(work),
++						 struct airoha_l2_queue, work);
++	struct airoha_ppe *ppe = q->ppe;
++	unsigned int n;
++
++	if (airoha_l2_hw_service(q))
++		return;
++	/* No wait for RTNL in a worker that driver teardown may cancel while
++	 * holding it. One short resolution per iteration; reschedule rather
++	 * than tying control locks to application traffic.
++	 */
++	for (n = 0; n < 32; n++) {
++		struct airoha_l2_candidate c;
++		struct airoha_l2_hint h;
++		unsigned int i;
++		int err;
++		bool publish = false;
++
++		if (!rtnl_trylock())
++			goto retry;
++		if (!mutex_trylock(&flow_offload_mutex)) {
++			rtnl_unlock();
++			goto retry;
++		}
++		spin_lock_bh(&ppe_lock);
++		if (ppe->l2 != q ||
++		    bitmap_empty(q->pending, PPE_SRAM_NUM_ENTRIES)) {
++			spin_unlock_bh(&ppe_lock);
++			mutex_unlock(&flow_offload_mutex);
++			rtnl_unlock();
++			return;
++		}
++		i = find_next_bit(q->pending, PPE_SRAM_NUM_ENTRIES, q->next);
++		if (i == PPE_SRAM_NUM_ENTRIES)
++			i = find_first_bit(q->pending, PPE_SRAM_NUM_ENTRIES);
++		q->next = (i + 1) % PPE_SRAM_NUM_ENTRIES;
++		h = q->slot[i].hint;
++		clear_bit(i, q->pending);
++		q->slot[i].processing = true;
++		err = (h.path_epoch == ppe->l2_path_epoch &&
++		       h.policy_epoch ==
++			       net_ap_native_policy_generation(&init_net)) ?
++			      0 :
++			      -ESTALE;
++		spin_unlock_bh(&ppe_lock);
++		if (!err)
++			err = airoha_l2_resolve(ppe, h.ingress, h.src, h.dst,
++						h.vid, false, &c);
++		spin_lock_bh(&ppe_lock);
++		if (!err && ppe->l2 == q && !test_bit(i, q->pending) &&
++		    airoha_l2_hint_same(&h, &q->slot[i].hint) &&
++		    c.path_epoch == h.path_epoch &&
++		    c.path_epoch == ppe->l2_path_epoch &&
++		    c.npu_generation == h.npu_generation &&
++		    c.policy_epoch == h.policy_epoch &&
++		    c.policy_epoch ==
++			    net_ap_native_policy_generation(&init_net) &&
++		    !net_ap_native_policy_busy(&init_net) &&
++		    time_after(c.fdb_until, jiffies)) {
++			c.ipv4 = h.ipv4;
++			publish = airoha_l2_admit(&c, jiffies);
++		}
++		/* Close a previously bound slot if its peer no longer resolves. */
++		if (h.path_epoch == ppe->l2_path_epoch &&
++		    test_bit(i, q->hw->reserved) && !publish &&
++		    q->hw->owner[i].state !=
++			    AIROHA_L2_OWNER_DETACHED &&
++		    !test_bit(i, q->pending) &&
++		    airoha_l2_hint_same(&h, &q->slot[i].hint)) {
++			airoha_l2_prechange_locked(ppe);
++		}
++		/* Keep the final hint check and reservation atomic against RX. */
++		q->slot[i].processing = false;
++		if (publish) {
++			airoha_l2_hw_publish_begin_locked(q->hw, &c, i,
++							  &h.learned);
++			airoha_l2_queue_again_locked(q, 0);
++		}
++		spin_unlock_bh(&ppe_lock);
++		mutex_unlock(&flow_offload_mutex);
++		rtnl_unlock();
++		if (publish)
++			return;
++		cond_resched();
++	}
++	spin_lock_bh(&ppe_lock);
++	airoha_l2_queue_again_locked(q, 0);
++	spin_unlock_bh(&ppe_lock);
++	return;
++retry:
++	spin_lock_bh(&ppe_lock);
++	airoha_l2_queue_again_locked(q, 1);
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void airoha_l2_enqueue_hint_locked(struct airoha_ppe *ppe,
++					  struct airoha_l2_hint hint, u32 hash)
++{
++	struct airoha_l2_queue *q;
++	struct airoha_l2_queue_slot *s;
++	struct airoha_npu *npu;
++
++	lockdep_assert_held(&ppe_lock);
++	q = ppe->l2;
++	if (!q || ppe->invalidating || ppe->stopping || ppe->recovering ||
++	    ppe->lookup_quarantined || net_ap_native_policy_busy(&init_net))
++		return;
++	rcu_read_lock();
++	npu = rcu_dereference(ppe->eth->npu);
++	if (!npu || npu != READ_ONCE(ppe->npu) || !airoha_npu_is_online(npu)) {
++		rcu_read_unlock();
++		return;
++	}
++	hint.npu_generation = READ_ONCE(npu->generation);
++	rcu_read_unlock();
++	hint.path_epoch = ppe->l2_path_epoch;
++	hint.policy_epoch = net_ap_native_policy_generation(&init_net);
++	s = &q->slot[hash];
++	if ((test_bit(hash, q->pending) || s->processing) &&
++	    airoha_l2_hint_same(&s->hint, &hint))
++		return;
++	s->hint = hint;
++	set_bit(hash, q->pending);
++	airoha_l2_queue_again_locked(q, 0);
++}
++
++static bool airoha_l2_scoped_aged_locked(struct airoha_ppe *ppe,
++					 const struct airoha_l2_hint *hint);
++
++static void airoha_l2_enqueue_gdm_locked(struct airoha_ppe *ppe,
++					 const struct sk_buff *skb, u32 hash,
++					 int sport, u32 msg1, bool msg2_valid,
++					 bool native_sg_valid,
++					 const struct airoha_foe_entry *learned)
++{
++	struct airoha_l2_hint hint;
++	bool matches;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!ppe->l2 || hash >= PPE_SRAM_NUM_ENTRIES ||
++	    (!msg2_valid && !native_sg_valid) ||
++	    sport != HSGMII_LAN_7581_ETH_SRCPORT || !skb->dev ||
++	    netdev_uses_dsa(skb->dev) || is_vlan_dev(skb->dev) ||
++	    !net_eq(dev_net(skb->dev), &init_net) ||
++	    FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1) != (u32)sport ||
++	    FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1) !=
++		    PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED ||
++	    FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1) != hash ||
++	    !airoha_l2_frame_hint(skb, &hint))
++		return;
++
++	/* Only bank zero can be published. Keep the hardware key intact,
++	 * including bytes the Ethernet header cannot reconstruct.
++	 */
++	matches = airoha_l2_learned_key(learned, hint.src, hint.dst, hint.vid);
++	hint.learned = *learned;
++	hint.learned_slot = hash;
++	if (test_bit(hash, ppe->l2->hw->reserved)) {
++		struct airoha_l2_hw *hw = ppe->l2->hw;
++		struct airoha_l2_owner *o = &hw->owner[hash];
++		u32 state = FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, learned->ib1);
++
++		/* A detached slot can relearn its key. An unexpected
++		 * forwarding row still requires a full invalidation.
++		 */
++		if ((o->state == AIROHA_L2_OWNER_DETACHED ||
++		     (o->radio_state != AIROHA_L2_RADIO_CURRENT &&
++		      o->state == AIROHA_L2_OWNER_CLOSING)) &&
++		    (state == AIROHA_FOE_STATE_INVALID ||
++		     state == AIROHA_FOE_STATE_UNBIND) &&
++		    (!matches ||
++		     !airoha_l2_owner_relearn_key(o, &hint.learned)))
++			return;
++		if (matches && o->state == AIROHA_L2_OWNER_ACTIVE &&
++		    o->radio_state == AIROHA_L2_RADIO_CURRENT &&
++		    !airoha_l2_same_key(&o->post, &hint.learned) &&
++		    airoha_l2_scoped_aged_locked(ppe, &hint))
++			return;
++		if (!matches || hw->closing || hw->uncertain ||
++		    o->scope.path_epoch != ppe->l2_path_epoch ||
++		    o->scope.policy_epoch !=
++			    net_ap_native_policy_generation(&init_net) ||
++		    !airoha_l2_owner_relearn_key(o, &hint.learned)) {
++			airoha_l2_prechange_locked(ppe);
++			return;
++		}
++	} else if (!matches || !hint.ipv4) {
++		/* Cancel any older observation, including a worker currently
++		 * resolving this slot without ppe_lock.
++		 */
++		clear_bit(hash, ppe->l2->pending);
++		ppe->l2->slot[hash].hint.ingress = 0;
++		return;
++	}
++
++	/* Reserved rows still need the worker's non-IPv4 closure path. */
++	airoha_l2_enqueue_hint_locked(ppe, hint, hash);
++}
++
++/* A scoped change must leave every unrelated binding valid. */
++static bool airoha_l2_radio_match(const struct airoha_l2_candidate *c,
++				  const u8 *addr, int wcid)
++{
++	return ether_addr_equal(addr, c->wifi.peer) &&
++	       (wcid < 0 || wcid == c->wifi.wcid);
++}
++
++static bool airoha_l2_radio_alias(const struct airoha_l2_candidate *c,
++				  const u8 *addr, int wcid)
++{
++	return ether_addr_equal(addr, c->wifi.peer) ||
++	       (wcid >= 0 && wcid == c->wifi.wcid);
++}
++
++/* A never-started radio allocation cannot own a current or old FE action.
++ * Check every retained incarnation before choosing forwarding-only scope.
++ */
++static bool airoha_l2_unstarted_disjoint_locked(struct airoha_ppe *ppe,
++						const u8 *addr, int wcid)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : NULL;
++	unsigned long i;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	lockdep_assert_held(&ppe_lock);
++	if (!addr || !is_valid_ether_addr(addr) || wcid < 0 ||
++	    wcid > FIELD_MAX(AIROHA_FOE_MAC_WDMA_WCID) || !hw ||
++	    hw->closing || hw->uncertain || hw->rebinding ||
++	    hw->pending == AIROHA_L2_PUBLISHING ||
++	    (hw->pending && hw->detaching))
++		return false;
++	if (hw->pending &&
++	    (hw->sample.slot >= PPE_SRAM_NUM_ENTRIES ||
++	     hw->sample.observed.wifi.wcid == wcid))
++		return false;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		const struct airoha_l2_owner *o = &hw->owner[i];
++
++		if (hw->pending && i == hw->sample.slot)
++			continue; /* NEW first-bind sample was checked above */
++		if (o->scope.wifi.wcid == wcid ||
++		    (ether_addr_equal(addr, o->scope.wifi.peer) &&
++		     o->radio_state != AIROHA_L2_RADIO_CURRENT))
++			return false;
++	}
++	return true;
++}
++
++static bool airoha_l2_scope_match(const struct airoha_l2_candidate *c,
++				  const u8 *addr, int wcid, int vid,
++				  bool vlan_domain, bool target_only)
++{
++	return (vid < 0 || c->vid == vid) &&
++	       (vlan_domain ||
++		(!target_only && ether_addr_equal(addr, c->src)) ||
++		ether_addr_equal(addr, c->dst) ||
++		(wcid >= 0 && c->wifi.wcid == wcid));
++}
++
++static bool airoha_l2_revoke_locked(struct airoha_ppe *ppe, const u8 *addr,
++				    u32 br_idx, int wcid,
++				    enum airoha_l2_change_scope scope,
++				    int fdb_vid,
++				    const struct airoha_l2_hint *aged)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : NULL;
++	struct airoha_npu *npu;
++	unsigned long i;
++	unsigned int live = 0;
++	unsigned long first_match = PPE_SRAM_NUM_ENTRIES;
++	u64 policy_epoch;
++	bool supplier,
++		forwarding_only = scope == AIROHA_L2_CHANGE_WIFI_FORWARDING;
++	bool vlan_domain = scope == AIROHA_L2_CHANGE_BR_VLAN_PRE ||
++			   scope == AIROHA_L2_CHANGE_BR_VLAN_POST ||
++			   scope == AIROHA_L2_CHANGE_BR_DOMAIN_PRE;
++	bool removed = scope == AIROHA_L2_CHANGE_WIFI_STATION_REMOVED;
++	bool key_pre = scope == AIROHA_L2_CHANGE_WIFI_KEY_PRECHANGE;
++	bool completion = removed ||
++			  scope == AIROHA_L2_CHANGE_WIFI_KEY_INSTALLED;
++	bool radio =
++		!aged && !br_idx && !forwarding_only &&
++		(scope == AIROHA_L2_CHANGE_ADDR || key_pre || completion) &&
++		fdb_vid == -1;
++	bool pending_wifi = hw && hw->pending && (radio || forwarding_only);
++	bool radio_changed = false;
++	/* FE idle may precede RTNL acquisition. Under ppe_lock a bridge
++	 * notifier can still cancel until publish_finish takes the sample.
++	 */
++	bool cancel_pending = !aged && hw && hw->pending == AIROHA_L2_QUEUED &&
++			      (fdb_vid >= 0 ||
++			       scope == AIROHA_L2_CHANGE_BR_DOMAIN_PRE);
++	bool pending_event = pending_wifi || cancel_pending;
++
++	lockdep_assert_held(&ppe_lock);
++	if (aged &&
++	    (aged->learned_slot >= PPE_SRAM_NUM_ENTRIES || addr || br_idx ||
++	     wcid != -1 || fdb_vid != -1 || scope != AIROHA_L2_CHANGE_ADDR ||
++	     FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, aged->learned.ib1) !=
++		     AIROHA_FOE_STATE_UNBIND))
++		return false;
++	if (fdb_vid < -1 || fdb_vid >= VLAN_VID_MASK ||
++	    (fdb_vid >= 0 &&
++	     (scope != AIROHA_L2_CHANGE_ADDR || !br_idx || wcid != -1)) ||
++	    (!vlan_domain && scope != AIROHA_L2_CHANGE_ADDR &&
++	     !forwarding_only && !key_pre && !completion) ||
++	    (completion && (!radio || wcid < 0)) ||
++	    (key_pre && (!radio || wcid != -1)) ||
++	    (!aged && (vlan_domain ? addr || !br_idx || wcid != -1 :
++				     !addr || !is_valid_ether_addr(addr))) ||
++	    wcid < -1 || wcid > (int)FIELD_MAX(AIROHA_FOE_MAC_WDMA_WCID) ||
++	    (br_idx && wcid != -1) ||
++	    (forwarding_only && (br_idx || wcid != -1)) || !hw ||
++	    (!pending_event && (hw->pending || hw->rebinding)) ||
++	    ((pending_event || aged) && hw->detaching) ||
++	    bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES) || hw->closing ||
++	    hw->uncertain || hw->drain_waiting ||
++	    hw->frozen != (hw->detaching || pending_event) ||
++	    !ppe->l2_path_epoch || ppe->l2_path_epoch >= U64_MAX - 1 ||
++	    !ppe->ap_registered ||
++	    ppe->invalidating != (hw->detaching || pending_event) ||
++	    ppe->l2_window != (hw->detaching || pending_event) ||
++	    ppe->stopping || ppe->recovering || ppe->lookup_quarantined ||
++	    ppe->sram_cmd_pending || !ppe->l2_parser_ready ||
++	    ppe->l2_parser_stop ||
++	    ppe->l2_parser_owned != GENMASK(AIROHA_L2_PPE_COUNT - 1, 0) ||
++	    ppe->l2_parser_generation != hw->generation ||
++	    net_ap_native_policy_busy(&init_net))
++		return false;
++	rcu_read_lock();
++	npu = rcu_dereference(ppe->eth->npu);
++	supplier = npu && npu == READ_ONCE(ppe->npu) &&
++		   airoha_npu_is_online(npu) &&
++		   READ_ONCE(npu->generation) == hw->generation;
++	rcu_read_unlock();
++	if (!supplier)
++		return false;
++	policy_epoch = net_ap_native_policy_generation(&init_net);
++	if (pending_event) {
++		const struct airoha_l2_sample *s = &hw->sample;
++
++		if (s->slot >= PPE_SRAM_NUM_ENTRIES ||
++		    s->slot != hw->last_slot ||
++		    !test_bit(s->slot, hw->reserved) || !s->cookie ||
++		    hw->owner[s->slot].cookie != s->cookie ||
++		    hw->owner[s->slot].slot != s->slot)
++			return false;
++		/* Wi-Fi invalidation serializes with publish_finish;
++		 * only it may carry a verified disjoint sample past idle_ready.
++		 */
++		if (pending_wifi) {
++			const struct airoha_l2_candidate *c = &s->observed;
++
++			lockdep_assert_held(&flow_offload_mutex);
++			if (!c->br_idx ||
++			    c->path_epoch != ppe->l2_path_epoch ||
++			    c->policy_epoch != policy_epoch ||
++			    c->npu_generation != hw->generation ||
++			    !airoha_native_wdma_protected(&c->wifi) ||
++			    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
++				return false;
++			cancel_pending =
++				airoha_l2_scope_match(c, addr, wcid, -1, false,
++						      completion || key_pre);
++			if (cancel_pending && hw->rebinding &&
++			    airoha_l2_radio_alias(c, addr, wcid) &&
++			    !airoha_l2_radio_match(c, addr, wcid))
++				return false; /* contradictory historical action */
++		}
++	}
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		const struct airoha_l2_owner *o = &hw->owner[i];
++		const struct airoha_l2_candidate *c = &o->scope;
++
++		/* Unexposed newly reserved slot has only the verified sample
++		 * above. A rebind still has real historical exposure to check.
++		 */
++		if (pending_event && !hw->rebinding && i == hw->sample.slot) {
++			if (o->state != AIROHA_L2_OWNER_FREE ||
++			    o->write_attempted || o->lookup_attempted)
++				return false;
++			continue;
++		}
++		if (!((o->state == AIROHA_L2_OWNER_ACTIVE && !o->gate_closed) ||
++		      (o->state == AIROHA_L2_OWNER_DETACHED && o->gate_closed) ||
++		      (hw->detaching && o->state == AIROHA_L2_OWNER_CLOSING &&
++		       o->gate_closed)) ||
++		    !o->cookie || o->slot != i || !o->write_attempted ||
++		    !o->lookup_attempted ||
++		    !c->br_idx || (br_idx && br_idx != c->br_idx) ||
++		    c->path_epoch != ppe->l2_path_epoch ||
++		    c->policy_epoch != policy_epoch ||
++		    c->npu_generation != hw->generation ||
++		    !airoha_native_wdma_protected(&c->wifi) ||
++		    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
++			return false;
++		if (scope == AIROHA_L2_CHANGE_BR_VLAN_POST &&
++		    o->state == AIROHA_L2_OWNER_ACTIVE)
++			return false; /* no demonstrated prechange for this owner */
++		if (aged ? i == aged->learned_slot :
++			   airoha_l2_scope_match(c, addr, wcid, fdb_vid,
++						 vlan_domain,
++						 completion || key_pre)) {
++			bool peer = radio &&
++				    airoha_l2_radio_match(c, addr, wcid);
++			bool finish = completion && peer &&
++				      airoha_l2_owner_radio_complete_allowed(
++					      o, removed);
++
++			if (radio && airoha_l2_radio_alias(c, addr, wcid) &&
++			    o->radio_state == AIROHA_L2_RADIO_CURRENT) {
++				/* Success must follow the real old-action revocation.
++				 * Never promote a missing/contradictory old origin.
++				 */
++				if (!peer || completion)
++					return false;
++				radio_changed = true;
++			}
++			if (finish &&
++			    o->radio_state != AIROHA_L2_RADIO_COMPLETED)
++				radio_changed = true;
++			if ((o->state == AIROHA_L2_OWNER_ACTIVE || finish) &&
++			    first_match == PPE_SRAM_NUM_ENTRIES)
++				first_match = i;
++		}
++		if (o->state == AIROHA_L2_OWNER_ACTIVE)
++			live++;
++	}
++	if (live != ppe->l2_live || (aged && first_match != aged->learned_slot))
++		return false;
++	if (pending_wifi &&
++	    (radio_changed || first_match != PPE_SRAM_NUM_ENTRIES))
++		cancel_pending = true;
++	if (first_match != PPE_SRAM_NUM_ENTRIES) {
++		/* Close lookup before either policy mutation;
++		 * wait/row commands occur only in the existing worker.
++		 */
++		if (airoha_l2_hw_close_window_locked(hw))
++			return false;
++		hw->detaching = true;
++	}
++	if (cancel_pending) {
++		if (!hw->rebinding &&
++		    !airoha_l2_hw_unreserve_locked(hw, hw->sample.slot,
++						   hw->sample.cookie))
++			return false;
++		hw->pending = AIROHA_L2_PUBLISH_NONE;
++		hw->rebinding = false;
++		hw->detaching = true;
++	}
++	/* Every exact event fences stale hints. An unaffected row was
++	 * never modified; an affected row may only re-learn its exact
++	 * same action/peer after real current FDB and live peer resolution.
++	 */
++	ppe->l2_path_epoch++;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		struct airoha_l2_owner *o = &hw->owner[i];
++
++		if (hw->pending && !hw->rebinding && i == hw->sample.slot)
++			continue;
++		if (radio && airoha_l2_radio_match(&o->scope, addr, wcid)) {
++			if (completion) {
++				if (airoha_l2_owner_radio_complete_allowed(
++					    o, removed))
++					o->radio_state =
++						AIROHA_L2_RADIO_COMPLETED;
++			} else if (o->radio_state == AIROHA_L2_RADIO_CURRENT) {
++				o->radio_state =
++					key_pre ? AIROHA_L2_RADIO_KEY_REVOKED :
++						  AIROHA_L2_RADIO_REVOKED;
++			} else if (!key_pre &&
++				   o->radio_state ==
++					   AIROHA_L2_RADIO_KEY_REVOKED) {
++				o->radio_state = AIROHA_L2_RADIO_REVOKED;
++			}
++		}
++		if (first_match != PPE_SRAM_NUM_ENTRIES &&
++		    o->state == AIROHA_L2_OWNER_ACTIVE &&
++		    (aged ? i == aged->learned_slot :
++			    airoha_l2_scope_match(&o->scope, addr, wcid,
++						  fdb_vid, vlan_domain,
++						  completion || key_pre))) {
++			if (!airoha_l2_owner_close(o, true)) {
++				airoha_ppe_quarantine_tables(ppe);
++				return false;
++			}
++			ppe->l2_live--;
++		}
++		o->scope.path_epoch = ppe->l2_path_epoch;
++	}
++	/* Fence old queued hints as usual, while the verified disjoint
++	 * pending action can still perform its full fresh resolution.
++	 */
++	if (hw->pending)
++		hw->sample.observed.path_epoch = ppe->l2_path_epoch;
++	if (hw->detaching)
++		airoha_l2_queue_again_locked(q, 0);
++	return true;
++}
++
++static bool airoha_l2_scoped_change_locked(struct airoha_ppe *ppe,
++					   const u8 *addr, u32 br_idx, int wcid,
++					   enum airoha_l2_change_scope scope)
++{
++	/* Only a disjoint allocation can keep the live radio action.
++	 * Otherwise preserve the original wildcard PRE or exact final WCID.
++	 */
++	if (scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE ||
++	    scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_FINAL) {
++		bool disjoint = airoha_l2_unstarted_disjoint_locked(ppe, addr, wcid);
++
++		if (disjoint || scope == AIROHA_L2_CHANGE_WIFI_UNSTARTED_PRE)
++			wcid = -1;
++		scope = disjoint ? AIROHA_L2_CHANGE_WIFI_FORWARDING :
++				   AIROHA_L2_CHANGE_ADDR;
++	}
++	return airoha_l2_revoke_locked(ppe, addr, br_idx, wcid, scope, -1,
++				       NULL);
++}
++
++static bool airoha_l2_scoped_fdb_vid_locked(struct airoha_ppe *ppe,
++					    const u8 *addr, u32 br_idx, u16 vid)
++{
++	return airoha_l2_revoke_locked(ppe, addr, br_idx, -1,
++				       AIROHA_L2_CHANGE_ADDR, vid, NULL);
++}
++
++/* A known topology mutation changes every native bridge decision. The
++ * existing typed detach path keeps radio exposure while stopping the FE.
++ * If any owner cannot be identified, the caller retains global closure.
++ */
++static bool airoha_l2_topology_change_locked(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : NULL;
++	unsigned long i;
++	u32 bridge = 0;
++
++	lockdep_assert_held(&ppe_lock);
++	if (!hw || bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES))
++		return false;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
++		const struct airoha_l2_candidate *c =
++			hw->pending && !hw->rebinding && i == hw->sample.slot ?
++			&hw->sample.observed : &hw->owner[i].scope;
++
++		if (!c->br_idx || (bridge && bridge != c->br_idx))
++			return false;
++		bridge = c->br_idx;
++	}
++	return airoha_l2_scoped_change_locked(ppe, NULL, bridge, -1,
++					      AIROHA_L2_CHANGE_BR_DOMAIN_PRE);
++}
++
++static bool airoha_l2_scoped_aged_locked(struct airoha_ppe *ppe,
++					 const struct airoha_l2_hint *hint)
++{
++	return airoha_l2_revoke_locked(ppe, NULL, 0, -1, AIROHA_L2_CHANGE_ADDR,
++				       -1, hint);
++}
++
++static int airoha_l2_prechange_locked(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	int err;
++
++	if (!q)
++		return 0;
++	err = airoha_l2_hw_prechange_locked(q->hw);
++	airoha_l2_queue_again_locked(q, 0);
++	return err;
++}
++
++static int airoha_l2_policy_event(struct notifier_block *nb,
++				  unsigned long event, void *data)
++{
++	struct airoha_l2_queue *q =
++		container_of(nb, struct airoha_l2_queue, policy_nb);
++	int err;
++
++	spin_lock_bh(&ppe_lock);
++	err = airoha_l2_prechange_locked(q->ppe);
++	spin_unlock_bh(&ppe_lock);
++	return notifier_from_errno(err);
++}
++
++/* The worker can hold the last reference while the queue is stopping. */
++static void airoha_l2_quarantine_locked(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q = ppe->l2;
++	struct airoha_l2_hw *hw = q ? q->hw : ppe->l2_hw_detached;
++	unsigned long i;
++
++	if (!hw)
++		return;
++	hw->uncertain = true;
++	hw->closing = true;
++	hw->detaching = false;
++	ppe->l2_window = false;
++	ppe->l2_live = 0;
++	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES)
++		if (hw->owner[i].write_attempted)
++			hw->owner[i].state = AIROHA_L2_OWNER_UNCERTAIN;
++}
++
++/* The NPU has no radio TX completion fence. A previously exposed
++ * slot cannot be recycled across a same-boot restart.
++ */
++static int airoha_l2_recovery_allowed(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q;
++	struct airoha_l2_hw *hw;
++	int err = 0;
++
++	spin_lock_bh(&ppe_lock);
++	q = ppe->l2;
++	hw = q ? q->hw : NULL;
++	if (hw && !airoha_l2_hw_never_exposed_locked(hw))
++		err = -EBUSY;
++	spin_unlock_bh(&ppe_lock);
++	return err;
++}
++
++static int airoha_l2_recovery_flush(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q;
++	struct airoha_l2_hw *hw;
++	int err = 0;
++
++	spin_lock_bh(&ppe_lock);
++	q = ppe->l2;
++	hw = q ? q->hw : NULL;
++	if (!hw)
++		goto out;
++	if (!airoha_l2_hw_never_exposed_locked(hw)) {
++		err = -EIO;
++		goto out;
++	}
++	if (hw->window_cookie == U64_MAX) {
++		err = -EOVERFLOW;
++		goto out;
++	}
++	hw->window_cookie++;
++	bitmap_zero(hw->reserved, PPE_SRAM_NUM_ENTRIES);
++	memzero_explicit(hw->owner, PPE_SRAM_NUM_ENTRIES * sizeof(*hw->owner));
++	bitmap_zero(q->pending, PPE_SRAM_NUM_ENTRIES);
++	hw->frozen = false;
++	hw->closing = false;
++	hw->uncertain = false;
++	hw->pending = AIROHA_L2_PUBLISH_NONE;
++	hw->rebinding = false;
++	hw->detaching = false;
++	hw->idle_ready = false;
++	hw->drain_waiting = false;
++	ppe->l2_window = false;
++	ppe->l2_live = 0;
++out:
++	spin_unlock_bh(&ppe_lock);
++	return err;
++}
++
++static void airoha_l2_queue_init(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q;
++
++	q = kvzalloc(struct_size(q, slot, PPE_SRAM_NUM_ENTRIES), GFP_KERNEL);
++	if (!q)
++		return;
++	q->ppe = ppe;
++	INIT_DELAYED_WORK(&q->work, airoha_l2_work);
++	q->hw = airoha_l2_hw_alloc(ppe);
++	q->policy_nb.notifier_call = airoha_l2_policy_event;
++	if (!q->hw || net_ap_native_policy_register(&q->policy_nb)) {
++		kvfree(q->hw);
++		kvfree(q);
++		return;
++	}
++
++	spin_lock_bh(&ppe_lock);
++	ppe->l2 = q;
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void airoha_l2_queue_shutdown(struct airoha_ppe *ppe)
++{
++	struct airoha_l2_queue *q;
++
++	spin_lock_bh(&ppe_lock);
++	q = ppe->l2;
++	if (q) {
++		airoha_l2_prechange_locked(ppe);
++		/* Keep the owner records until device teardown proves
++		 * supplier stopped and FE lookups disabled.
++		 */
++		ppe->l2_hw_detached = q->hw;
++		ppe->l2_window = false;
++	}
++	ppe->l2 = NULL; /* prevents producer and worker requeue */
++	spin_unlock_bh(&ppe_lock);
++	if (q) {
++		net_ap_native_policy_unregister(&q->policy_nb);
++		cancel_delayed_work_sync(&q->work);
++		kvfree(q);
++	}
++}
++
++static void airoha_l2_detached_free(struct airoha_ppe *ppe)
++{
++	kvfree(ppe->l2_hw_detached);
++	ppe->l2_hw_detached = NULL;
++}
