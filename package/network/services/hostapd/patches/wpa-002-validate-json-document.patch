@@ -1,0 +1,143 @@
+diff --git a/src/utils/json.c b/src/utils/json.c
+--- a/src/utils/json.c
++++ b/src/utils/json.c
+@@ -7,6 +7,7 @@
+  */
+ 
+ #include "includes.h"
++#include <limits.h>
+ 
+ #include "common.h"
+ #include "base64.h"
+@@ -146,6 +147,8 @@
+ 			}
+ 			break;
+ 		default:
++			if ((unsigned char) *pos < 0x20)
++				goto fail;
+ 			*spos++ = *pos;
+ 			break;
+ 		}
+@@ -157,43 +160,44 @@
+ }
+ 
+ 
++static bool json_digit(char c)
++{
++	return c >= '0' && c <= '9';
++}
++
++
+ static size_t json_get_number_len(const char *json_pos, const char *end,
+ 				  bool *is_double)
+ {
+ 	const char *pos = json_pos;
+-	size_t len;
+-
+-	for (; pos < end; pos++) {
+-		switch (*pos) {
+-		case '.':
+-		case 'e':
+-		case 'E':
+-			*is_double = true;
+-		case '-':
+-		case '0':
+-		case '1':
+-		case '2':
+-		case '3':
+-		case '4':
+-		case '5':
+-		case '6':
+-		case '7':
+-		case '8':
+-		case '9':
+-			continue;
+-		default:
+-			pos--;
+-			break;
+-		}
+-		break;
+-	}
+-	if (pos == end)
+-		pos--;
+-	if (pos < json_pos)
++
++	if (*pos == '-')
++		pos++;
++	if (pos == end || !json_digit(*pos))
+ 		return 0;
+-	len = pos - json_pos + 1;
+-
+-	return len;
++	if (*pos++ != '0') {
++		while (pos < end && json_digit(*pos))
++			pos++;
++	}
++	if (pos < end && *pos == '.') {
++		*is_double = true;
++		pos++;
++		if (pos == end || !json_digit(*pos))
++			return 0;
++		while (pos < end && json_digit(*pos))
++			pos++;
++	}
++	if (pos < end && (*pos == 'e' || *pos == 'E')) {
++		*is_double = true;
++		pos++;
++		if (pos < end && (*pos == '+' || *pos == '-'))
++			pos++;
++		if (pos == end || !json_digit(*pos))
++			return 0;
++		while (pos < end && json_digit(*pos))
++			pos++;
++	}
++	return pos - json_pos;
+ }
+ 
+ 
+@@ -209,7 +213,7 @@
+ 	str[len] = '\0';
+ 
+ 	*ret_val = strtod(str, &endptr);
+-	if (endptr == str) {
++	if (endptr == str || *endptr) {
+ 		os_free(str);
+ 		return -1;
+ 	}
+@@ -221,7 +225,8 @@
+ 
+ static int json_parse_number(const char **json_pos, size_t len, int *ret_val)
+ {
+-	char *str;
++	char *str, *endptr;
++	long number;
+ 
+ 	str = os_malloc(len + 1);
+ 	if (!str)
+@@ -229,7 +234,14 @@
+ 	os_memcpy(str, *json_pos, len);
+ 	str[len] = '\0';
+ 
+-	*ret_val = atoi(str);
++	errno = 0;
++	number = strtol(str, &endptr, 10);
++	if (errno == ERANGE || endptr == str || *endptr ||
++	    number < INT_MIN || number > INT_MAX) {
++		os_free(str);
++		return -1;
++	}
++	*ret_val = number;
+ 	os_free(str);
+ 	*json_pos += len - 1;
+ 	return 0;
+@@ -400,7 +412,9 @@
+ 			curr_token->state = JSON_WAITING_VALUE;
+ 			break;
+ 		case ',': /* member separator */
+-			if (!curr_token)
++			if (!curr_token || !curr_token->parent ||
++			    curr_token->parent->state != JSON_STARTED ||
++			    curr_token->state != JSON_COMPLETED)
+ 				goto fail;
+ 			curr_token->sibling = json_alloc_token(&tokens);
+ 			if (!curr_token->sibling)
