@@ -1,0 +1,67 @@
+Subject: [PATCH] dt-bindings: net: airoha: describe the NPU reset and DMA pool
+
+The MT7996 firmware needs DMA memory in the address range reachable by
+the NPU. Describe the pool and reset line alongside the existing
+firmware reservations.
+
+---
+--- a/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
++++ b/Documentation/devicetree/bindings/net/airoha,en7581-npu.yaml
+@@ -22,6 +22,10 @@ properties:
+   reg:
+     maxItems: 1
+ 
++  resets:
++    maxItems: 1
++    description: NPU subsystem reset used for watchdog recovery
++
+   interrupts:
+     items:
+       - description: mbox host irq line
+@@ -44,18 +48,42 @@ properties:
+     oneOf:
+       - items:
+           - description: NPU firmware binary region
++          - description: NPU coherent DMA pool within the first 1 GiB of DRAM
++        minItems: 1
+       - items:
+           - description: NPU firmware binary region
+           - description: NPU wlan offload RX buffers region
+           - description: NPU wlan offload TX buffers region
+           - description: NPU wlan offload TX packet identifiers region
++          - description: NPU wlan Block Ack buffers region or coherent DMA pool
++          - description: NPU coherent DMA pool within the first 1 GiB of DRAM
++        minItems: 4
+ 
+   memory-region-names:
++    oneOf:
++      - items:
++          - enum: [firmware, binary]
++          - const: dma
++        minItems: 1
++      - items:
++          - enum: [firmware, binary]
++          - const: pkt
++          - const: tx-pkt
++          - const: tx-bufid
++          - enum: [ba, dma]
++        minItems: 4
++      - items:
++          - enum: [firmware, binary]
++          - const: pkt
++          - const: tx-pkt
++          - const: tx-bufid
++          - const: ba
++          - const: dma
++
++  firmware-name:
+     items:
+-      - const: firmware
+-      - const: pkt
+-      - const: tx-pkt
+-      - const: tx-bufid
++      - description: NPU instruction firmware
++      - description: NPU data firmware
+ 
+ required:
+   - compatible

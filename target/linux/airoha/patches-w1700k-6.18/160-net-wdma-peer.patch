@@ -1,0 +1,36 @@
+Subject: [PATCH] net: carry the AP peer and key index in the WDMA path
+
+The 5 and 6 GHz radios share a WDMA lane. Pass the actual radio and peer
+identity with the station index so a cached action can be checked
+against the current pairwise key.
+
+---
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -883,6 +883,15 @@ enum net_device_path_type {
+ 	DEV_PATH_IEEE80211,
+ };
+ 
++/* Observed physical radio of a direct protected AP peer. These are
++ * not WDMA indices: Eagle 5GHz and 6GHz both use WDMA lane 1.
++ */
++enum net_device_mtk_native_radio {
++	DEV_PATH_MTK_NATIVE_RADIO_NONE,
++	DEV_PATH_MTK_NATIVE_RADIO_5GHZ,
++	DEV_PATH_MTK_NATIVE_RADIO_6GHZ,
++};
++
+ struct net_device_path {
+ 	enum net_device_path_type	type;
+ 	const struct net_device		*dev;
+@@ -912,6 +921,10 @@ struct net_device_path {
+ 			u16 wcid;
+ 			u8 bss;
+ 			u8 amsdu;
++			u8 peer[ETH_ALEN];
++			bool native_bridge_ok; /* validated three-address AP TX peer */
++			u8 native_protected_radio; /* actual protected single-link AP radio */
++			u8 native_key_idx; /* installed pairwise key index, not generation */
+ 		} mtk_wdma;
+ 	};
+ };
