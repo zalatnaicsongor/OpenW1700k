@@ -1,0 +1,32 @@
+Subject: [PATCH] firewall4: reserve bridged LAN2 for native learning
+
+Keep removal of an old bridge flowtable, but do not install its forwarding
+hook. Keep the inet hardware capability probe for other devices. The
+Airoha driver rejects flower programming while both banks serve L2.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -759,6 +759,11 @@
+ 			push(devices, ...resolve_wireless_ports(wireless, networks));
+ 		}
+ 
++		// Keep the bridge ingress free for native LAN2 learning. Leave
++		// routed LAN2 and unrelated inet offload devices alone.
++		if (fs.access('/sys/class/net/lan2/brport'))
++			devices = filter(devices, d => d != 'lan2');
++
+ 		devices = drop_covered_devices(sort(uniq(devices)));
+ 
+ 		// the same devices serve a hardware flowtable: the software path
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -507,7 +507,7 @@
+ delete flowtable bridge fw4 fb
+ {% endif %}
+ 
+-{% let bridge_devices = fw4.resolve_bridge_devices(flowtable_devices); %}
++{% let bridge_devices = []; %}
+ {% if (length(bridge_devices) > 0): %}
+ table bridge fw4 {
+ 	#

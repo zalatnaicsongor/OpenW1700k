@@ -1,0 +1,30 @@
+Subject: [PATCH] bridger: leave the W1700K AP bridge to the native path
+
+Use the existing device and flow exclusion so startup and reload make
+the same decision. Keep other blacklist entries and client mode.
+
+---
+--- a/ubus.c
++++ b/ubus.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <fnmatch.h>
++#include <string.h>
+ 
+ #include <libubox/kvlist.h>
+ #include <libubus.h>
+@@ -20,6 +21,13 @@
+ 	struct blob_attr *list, *cur;
+ 	const char *name;
+ 	int rem;
++
++	/* Exclude the stock AP bridge before the first TC attachment,
++	 * including during startup before UCI has reached ubus.
++	 */
++	if (!strcmp(dev->ifname, "lan2") || !strcmp(dev->ifname, "br-lan") ||
++	    (dev->master && !strcmp(dev->master->ifname, "br-lan")))
++		return true;
+ 
+ 	kvlist_for_each(&blacklist, name, list)
+ 		blobmsg_for_each_attr(cur, list, rem) {
