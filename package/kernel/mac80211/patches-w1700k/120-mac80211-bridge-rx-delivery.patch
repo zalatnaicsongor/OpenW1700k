@@ -1,0 +1,178 @@
+Subject: [PATCH] wifi: mac80211: expose accepted bridge RX witness
+
+diff --git a/include/net/mac80211.h b/include/net/mac80211.h
+--- a/include/net/mac80211.h
++++ b/include/net/mac80211.h
+@@ -1586,6 +1586,8 @@
+  * @RX_FLAG_AMPDU_DETAILS: A-MPDU details are known, in particular the reference
+  *	number (@ampdu_reference) must be populated and be a distinct number for
+  *	each A-MPDU
++ * @RX_FLAG_BRIDGE_HINT: Driver supplied a same-frame forwarding hint for
++ *	decapsulated data. This does not change RX validation.
+  * @RX_FLAG_AMPDU_LAST_KNOWN: last subframe is known, should be set on all
+  *	subframes of a single A-MPDU
+  * @RX_FLAG_AMPDU_IS_LAST: this subframe is the last subframe of the A-MPDU
+@@ -1665,7 +1667,7 @@
+ 	RX_FLAG_AMPDU_LAST_KNOWN	= BIT(12),
+ 	RX_FLAG_AMPDU_IS_LAST		= BIT(13),
+ 	RX_FLAG_AMPDU_DELIM_CRC_ERROR	= BIT(14),
+-	/* one free bit at 15 */
++	RX_FLAG_BRIDGE_HINT		= BIT(15),
+ 	RX_FLAG_MACTIME			= BIT(16) | BIT(17),
+ 	RX_FLAG_MACTIME_PLCP_START	= 1 << 16,
+ 	RX_FLAG_MACTIME_START		= 2 << 16,
+@@ -1734,6 +1736,11 @@
+  * @ack_tx_hwtstamp: Hardware timestamp for the ack TX in nanoseconds. Only
+  *	needed for Timing measurement and Fine timing measurement action frames.
+  *	Only reported by devices that have timestamping enabled.
++ * @bridge_rx: Driver values for %RX_FLAG_8023 data with %RX_FLAG_BRIDGE_HINT.
++ * @bridge_rx.slot: Received hardware slot
++ * @bridge_rx.wcid: Received station index
++ * @bridge_rx.key_idx: Received pairwise key index
++ * @bridge_rx.cipher: Driver RX cipher identifier
+  * @device_timestamp: arbitrary timestamp for the device, mac80211 doesn't use
+  *	it but can store it and pass it back to the driver for synchronisation
+  * @band: the active band when this frame was received
+@@ -1785,6 +1792,10 @@
+ 	union {
+ 		u64 boottime_ns;
+ 		ktime_t ack_tx_hwtstamp;
++		struct {
++			u16 slot, wcid;
++			u8 key_idx, cipher;
++		} bridge_rx;
+ 	};
+ 	u32 device_timestamp;
+ 	u32 ampdu_reference;
+@@ -4805,6 +4816,8 @@
+  *	This callback may sleep.
+  * @sta_set_4addr: Called to notify the driver when a station starts/stops using
+  *	4-address mode
++ * @sta_rx_bridge: Notify the driver of a decapsulated frame about to be
++ *	delivered to the bridge. Called under RCU. Must not sleep or retain skb.
+  * @sta_forwarding_changed: Synchronously revoke forwarding state before a
+  *	station changes AP VLAN or its AP forwarding policy changes. Bridge
+  *	path lookup is frozen throughout the change. This callback may sleep.
+@@ -5354,6 +5367,8 @@
+ 				   struct ieee80211_vif *vif);
+ 	void (*sta_set_4addr)(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta, bool enabled);
++	void (*sta_rx_bridge)(struct ieee80211_hw *hw, struct ieee80211_sta *sta,
++			      struct sk_buff *skb);
+ 	void (*sta_forwarding_changed)(struct ieee80211_hw *hw,
+ 				 struct ieee80211_sta *sta);
+ 	int (*set_sar_specs)(struct ieee80211_hw *hw,
+@@ -7226,6 +7241,18 @@
+ bool ieee80211_sta_tx_ptk_matches(struct ieee80211_sta *sta, u8 key_idx);
+ 
+ /**
++ * ieee80211_sta_ap_rx_identity - snapshot current AP station/key under RCU
++ * @sta: authorized direct AP peer
++ * @idx: driver RX pairwise key index
++ * @cipher: expected RX cipher, zero for current path lookup
++ * @color: on success, current key color (not hardware decryption generation)
++ *
++ * Return: current association time or zero on mismatch.
++ */
++u64 ieee80211_sta_ap_rx_identity(struct ieee80211_sta *sta, u8 idx,
++				  u32 cipher, u32 *color);
++
++/**
+  * ieee80211_sta_flow_prio - look up the user priority of a flow
+  *
+  * @pubsta: the station the flow is sent to
+diff --git a/net/mac80211/rx.c b/net/mac80211/rx.c
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -2890,7 +2890,20 @@
+ 		cfg80211_rx_control_port(dev, skb, noencrypt, rx->link_id);
+ 		dev_kfree_skb(skb);
+ 	} else {
++		struct ieee80211_rx_status *status = IEEE80211_SKB_RXCB(skb);
+ 		struct ethhdr *ehdr = (void *)skb_mac_header(skb);
++
++		/* Observe only the ordinary local delivery path. */
++		if (unlikely(status->flag & RX_FLAG_BRIDGE_HINT) &&
++		    (status->flag & RX_FLAG_8023) && rx->local->ops->sta_rx_bridge &&
++		    rx->sta && !rx->key && rx->sta->sdata == sdata &&
++		    skb->dev == dev && netif_is_bridge_port(dev) &&
++		    !skb_vlan_tag_present(skb) && !eth_type_vlan(ehdr->h_proto) &&
++		    skb->protocol != sdata->control_port_protocol &&
++		    skb->protocol != htons(ETH_P_PREAUTH) && skb->protocol != htons(ETH_P_TDLS) &&
++		    is_valid_ether_addr(ehdr->h_dest) &&
++		    ether_addr_equal(ehdr->h_source, rx->sta->sta.addr))
++			rx->local->ops->sta_rx_bridge(&rx->local->hw, &rx->sta->sta, skb);
+ 
+ 		memset(skb->cb, 0, sizeof(skb->cb));
+ 
+@@ -5117,34 +5130,59 @@
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_ap_bridge_dev);
+ 
+-bool ieee80211_sta_tx_ptk_matches(struct ieee80211_sta *pubsta, u8 key_idx)
+-{
+-	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++static struct ieee80211_key *ieee80211_sta_hw_ptk(struct sta_info *sta, u8 idx)
++{
+ 	struct ieee80211_key *key;
+-	u8 idx = READ_ONCE(sta->ptk_idx);
+ 	unsigned int flags;
+ 
+-	if (idx != key_idx || idx >= ARRAY_SIZE(sta->ptk) ||
++	if (idx >= ARRAY_SIZE(sta->ptk) ||
+ 	    idx == INVALID_PTK_KEYIDX)
+-		return false;
++		return NULL;
+ 	key = rcu_dereference(sta->ptk[idx]);
+ 	if (!key || key->sta != sta || key->conf.keyidx != idx ||
+ 	    !(READ_ONCE(key->conf.flags) & IEEE80211_KEY_FLAG_PAIRWISE))
+-		return false;
++		return NULL;
+ 	flags = READ_ONCE(key->flags);
+ 	if (!(flags & KEY_FLAG_UPLOADED_TO_HARDWARE) || (flags & KEY_FLAG_TAINTED))
+-		return false;
++		return NULL;
+ 	switch (key->conf.cipher) {
+ 	case WLAN_CIPHER_SUITE_CCMP:
+ 	case WLAN_CIPHER_SUITE_CCMP_256:
+ 	case WLAN_CIPHER_SUITE_GCMP:
+ 	case WLAN_CIPHER_SUITE_GCMP_256:
+-		return true;
++		return key;
+ 	default:
+-		return false;
+-	}
++		return NULL;
++	}
++}
++
++bool ieee80211_sta_tx_ptk_matches(struct ieee80211_sta *pubsta, u8 key_idx)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++
++	return READ_ONCE(sta->ptk_idx) == key_idx && ieee80211_sta_hw_ptk(sta, key_idx);
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_tx_ptk_matches);
++
++u64 ieee80211_sta_ap_rx_identity(struct ieee80211_sta *pubsta, u8 idx,
++				  u32 cipher, u32 *color)
++{
++	struct sta_info *sta = container_of(pubsta, struct sta_info, sta);
++	struct ieee80211_fast_rx *fast = rcu_dereference(sta->fast_rx);
++	struct ieee80211_key *key;
++
++	if (!fast || idx >= 4 || !ieee80211_sta_ap_bridge_dev(pubsta))
++		return 0;
++
++	/* Decap has no rx->key. Use the actual RX index, not ptk_idx. */
++	key = ieee80211_sta_hw_ptk(sta, idx);
++	if (!fast->key || !key || !key->color || fast->icv_len != key->conf.icv_len ||
++	    (cipher && cipher != key->conf.cipher))
++		return 0;
++	*color = key->color;
++	return READ_ONCE(sta->assoc_at);
++}
++EXPORT_SYMBOL_GPL(ieee80211_sta_ap_rx_identity);
+ 
+ void ieee80211_clear_fast_rx(struct sta_info *sta)
+ {

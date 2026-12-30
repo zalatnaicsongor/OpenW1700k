@@ -1,0 +1,121 @@
+Subject: [PATCH] net: bridge: validate the direction of native AP forwarding
+
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -505,20 +505,23 @@
+ }
+ #endif
+ 
+-/* The downstream action bypasses the selected WLAN netdev's qdisc.
+- * Ordinary mac80211 noqueue has no enqueue callback. Any actual software
+- * queue discipline must receive its packets (e.g. explicit shaping).
++/* Hardware skips the output qdisc. Allow the ordinary AP noqueue and
++ * the wired device's default queues, not an explicit shaper.
+  */
+-static bool br_ap_wifi_qdisc_policy_rcu(const struct net_device *dev)
+-{
+-	if (!dev->ieee80211_ptr)
+-		return false;
+-
++static bool br_ap_qdisc_policy_rcu(const struct net_device *dev)
++{
++	const struct Qdisc *q;
++
++	if (!dev->ieee80211_ptr) {
++		q = rcu_dereference(dev->qdisc);
++		if (!q || q->handle)
++			return true;
++	}
+ 	for (unsigned int i = 0; i < dev->num_tx_queues; i++) {
+-		const struct Qdisc *q;
+-
+ 		q = rcu_dereference(netdev_get_tx_queue(dev, i)->qdisc);
+-		if (!q || READ_ONCE(q->enqueue))
++		if (!q || (READ_ONCE(q->enqueue) &&
++			   (dev->ieee80211_ptr || q->handle ||
++			    q->ops != get_default_qdisc_ops(dev, i))))
+ 			return true;
+ 	}
+ 	return false;
+@@ -540,7 +543,7 @@
+ 	if (rcu_access_pointer(out->nf_hooks_egress))
+ 		return false;
+ #endif
+-	if (rcu_access_pointer(in->xdp_prog) || br_ap_wifi_qdisc_policy_rcu(out))
++	if (rcu_access_pointer(in->xdp_prog) || br_ap_qdisc_policy_rcu(out))
+ 		return false;
+ #ifdef CONFIG_NET_XGRESS
+ 	if (br_ap_xgress_policy_rcu(rcu_dereference(in->tcx_ingress)) ||
+@@ -576,7 +579,7 @@
+ }
+ 
+ #if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
+-static bool br_ap_vlan_port_rcu(const struct net_device *dev, u16 vid, bool access)
++static bool br_ap_vlan_port_rcu(const struct net_device *dev, u16 vid, bool egress)
+ {
+ 	const struct net_bridge_port *p = br_port_get_check_rcu(dev);
+ 	struct net_bridge_vlan_group *vg;
+@@ -594,14 +597,15 @@
+ 					 BR_VLFLAG_NEIGH_FORWARD_GRAT_ENABLED)) ||
+ 	    rcu_access_pointer(v->tinfo.tunnel_dst))
+ 		return false;
+-	if (access && (READ_ONCE(vg->num_vlans) != 1 ||
+-		       br_vlan_get_pvid_state(vg) != BR_STATE_FORWARDING))
+-		return false;
+-
+-	/* UNTAGGED governs egress, not tagged input. Keep non-PVID input. */
+-	if (!access)
+-		return br_get_pvid(vg) != vid;
+-	return br_get_pvid(vg) == vid &&
++	/* A wired trunk may receive a tag even if it strips on egress.
++	 * In the reverse direction require actual tagged output.
++	 */
++	if (!dev->ieee80211_ptr)
++		return br_get_pvid(vg) != vid &&
++		       (!egress || !(READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED));
++	return READ_ONCE(vg->num_vlans) == 1 &&
++	       br_vlan_get_pvid_state(vg) == BR_STATE_FORWARDING &&
++	       br_get_pvid(vg) == vid &&
+ 	       !!(READ_ONCE(v->flags) & BRIDGE_VLAN_INFO_UNTAGGED);
+ }
+ 
+@@ -621,8 +625,9 @@
+ }
+ #endif
+ 
+-/* Flat bridges can have sibling APs on the same radio. For tagged
+- * traffic the two endpoints must be the only ports in this VID.
++/* Downstream allows sibling APs on the same radio. Upstream must
++ * have one AP (its untagged hardware key precedes PVID assignment).
++ * For tagged traffic neither direction allows another target-VID port.
+  */
+ static bool br_ap_path_rcu(const struct net_device *dev,
+ 			   const struct net_device *in, const struct net_device *out,
+@@ -634,7 +639,7 @@
+ 	struct net_bridge *br;
+ 
+ 	if (!static_branch_unlikely(&br_ap_watch) || vid >= VLAN_VID_MASK ||
+-	    !in || !out || in == out || in->ieee80211_ptr || !out->ieee80211_ptr ||
++	    !in || !out || in == out || !!in->ieee80211_ptr == !!out->ieee80211_ptr ||
+ 	    is_vlan_dev(in) || is_vlan_dev(out) || !src || !dst ||
+ 	    !is_valid_ether_addr(src) || !is_valid_ether_addr(dst) ||
+ 	    ether_addr_equal(src, dst) || !br_ap_domain_rcu(dev, vid) ||
+@@ -657,14 +662,15 @@
+ 		else if (p->dev == out)
+ 			have_out = true;
+ 		else if (!vid) {
+-			if (!br_ap_other_ap_member_rcu(p->dev, out))
++			if (in->ieee80211_ptr || !br_ap_other_ap_member_rcu(p->dev, out))
+ 				return false;
+ 		}
+ #if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
+ 		else {
+ 			struct net_bridge_vlan_group *vg = nbp_vlan_group_rcu(p);
+ 
+-			if (vg && br_vlan_find(vg, vid))
++			if ((in->ieee80211_ptr && p->dev->ieee80211_ptr) ||
++			    (vg && br_vlan_find(vg, vid)))
+ 				return false;
+ 		}
+ #endif

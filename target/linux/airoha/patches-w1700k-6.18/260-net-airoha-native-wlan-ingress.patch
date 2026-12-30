@@ -1,0 +1,652 @@
+Subject: [PATCH] net: airoha: resolve protected wireless source for native L2
+
+diff --git a/drivers/net/ethernet/airoha/airoha_eth.h b/drivers/net/ethernet/airoha/airoha_eth.h
+--- a/drivers/net/ethernet/airoha/airoha_eth.h
++++ b/drivers/net/ethernet/airoha/airoha_eth.h
+@@ -580,6 +580,7 @@
+ };
+ 
+ struct airoha_wdma_info {
++	struct net_device_path_mtk_rx rx;
+ 	bool native_bridge_ok;
+ 	u8 native_protected_radio;
+ 	u8 native_key_idx;
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_hw.h b/drivers/net/ethernet/airoha/airoha_l2_hw.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_hw.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_hw.h
+@@ -44,7 +44,7 @@
+ 
+ 		if (o->radio_state != AIROHA_L2_RADIO_CURRENT &&
+ 		    (o->scope.wifi.wcid == c->wifi.wcid ||
+-		     ether_addr_equal(o->scope.wifi.peer, c->dst)))
++		     ether_addr_equal(o->scope.wifi.peer, c->wifi.peer)))
+ 			return true;
+ 	}
+ 	return false;
+@@ -525,16 +525,21 @@
+ 							   &learned, jiffies))
+ 		goto staged;
+ 
+-	data = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f) |
+-	       FIELD_PREP(AIROHA_FOE_ACTDP, c->wifi.bss);
+-	ib2 = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f) |
+-	      FIELD_PREP(AIROHA_FOE_IB2_NBQ, c->wifi.idx) |
+-	      FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_CDM4);
+-	etype = FIELD_PREP(AIROHA_FOE_MAC_WDMA_BAND, c->wifi.idx) |
+-		FIELD_PREP(AIROHA_FOE_MAC_WDMA_WCID, c->wifi.wcid);
+-	err = airoha_l2_encode_untagged_egress(&post, &learned,
+-					       airoha_ppe_get_timestamp(ppe),
+-					       data, ib2, etype, !!c->vid);
++	if (fresh.upstream) {
++		err = airoha_l2_encode_wired(&post, &learned, airoha_ppe_get_timestamp(ppe),
++					    fresh.wired_data, fresh.wired_ib2, fresh.vid);
++	} else {
++		data = FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f) |
++		       FIELD_PREP(AIROHA_FOE_ACTDP, c->wifi.bss);
++		ib2 = FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f) |
++		      FIELD_PREP(AIROHA_FOE_IB2_NBQ, c->wifi.idx) |
++		      FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_CDM4);
++		etype = FIELD_PREP(AIROHA_FOE_MAC_WDMA_BAND, c->wifi.idx) |
++			FIELD_PREP(AIROHA_FOE_MAC_WDMA_WCID, c->wifi.wcid);
++		err = airoha_l2_encode_untagged_egress(&post, &learned,
++						       airoha_ppe_get_timestamp(ppe),
++						       data, ib2, etype, !!c->vid);
++	}
+ 	if (err)
+ 		goto abort;
+ 	if (hw->rebinding ?
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_owner.h b/drivers/net/ethernet/airoha/airoha_l2_owner.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_owner.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_owner.h
+@@ -1,4 +1,26 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
++/* The CPU sample identifies a current protected key. Autonomous hits
++ * also require the supplier to enforce integrity and replay before PPE.
++ */
++static bool airoha_l2_rx_valid(const struct net_device_path_mtk_rx *rx)
++{
++	return rx && rx->assoc_at && rx->radio == DEV_PATH_MTK_NATIVE_RADIO_5GHZ &&
++	       rx->key_idx < 4 && rx->key_color;
++}
++
++static bool airoha_l2_action_ok(const struct airoha_l2_candidate *c)
++{
++	const struct airoha_wdma_info *wifi = &c->wifi;
++
++	if (c->upstream)
++		return airoha_l2_rx_valid(&wifi->rx) && wifi->rx.wcid == wifi->wcid &&
++		       wifi->idx == 1 && !c->wire_vid && c->vid < VLAN_VID_MASK &&
++		       ether_addr_equal(wifi->peer, c->src) &&
++		       airoha_l2_gdm4_fits(c->wired_data, c->wired_ib2);
++	return c->wire_vid == c->vid && airoha_ap_wdma_action_fits(wifi, c->dst) &&
++	       airoha_native_wdma_protected(wifi);
++}
++
+ static bool airoha_l2_admit(const struct airoha_l2_candidate *c,
+ 			    unsigned long now)
+ {
+@@ -8,10 +30,9 @@
+ 	    !time_after(c->fdb_until, now))
+ 		return false;
+ 	if (!is_valid_ether_addr(c->src) || !is_valid_ether_addr(c->dst) ||
+-	    ether_addr_equal(c->src, c->dst) ||
+-	    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
+-		return false;
+-	return c->ipv4 && airoha_native_wdma_protected(&c->wifi);
++	    ether_addr_equal(c->src, c->dst))
++		return false;
++	return c->ipv4 && airoha_l2_action_ok(c);
+ }
+ 
+ enum airoha_l2_owner_state {
+@@ -59,15 +80,17 @@
+ static bool airoha_l2_same_station(const struct airoha_l2_candidate *a,
+ 				   const struct airoha_l2_candidate *b)
+ {
+-	return airoha_l2_same_path(a, b) && a->wifi.native_bridge_ok &&
+-	       b->wifi.native_bridge_ok && a->wifi.wcid == b->wifi.wcid &&
+-	       a->wifi.idx == b->wifi.idx && a->wifi.bss == b->wifi.bss &&
++	if (!airoha_l2_same_path(a, b) || a->ipv4 != b->ipv4 ||
++	    a->wifi.wcid != b->wifi.wcid || a->wifi.idx != b->wifi.idx ||
++	    a->wifi.bss != b->wifi.bss || !ether_addr_equal(a->wifi.peer, b->wifi.peer))
++		return false;
++	if (a->upstream)
++		return airoha_l2_same_rx(&a->wifi.rx, &b->wifi.rx) &&
++		       a->wired_data == b->wired_data && a->wired_ib2 == b->wired_ib2;
++	return a->wifi.native_bridge_ok && b->wifi.native_bridge_ok &&
+ 	       a->wifi.queue == b->wifi.queue &&
+-	       a->wifi.native_protected_radio ==
+-		       b->wifi.native_protected_radio &&
+-	       a->wifi.native_key_idx == b->wifi.native_key_idx &&
+-	       a->ipv4 == b->ipv4 &&
+-	       ether_addr_equal(a->wifi.peer, b->wifi.peer);
++	       a->wifi.native_protected_radio == b->wifi.native_protected_radio &&
++	       a->wifi.native_key_idx == b->wifi.native_key_idx;
+ }
+ 
+ static bool airoha_l2_learned_key(const struct airoha_foe_entry *learned,
+@@ -92,7 +115,7 @@
+ 				    const struct airoha_foe_entry *learned,
+ 				    const struct airoha_foe_entry *post)
+ {
+-	return airoha_l2_learned_key(learned, c->src, c->dst, c->vid) &&
++	return airoha_l2_learned_key(learned, c->src, c->dst, c->wire_vid) &&
+ 	       !memcmp(&learned->native_l2, &post->native_l2,
+ 		       offsetof(struct airoha_native_l2, reserved));
+ }
+@@ -111,13 +134,18 @@
+ {
+ 	struct airoha_foe_entry expected;
+ 
+-	if (!airoha_l2_same_station(c, &sample->observed) ||
++	if (!airoha_l2_action_ok(c) || !airoha_l2_same_station(c, &sample->observed) ||
+ 	    !airoha_l2_learned_image(c, &sample->learned, post) ||
+ 	    !airoha_l2_learned_image(c, learned, post) ||
+-	    !airoha_l2_same_key(&sample->learned, learned) ||
+-	    !airoha_ap_wdma_action_matches(
+-		    &c->wifi, c->dst, post->native_l2.data, post->native_l2.ib2,
+-		    post->native_l2.etype))
++	    !airoha_l2_same_key(&sample->learned, learned))
++		return false;
++	if (c->upstream)
++		return !airoha_l2_encode_wired(&expected, learned,
++			FIELD_GET(AIROHA_FOE_IB1_BIND_TIMESTAMP, post->ib1),
++			c->wired_data, c->wired_ib2, c->vid) &&
++		       !memcmp(&expected, post, sizeof(expected));
++	if (!airoha_ap_wdma_action_matches(&c->wifi, c->dst, post->native_l2.data,
++					   post->native_l2.ib2, post->native_l2.etype))
+ 		return false;
+ 
+ 	/* Compare the whole action, including reserved bits and VLAN rewrite. */
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_path.h b/drivers/net/ethernet/airoha/airoha_l2_path.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_path.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_path.h
+@@ -3,7 +3,7 @@
+ 
+ static int airoha_l2_find_path_locked(struct airoha_ppe *ppe,
+ 				      u32 ingress_ifindex, const u8 *src,
+-				      const u8 *dst, u16 vid,
++				      const u8 *dst, u16 *vid, bool upstream,
+ 				      struct net_device **bridge,
+ 				      struct net_device **egress)
+ {
+@@ -13,23 +13,28 @@
+ 	lockdep_assert_held(&ppe_lock);
+ 	if (!ingress_ifindex || !is_valid_ether_addr(src) ||
+ 	    !is_valid_ether_addr(dst) || ether_addr_equal(src, dst) ||
+-	    vid >= VLAN_VID_MASK)
++	    *vid >= VLAN_VID_MASK || (upstream && *vid))
+ 		return -EINVAL;
+ 	in = dev_get_by_index_rcu(&init_net, ingress_ifindex);
+ 	if (!in || netdev_uses_dsa(in) || is_vlan_dev(in) ||
+-	    airoha_ap_is_wifi(in))
+-		return -EOPNOTSUPP;
+-	gdm = netdev_priv(in);
++	    airoha_ap_is_wifi(in) != upstream)
++		return -EOPNOTSUPP;
++	br = netdev_master_upper_dev_get_rcu(in);
++	if (!br || !netif_is_bridge_master(br))
++		return -ESTALE;
++	if (upstream && br_vlan_enabled(br) &&
++	    (br_vlan_get_pvid_rcu(in, vid) || !*vid || *vid >= VLAN_VID_MASK))
++		return -EOPNOTSUPP;
++	if (br_fdb_find_port(br, src, *vid) != in)
++		return -ESTALE;
++	out = br_fdb_find_port(br, dst, *vid);
++	if (!out || out == in || airoha_ap_is_wifi(out) == upstream ||
++	    is_vlan_dev(out) || netdev_uses_dsa(out))
++		return -EOPNOTSUPP;
++	gdm = netdev_priv(upstream ? out : in);
+ 	if (!airoha_is_valid_gdm_dev(ppe->eth, gdm) ||
+-	    gdm->port->id != AIROHA_GDM4_IDX || gdm->port->devs[0] != gdm)
+-		return -EOPNOTSUPP;
+-	br = netdev_master_upper_dev_get_rcu(in);
+-	if (!br || !netif_is_bridge_master(br) ||
+-	    br_fdb_find_port(br, src, vid) != in)
+-		return -ESTALE;
+-	out = br_fdb_find_port(br, dst, vid);
+-	if (!out || out == in || !airoha_ap_is_wifi(out) || is_vlan_dev(out) ||
+-	    netdev_uses_dsa(out))
++	    gdm->port->id != AIROHA_GDM4_IDX || gdm->port->devs[0] != gdm ||
++	    (upstream && !airoha_is_lan_gdm_dev(gdm)))
+ 		return -EOPNOTSUPP;
+ 	*bridge = br;
+ 	*egress = out;
+@@ -39,22 +44,24 @@
+ /* Snapshots expire when either dynamic FDB entry ages out. */
+ struct airoha_l2_candidate {
+ 	u8 src[ETH_ALEN], dst[ETH_ALEN];
+-	u16 vid;
++	u16 vid, wire_vid;
+ 	u32 br_idx, in_idx, out_idx, npu_generation;
+-	bool ipv4;
++	bool ipv4, upstream;
++	u32 wired_data, wired_ib2;
+ 	u64 path_epoch, policy_epoch;
+ 	unsigned long fdb_until;
+ 	struct airoha_wdma_info wifi;
+ };
+ 
+ static int airoha_l2_snapshot_locked(struct airoha_ppe *ppe, u32 ingress,
+-				     const u8 *src, const u8 *dst, u16 vid,
+-				     bool frozen, struct net_device **wifi_dev,
++				     const u8 *src, const u8 *dst, u16 wire_vid,
++				     bool upstream, bool frozen, struct net_device **wifi_dev,
+ 				     struct airoha_l2_candidate *c)
+ {
+ 	struct net_device *in, *out, *br;
+ 	struct airoha_npu *npu;
+ 	unsigned long deadline;
++	u16 vid = wire_vid;
+ 	int err;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+@@ -68,8 +75,8 @@
+ 	npu = rcu_dereference(ppe->eth->npu);
+ 	if (!npu || npu != READ_ONCE(ppe->npu) || !airoha_npu_is_online(npu))
+ 		return -ENODEV;
+-	err = airoha_l2_find_path_locked(ppe, ingress, src, dst, vid, &br,
+-					 &out);
++	err = airoha_l2_find_path_locked(ppe, ingress, src, dst, &vid, upstream,
++					 &br, &out);
+ 	if (err)
+ 		return err;
+ 	in = dev_get_by_index_rcu(&init_net, ingress);
+@@ -77,6 +84,8 @@
+ 		return -ESTALE;
+ 	*c = (struct airoha_l2_candidate){
+ 		.vid = vid,
++		.wire_vid = wire_vid,
++		.upstream = upstream,
+ 		.br_idx = br->ifindex,
+ 		.in_idx = ingress,
+ 		.out_idx = out->ifindex,
+@@ -87,7 +96,7 @@
+ 	};
+ 	ether_addr_copy(c->src, src);
+ 	ether_addr_copy(c->dst, dst);
+-	*wifi_dev = out;
++	*wifi_dev = upstream ? in : out;
+ 	return 0;
+ }
+ 
+@@ -96,6 +105,7 @@
+ {
+ 	return a->br_idx == b->br_idx && a->in_idx == b->in_idx &&
+ 	       a->out_idx == b->out_idx && a->vid == b->vid &&
++	       a->wire_vid == b->wire_vid && a->upstream == b->upstream &&
+ 	       a->npu_generation == b->npu_generation &&
+ 	       a->path_epoch == b->path_epoch &&
+ 	       a->policy_epoch == b->policy_epoch &&
+@@ -103,9 +113,46 @@
+ 	       ether_addr_equal(a->dst, b->dst);
+ }
+ 
++static bool airoha_l2_same_rx(const struct net_device_path_mtk_rx *a,
++			       const struct net_device_path_mtk_rx *b)
++{
++	return a->assoc_at == b->assoc_at && a->key_color == b->key_color &&
++	       a->wcid == b->wcid && a->key_idx == b->key_idx && a->radio == b->radio;
++}
++
++/* Only a direct GDM4 channel/queue zero action is represented. Derive
++ * the action, not the generic row layout, from the normal resolver.
++ */
++static bool airoha_l2_wired_action(struct airoha_ppe *ppe,
++				   struct airoha_l2_candidate *c)
++{
++	struct net_device *wired = dev_get_by_index_rcu(&init_net, c->out_idx);
++	struct airoha_foe_entry generic;
++	struct airoha_flow_data data = {};
++
++	if (!wired)
++		return false;
++	ether_addr_copy(data.eth.h_source, c->src);
++	ether_addr_copy(data.eth.h_dest, c->dst);
++	if (c->vid) {
++		data.vlan.num = 1;
++		data.vlan.hdr[0].id = c->vid;
++		data.vlan.hdr[0].proto = htons(ETH_P_8021Q);
++	}
++	if (airoha_ppe_foe_entry_prepare(ppe->eth, &generic, wired,
++					 PPE_PKT_TYPE_BRIDGE, &data, 0, 0) ||
++	    generic.bridge.l2.common.etype || generic.bridge.l2.common.vlan1 != c->vid ||
++	    generic.bridge.l2.common.vlan2 || !(generic.bridge.ib2 & AIROHA_FOE_IB2_FAST_PATH))
++		return false;
++	c->wired_data = generic.bridge.data;
++	c->wired_ib2 = generic.bridge.ib2 & ~AIROHA_FOE_IB2_FAST_PATH;
++	return airoha_l2_gdm4_fits(c->wired_data, c->wired_ib2);
++}
++
+ /* Recheck the bridge path after dropping ppe_lock for the WDMA lookup. */
+ static int airoha_l2_resolve(struct airoha_ppe *ppe, u32 ingress, const u8 *src,
+-			     const u8 *dst, u16 vid, bool frozen,
++			     const u8 *dst, u16 wire_vid,
++			     const struct net_device_path_mtk_rx *rx, bool frozen,
+ 			     struct airoha_l2_candidate *out)
+ {
+ 	struct airoha_l2_candidate before, after;
+@@ -117,18 +164,21 @@
+ 	lockdep_assert_held(&flow_offload_mutex);
+ 	rcu_read_lock();
+ 	spin_lock_bh(&ppe_lock);
+-	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, vid, frozen,
++	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, wire_vid, !!rx, frozen,
+ 					&dev, &before);
+ 	spin_unlock_bh(&ppe_lock);
+ 	if (err)
+ 		goto done;
+-	err = airoha_ppe_get_wdma_info(dev, dst, &wifi);
+-	if (err || wifi.idx != 1 || !airoha_ap_wdma_action_fits(&wifi, dst)) {
++	err = airoha_ppe_get_wdma_info(dev, rx ? src : dst, &wifi);
++	if (err || wifi.idx != 1 ||
++	    (rx ? !airoha_l2_same_rx(rx, &wifi.rx) || wifi.wcid != rx->wcid ||
++		  !ether_addr_equal(wifi.peer, src) :
++		  !airoha_ap_wdma_action_fits(&wifi, dst))) {
+ 		err = err ?: -EOPNOTSUPP;
+ 		goto done;
+ 	}
+ 	spin_lock_bh(&ppe_lock);
+-	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, vid, frozen,
++	err = airoha_l2_snapshot_locked(ppe, ingress, src, dst, wire_vid, !!rx, frozen,
+ 					&now, &after);
+ 	if (!err && (now != dev || !airoha_l2_same_path(&before, &after)))
+ 		err = -ESTALE;
+@@ -148,6 +198,8 @@
+ 		}
+ 	}
+ 	spin_unlock_bh(&ppe_lock);
++	if (!err && rx && !airoha_l2_wired_action(ppe, out))
++		err = -EOPNOTSUPP;
+ done:
+ 	rcu_read_unlock();
+ 	return err;
+@@ -160,7 +212,8 @@
+ 	int err;
+ 
+ 	err = airoha_l2_resolve(ppe, prior->in_idx, prior->src, prior->dst,
+-				prior->vid, true, fresh);
++				prior->wire_vid,
++				prior->upstream ? &prior->wifi.rx : NULL, true, fresh);
+ 	if (!err)
+ 		fresh->ipv4 = prior->ipv4;
+ 	return err;
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_queue.h b/drivers/net/ethernet/airoha/airoha_l2_queue.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_queue.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_queue.h
+@@ -5,9 +5,10 @@
+ #include "airoha_l2_hw.h"
+ 
+ struct airoha_l2_hint {
++	struct net_device_path_mtk_rx rx;
+ 	u8 src[ETH_ALEN], dst[ETH_ALEN];
+ 	u32 ingress, npu_generation;
+-	u16 vid;
++	u16 wire_vid;
+ 	bool ipv4;
+ 	u32 learned_slot;
+ 	struct airoha_foe_entry learned;
+@@ -69,7 +70,7 @@
+ 		return false;
+ 	*hint = (struct airoha_l2_hint){
+ 		.ingress = skb->dev->ifindex,
+-		.vid = tci,
++		.wire_vid = tci,
+ 		.ipv4 = proto == htons(ETH_P_IP),
+ 	};
+ 	ether_addr_copy(hint->src, eh->h_source);
+@@ -80,7 +81,8 @@
+ static bool airoha_l2_hint_same(const struct airoha_l2_hint *a,
+ 				const struct airoha_l2_hint *b)
+ {
+-	return a->ingress == b->ingress && a->vid == b->vid &&
++	return airoha_l2_same_rx(&a->rx, &b->rx) &&
++	       a->ingress == b->ingress && a->wire_vid == b->wire_vid &&
+ 	       a->ipv4 == b->ipv4 && a->learned_slot == b->learned_slot &&
+ 	       airoha_l2_same_key(&a->learned, &b->learned) &&
+ 	       a->path_epoch == b->path_epoch &&
+@@ -213,7 +215,7 @@
+ 		spin_unlock_bh(&ppe_lock);
+ 		if (!err)
+ 			err = airoha_l2_resolve(ppe, h.ingress, h.src, h.dst,
+-						h.vid, false, &c);
++						h.wire_vid, h.rx.assoc_at ? &h.rx : NULL, false, &c);
+ 		spin_lock_bh(&ppe_lock);
+ 		if (!err && ppe->l2 == q && !test_bit(i, q->pending) &&
+ 		    airoha_l2_hint_same(&h, &q->slot[i].hint) &&
+@@ -295,32 +297,41 @@
+ static bool airoha_l2_scoped_aged_locked(struct airoha_ppe *ppe,
+ 					 const struct airoha_l2_hint *hint);
+ 
+-static void airoha_l2_enqueue_gdm_locked(struct airoha_ppe *ppe,
+-					 const struct sk_buff *skb, u32 hash,
+-					 int sport, u32 msg1, bool msg2_valid,
+-					 bool native_sg_valid,
+-					 const struct airoha_foe_entry *learned)
++static void airoha_l2_enqueue_locked(struct airoha_ppe *ppe,
++				      const struct sk_buff *skb, u32 hash,
++				      int sport, u32 msg1, bool msg2_valid,
++				      bool native_sg_valid,
++				      const struct airoha_foe_entry *learned,
++				      const struct net_device_path_mtk_rx *rx)
+ {
+ 	struct airoha_l2_hint hint;
+ 	bool matches;
+ 
+ 	lockdep_assert_held(&ppe_lock);
+ 	if (!ppe->l2 || hash >= PPE_SRAM_NUM_ENTRIES ||
+-	    (!msg2_valid && !native_sg_valid) ||
+-	    sport != HSGMII_LAN_7581_ETH_SRCPORT || !skb->dev ||
+-	    netdev_uses_dsa(skb->dev) || is_vlan_dev(skb->dev) ||
+-	    !net_eq(dev_net(skb->dev), &init_net) ||
++	    !skb->dev || netdev_uses_dsa(skb->dev) ||
++	    is_vlan_dev(skb->dev) || !net_eq(dev_net(skb->dev), &init_net))
++		return;
++	if (!rx && ((!msg2_valid && !native_sg_valid) ||
++	    sport != HSGMII_LAN_7581_ETH_SRCPORT ||
+ 	    FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1) != (u32)sport ||
+ 	    FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1) !=
+ 		    PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED ||
+-	    FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1) != hash ||
+-	    !airoha_l2_frame_hint(skb, &hint))
+-		return;
++	    FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1) != hash))
++		return;
++	if (!airoha_l2_frame_hint(skb, &hint))
++		return;
++	if (rx) {
++		if (!airoha_ap_is_wifi(skb->dev) || hint.wire_vid || !hint.ipv4 ||
++		    !airoha_l2_rx_valid(rx))
++			return;
++		hint.rx = *rx;
++	}
+ 
+ 	/* Only bank zero can be published. Keep the hardware key intact,
+ 	 * including bytes the Ethernet header cannot reconstruct.
+ 	 */
+-	matches = airoha_l2_learned_key(learned, hint.src, hint.dst, hint.vid);
++	matches = airoha_l2_learned_key(learned, hint.src, hint.dst, hint.wire_vid);
+ 	hint.learned = *learned;
+ 	hint.learned_slot = hash;
+ 	if (test_bit(hash, ppe->l2->hw->reserved)) {
+@@ -419,9 +430,10 @@
+ 				  const u8 *addr, int wcid, int vid,
+ 				  bool vlan_domain, bool target_only)
+ {
++	if (target_only)
++		return airoha_l2_radio_alias(c, addr, wcid);
+ 	return (vid < 0 || c->vid == vid) &&
+-	       (vlan_domain ||
+-		(!target_only && ether_addr_equal(addr, c->src)) ||
++	       (vlan_domain || ether_addr_equal(addr, c->src) ||
+ 		ether_addr_equal(addr, c->dst) ||
+ 		(wcid >= 0 && c->wifi.wcid == wcid));
+ }
+@@ -526,8 +538,7 @@
+ 			    c->path_epoch != ppe->l2_path_epoch ||
+ 			    c->policy_epoch != policy_epoch ||
+ 			    c->npu_generation != hw->generation ||
+-			    !airoha_native_wdma_protected(&c->wifi) ||
+-			    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
++			    !airoha_l2_action_ok(c))
+ 				return false;
+ 			cancel_pending =
+ 				airoha_l2_scope_match(c, addr, wcid, -1, false,
+@@ -561,8 +572,7 @@
+ 		    c->path_epoch != ppe->l2_path_epoch ||
+ 		    c->policy_epoch != policy_epoch ||
+ 		    c->npu_generation != hw->generation ||
+-		    !airoha_native_wdma_protected(&c->wifi) ||
+-		    !airoha_ap_wdma_action_fits(&c->wifi, c->dst))
++		    !airoha_l2_action_ok(c))
+ 			return false;
+ 		if (scope == AIROHA_L2_CHANGE_BR_VLAN_POST &&
+ 		    o->state == AIROHA_L2_OWNER_ACTIVE)
+diff --git a/drivers/net/ethernet/airoha/airoha_ppe.c b/drivers/net/ethernet/airoha/airoha_ppe.c
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -400,6 +400,8 @@
+ 	/* Accept only a direct WDMA path on the selected bridge port. */
+ 	info->native_bridge_ok = path->mtk_wdma.native_bridge_ok &&
+ 				 stack.num_paths == 1 && path->dev == dev;
++	if (stack.num_paths == 1 && path->dev == dev)
++		info->rx = path->mtk_wdma.native_rx;
+ 	info->native_protected_radio = DEV_PATH_MTK_NATIVE_RADIO_NONE;
+ 	if (info->native_bridge_ok && info->idx == 1 &&
+ 	    airoha_native_radio_valid(path->mtk_wdma.native_protected_radio) &&
+@@ -2210,6 +2212,42 @@
+ 	return 0;
+ }
+ 
++static bool airoha_l2_gdm4_fits(u32 data, u32 ib2)
++{
++	return data == FIELD_PREP(AIROHA_FOE_SHAPER_ID, 0x7f) &&
++	       ib2 == (FIELD_PREP(AIROHA_FOE_IB2_PORT_AG, 0x1f) |
++		       FIELD_PREP(AIROHA_FOE_IB2_PSE_PORT, FE_PSE_PORT_GDM4) |
++		       AIROHA_FOE_IB2_PSE_QOS);
++}
++
++/* Insert an egress VLAN without changing the learned untagged input key. */
++static int airoha_l2_encode_wired(struct airoha_foe_entry *post,
++				  const struct airoha_foe_entry *old,
++				  u32 ts, u32 data, u32 ib2, u16 vid)
++{
++	if (post == old || ts > FIELD_MAX(AIROHA_FOE_IB1_BIND_TIMESTAMP) ||
++	    old->native_l2.in_vlan || vid >= VLAN_VID_MASK ||
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, old->ib1) != AIROHA_FOE_STATE_UNBIND ||
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, old->ib1) != PPE_PKT_TYPE_BRIDGE ||
++	    (old->ib1 & (AIROHA_FOE_IB1_BIND_STATIC | AIROHA_FOE_IB1_UNBIND_PREBIND)) ||
++	    !airoha_l2_gdm4_fits(data, ib2))
++		return -EOPNOTSUPP;
++	memset(post, 0, sizeof(*post));
++	memcpy(&post->native_l2, &old->native_l2, AIROHA_L2_KEY_LEN);
++	post->ib1 = FIELD_PREP(AIROHA_FOE_IB1_BIND_STATE, AIROHA_FOE_STATE_BIND) |
++		    FIELD_PREP(AIROHA_FOE_IB1_BIND_PACKET_TYPE, PPE_PKT_TYPE_BRIDGE) |
++		    FIELD_PREP(AIROHA_FOE_IB1_BIND_TIMESTAMP, ts) |
++		    (old->ib1 & AIROHA_FOE_IB1_BIND_UDP);
++	if (vid) {
++		post->ib1 |= FIELD_PREP(AIROHA_FOE_IB1_BIND_VLAN_LAYER, 1) |
++			     FIELD_PREP(AIROHA_FOE_IB1_BIND_VPM, 1);
++		post->native_l2.vlan1 = vid;
++	}
++	post->native_l2.data = data;
++	post->native_l2.ib2 = ib2;
++	return 0;
++}
++
+ #include "airoha_l2_path.h"
+ #include "airoha_l2_queue.h"
+ 
+@@ -2303,8 +2341,31 @@
+ 		goto unlock;
+ 	row = airoha_ppe_foe_get_entry_locked(ppe, hash);
+ 	if (row && FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, row->ib1) == AIROHA_FOE_STATE_UNBIND)
+-		airoha_l2_enqueue_gdm_locked(ppe, skb, hash, sport, msg1,
+-					     msg2_valid, native_sg_valid, row);
++		airoha_l2_enqueue_locked(ppe, skb, hash, sport, msg1,
++					 msg2_valid, native_sg_valid, row, NULL);
++unlock:
++	spin_unlock_bh(&ppe_lock);
++}
++
++static void airoha_ppe_check_wlan_rx(struct airoha_ppe_dev *dev,
++				     struct sk_buff *skb, u16 slot,
++				     const struct net_device_path_mtk_rx *rx)
++{
++	struct airoha_ppe *ppe = dev->priv;
++	struct airoha_foe_entry *row;
++
++	if (!airoha_l2_rx_valid(rx) || slot >= PPE_SRAM_NUM_ENTRIES ||
++	    slot >= airoha_ppe_get_total_sram_num_entries(ppe) ||
++	    !airoha_ppe_hint_maybe_due(ppe, slot))
++		return;
++
++	spin_lock_bh(&ppe_lock);
++	if (!airoha_ppe_hint_due(ppe, slot))
++		goto unlock;
++	row = airoha_ppe_foe_get_entry_locked(ppe, slot);
++	if (row && FIELD_GET(AIROHA_FOE_IB1_BIND_STATE, row->ib1) == AIROHA_FOE_STATE_UNBIND &&
++	    FIELD_GET(AIROHA_FOE_IB1_BIND_PACKET_TYPE, row->ib1) == PPE_PKT_TYPE_BRIDGE)
++		airoha_l2_enqueue_locked(ppe, skb, slot, -1, 0, false, false, row, rx);
+ unlock:
+ 	spin_unlock_bh(&ppe_lock);
+ }
+@@ -2433,6 +2494,8 @@
+ 
+ 	ppe->dev.ops.setup_tc_block_cb = airoha_ppe_setup_tc_block_cb;
+ 	ppe->dev.ops.check_skb = airoha_ppe_check_skb;
++	if (airoha_ap_classifier_target(eth))
++		ppe->dev.ops.check_wlan_rx = airoha_ppe_check_wlan_rx;
+ 	ppe->dev.ops.invalidate_wlan = airoha_ppe_invalidate_wlan;
+ 	ppe->dev.ops.invalidate_wlan_forwarding = airoha_ppe_invalidate_wlan_forwarding;
+ 	ppe->dev.ops.invalidate_wlan_unstarted = airoha_ppe_invalidate_wlan_unstarted;
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -890,6 +890,15 @@
+ 	DEV_PATH_MTK_NATIVE_RADIO_NONE,
+ 	DEV_PATH_MTK_NATIVE_RADIO_5GHZ,
+ 	DEV_PATH_MTK_NATIVE_RADIO_6GHZ,
++};
++
++/* Value snapshot of the radio source, independent of the TX selector. */
++struct net_device_path_mtk_rx {
++	u64 assoc_at;
++	u32 key_color;
++	u16 wcid;
++	u8 key_idx;
++	u8 radio;
+ };
+ 
+ struct net_device_path {
+@@ -925,6 +934,7 @@
+ 			bool native_bridge_ok; /* validated three-address AP TX peer */
+ 			u8 native_protected_radio; /* actual protected single-link AP radio */
+ 			u8 native_key_idx; /* installed pairwise key index, not generation */
++			struct net_device_path_mtk_rx native_rx;
+ 		} mtk_wdma;
+ 	};
+ };
+diff --git a/include/linux/soc/airoha/airoha_offload.h b/include/linux/soc/airoha/airoha_offload.h
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -21,6 +21,8 @@
+ 	AIROHA_PPE_WLAN_KEY_INSTALLED,
+ 	AIROHA_PPE_WLAN_STA_REMOVED,
+ };
++
++struct net_device_path_mtk_rx;
+ 
+ struct airoha_ppe_dev {
+ 	struct {
+@@ -39,6 +41,10 @@
+ 		void (*wlan_action_event)(struct airoha_ppe_dev *dev,
+ 					  const u8 *addr, int wcid,
+ 					 enum airoha_ppe_wlan_action event);
++		/* Called after ordinary mac80211 local RX acceptance. */
++		void (*check_wlan_rx)(struct airoha_ppe_dev *dev,
++				      struct sk_buff *skb, u16 slot,
++				      const struct net_device_path_mtk_rx *rx);
+ 	} ops;
+ 
+ 	void *priv;
