@@ -1,0 +1,50 @@
+Subject: [PATCH] wifi: mt76: qualify source BSS and fence new link aliases
+
+diff --git a/mt7996/main.c b/mt7996/main.c
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2397,6 +2397,13 @@
+ 		struct mt7996_vif_link *link;
+ 		struct mt76_phy *mphy;
+ 
++		link_sta = link_sta_dereference_protected(sta, link_id);
++		/* A distinct link address can alias an existing native RX key.
++		 * Revoke its forwarding owner before activating the link.
++		 */
++		if (link_sta && !ether_addr_equal(link_sta->addr, sta->addr))
++			mt76_npu_ppe_invalidate_forwarding(&dev->mt76, link_sta->addr);
++
+ 		msta_link = mt76_dereference(msta->link[link_id], &dev->mt76);
+ 		if (msta_link) {
+ 			msta_link->wcid.link_valid = true;
+@@ -2419,7 +2426,6 @@
+ 			goto error_unlink;
+ 		}
+ 
+-		link_sta = link_sta_dereference_protected(sta, link_id);
+ 		if (!link_sta) {
+ 			err = -EINVAL;
+ 			goto error_unlink;
+@@ -5104,10 +5110,13 @@
+ {
+ 	struct ieee80211_link_sta *ls;
+ 	struct mt76_wcid *wcid = &link->wcid;
+-	u8 id = wcid->link_id;
++	struct mt7996_vif *mvif = READ_ONCE(link->sta->vif);
++	u8 id = wcid->link_id, bss = READ_ONCE(vif_link->mt76.idx);
+ 
+ 	if (id >= IEEE80211_MLD_MAX_NUM_LINKS || sta->mlo ||
+ 	    READ_ONCE(link->sta->peer_mld_links) || idx >= 4 ||
++	    !mvif || READ_ONCE(vif_link->mt76.mvif) != &mvif->mt76 ||
++	    bss > 127 ||
+ 	    wcid_to_sta(wcid) != sta || idx != READ_ONCE(wcid->hw_key_idx) ||
+ 	    !READ_ONCE(wcid->rx_check_pn) ||
+ 	    !READ_ONCE(mt76_wcid_primary(wcid)->rx_check_pn) ||
+@@ -5124,6 +5133,7 @@
+ 		return false;
+ 	rx->key_idx = idx;
+ 	rx->wcid = wcid->idx;
++	rx->bss = bss;
+ 	rx->radio = DEV_PATH_MTK_NATIVE_RADIO_5GHZ;
+ 	return true;
+ }

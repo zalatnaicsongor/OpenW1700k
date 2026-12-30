@@ -1,0 +1,59 @@
+Subject: [PATCH] wifi: mac80211: require an unambiguous native RX source address
+
+diff --git a/net/mac80211/rx.c b/net/mac80211/rx.c
+--- a/net/mac80211/rx.c
++++ b/net/mac80211/rx.c
+@@ -5164,6 +5164,43 @@
+ }
+ EXPORT_SYMBOL_GPL(ieee80211_sta_tx_ptk_matches);
+ 
++/* The native MAC-pair RX key does not identify a BSS. A canonical
++ * peer must be unique across the supplier's station and link addresses.
++ */
++static bool ieee80211_sta_ap_rx_unique(struct sta_info *sta)
++{
++	struct ieee80211_local *local = sta->local;
++	struct link_sta_info *link;
++	struct rhlist_head *tmp;
++	struct sta_info *other;
++
++	for_each_sta_info(local, sta->sta.addr, other, tmp)
++		if (other != sta)
++			return false;
++	for_each_link_sta_info(local, sta->sta.addr, link, tmp)
++		if (link->sta != sta)
++			return false;
++	/* Dynamic MLD link allocation publishes its link pointer/address
++	 * before drv_change_sta_links(), but the address hash is filled
++	 * only after the driver returns. Include already allocated links
++	 * of other MLD peers. The matching forwarding prechange and
++	 * final publisher serialize on the flow mutex, so an address
++	 * present before activation cannot become a fresh RX owner.
++	 */
++	list_for_each_entry_rcu(other, &local->sta_list, list) {
++		unsigned int id;
++
++		if (other == sta || !READ_ONCE(other->sta.valid_links))
++			continue;
++		for (id = 0; id < ARRAY_SIZE(other->link); id++) {
++			link = rcu_dereference(other->link[id]);
++			if (link && ether_addr_equal(link->addr, sta->sta.addr))
++				return false;
++		}
++	}
++	return true;
++}
++
+ u64 ieee80211_sta_ap_rx_identity(struct ieee80211_sta *pubsta, u8 idx,
+ 				  u32 cipher, u32 *color)
+ {
+@@ -5171,7 +5208,8 @@
+ 	struct ieee80211_fast_rx *fast = rcu_dereference(sta->fast_rx);
+ 	struct ieee80211_key *key;
+ 
+-	if (!fast || idx >= 4 || !ieee80211_sta_ap_bridge_dev(pubsta))
++	if (!fast || idx >= 4 || !ieee80211_sta_ap_bridge_dev(pubsta) ||
++	    !ieee80211_sta_ap_rx_unique(sta))
+ 		return 0;
+ 
+ 	/* Decap has no rx->key. Use the actual RX index, not ptk_idx. */

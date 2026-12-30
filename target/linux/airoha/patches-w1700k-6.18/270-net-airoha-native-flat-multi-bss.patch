@@ -1,0 +1,131 @@
+Subject: [PATCH] net: airoha: admit exact flat multi-BSS WLAN RX owners
+
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_owner.h b/drivers/net/ethernet/airoha/airoha_l2_owner.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_owner.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_owner.h
+@@ -5,7 +5,7 @@
+ static bool airoha_l2_rx_valid(const struct net_device_path_mtk_rx *rx)
+ {
+ 	return rx && rx->assoc_at && rx->radio == DEV_PATH_MTK_NATIVE_RADIO_5GHZ &&
+-	       rx->key_idx < 4 && rx->key_color;
++	       rx->key_idx < 4 && rx->key_color && rx->bss <= 127;
+ }
+ 
+ static bool airoha_l2_action_ok(const struct airoha_l2_candidate *c)
+@@ -14,6 +14,7 @@
+ 
+ 	if (c->upstream)
+ 		return airoha_l2_rx_valid(&wifi->rx) && wifi->rx.wcid == wifi->wcid &&
++		       wifi->rx.bss == wifi->bss &&
+ 		       wifi->idx == 1 && !c->wire_vid && c->vid < VLAN_VID_MASK &&
+ 		       ether_addr_equal(wifi->peer, c->src) &&
+ 		       airoha_l2_gdm4_fits(c->wired_data, c->wired_ib2);
+diff --git a/drivers/net/ethernet/airoha/airoha_l2_path.h b/drivers/net/ethernet/airoha/airoha_l2_path.h
+--- a/drivers/net/ethernet/airoha/airoha_l2_path.h
++++ b/drivers/net/ethernet/airoha/airoha_l2_path.h
+@@ -117,7 +117,8 @@
+ 			       const struct net_device_path_mtk_rx *b)
+ {
+ 	return a->assoc_at == b->assoc_at && a->key_color == b->key_color &&
+-	       a->wcid == b->wcid && a->key_idx == b->key_idx && a->radio == b->radio;
++	       a->wcid == b->wcid && a->key_idx == b->key_idx &&
++	       a->radio == b->radio && a->bss == b->bss;
+ }
+ 
+ /* Only a direct GDM4 channel/queue zero action is represented. Derive
+@@ -172,7 +173,7 @@
+ 	err = airoha_ppe_get_wdma_info(dev, rx ? src : dst, &wifi);
+ 	if (err || wifi.idx != 1 ||
+ 	    (rx ? !airoha_l2_same_rx(rx, &wifi.rx) || wifi.wcid != rx->wcid ||
+-		  !ether_addr_equal(wifi.peer, src) :
++		  wifi.bss != rx->bss || !ether_addr_equal(wifi.peer, src) :
+ 		  !airoha_ap_wdma_action_fits(&wifi, dst))) {
+ 		err = err ?: -EOPNOTSUPP;
+ 		goto done;
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -899,6 +899,7 @@
+ 	u16 wcid;
+ 	u8 key_idx;
+ 	u8 radio;
++	u8 bss;
+ };
+ 
+ struct net_device_path {
+diff --git a/net/bridge/br_fdb.c b/net/bridge/br_fdb.c
+--- a/net/bridge/br_fdb.c
++++ b/net/bridge/br_fdb.c
+@@ -625,9 +625,39 @@
+ }
+ #endif
+ 
+-/* Downstream allows sibling APs on the same radio. Upstream must
+- * have one AP (its untagged hardware key precedes PVID assignment).
+- * For tagged traffic neither direction allows another target-VID port.
++/* The untagged native RX key has no BSS selector. Expand only to
++ * ordinary AP source interfaces of one wiphy, in this flat bridge.
++ * Existing netdev and upper-link changes fence old native owners.
++ */
++static bool br_ap_other_rx_domain_rcu(const struct net_bridge *br,
++				      const struct net_device *in)
++{
++#if IS_ENABLED(CONFIG_CFG80211_HEADERS)
++	const struct wireless_dev *wdev = READ_ONCE(in->ieee80211_ptr);
++	const struct wiphy *wiphy = wdev ? READ_ONCE(wdev->wiphy) : NULL;
++	const struct net_bridge_port *p;
++	struct net_device *other;
++
++	if (!wiphy)
++		return false;
++	for_each_netdev_rcu(dev_net(in), other) {
++		const struct wireless_dev *owdev = READ_ONCE(other->ieee80211_ptr);
++
++		if (!owdev || READ_ONCE(owdev->wiphy) != wiphy || other == in)
++			continue;
++		p = br_port_get_check_rcu(other);
++		if (!br_ap_other_ap_member_rcu(other, in) || !p || p->br != br)
++			return false;
++	}
++	return true;
++#else
++	return false;
++#endif
++}
++
++/* Flat downstream and upstream can have same-wiphy sibling APs.
++ * Tagged upstream still requires a single AP: its untagged hardware
++ * key precedes PVID assignment. No extra target-VID participant.
+  */
+ static bool br_ap_path_rcu(const struct net_device *dev,
+ 			   const struct net_device *in, const struct net_device *out,
+@@ -635,7 +665,7 @@
+ 			   unsigned long *a, unsigned long *b)
+ {
+ 	const struct net_bridge_port *p;
+-	bool have_in = false, have_out = false;
++	bool have_in = false, have_out = false, extra_rx = false;
+ 	struct net_bridge *br;
+ 
+ 	if (!static_branch_unlikely(&br_ap_watch) || vid >= VLAN_VID_MASK ||
+@@ -662,8 +692,10 @@
+ 		else if (p->dev == out)
+ 			have_out = true;
+ 		else if (!vid) {
+-			if (in->ieee80211_ptr || !br_ap_other_ap_member_rcu(p->dev, out))
++			if (!br_ap_other_ap_member_rcu(p->dev,
++					      in->ieee80211_ptr ? in : out))
+ 				return false;
++			extra_rx |= !!in->ieee80211_ptr;
+ 		}
+ #if IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING) && IS_ENABLED(CONFIG_CFG80211_HEADERS)
+ 		else {
+@@ -675,7 +707,7 @@
+ 		}
+ #endif
+ 	}
+-	return have_in && have_out;
++	return have_in && have_out && (!extra_rx || br_ap_other_rx_domain_rcu(br, in));
+ }
+ 
+ /* Sample both timestamps under the admission lock. A later software
