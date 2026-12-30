@@ -1,0 +1,388 @@
+Subject: [PATCH] net: report VLAN changes and guard XDP and promiscuous mode
+
+The bridge may start cloning frames locally without a link change. Close
+the fast path before changing promiscuity or XDP, and distinguish a VLAN
+filtering toggle from a mixed link update.
+
+---
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -3225,6 +3238,8 @@ enum netdev_cmd {
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
+ 	NETDEV_XDP_FEAT_CHANGE,
++	NETDEV_VLAN_CHANGE,	/* VLAN forwarding configuration changed */
++	NETDEV_BRIDGE_VLAN_POLICY_CHANGE, /* Bridge VLAN post event, master dev */
+ };
+ const char *netdev_cmd_to_name(enum netdev_cmd cmd);
+ 
+@@ -3255,6 +3270,7 @@ struct netdev_notifier_info_ext {
+ struct netdev_notifier_change_info {
+ 	struct netdev_notifier_info info; /* must be first */
+ 	unsigned int flags_changed;
++	bool bridge_vlan_policy_change; /* exact successful bridge VLAN sysfs change */
+ };
+ 
+ struct netdev_notifier_changeupper_info {
+@@ -5133,7 +5149,9 @@ int dev_set_promiscuity(struct net_device *dev, int inc);
+ int netif_set_allmulti(struct net_device *dev, int inc, bool notify);
+ int dev_set_allmulti(struct net_device *dev, int inc);
+ void netif_state_change(struct net_device *dev);
++void netif_state_change_bridge_vlan(struct net_device *dev);
+ void netdev_state_change(struct net_device *dev);
++void netdev_state_change_bridge_vlan(struct net_device *dev);
+ void __netdev_notify_peers(struct net_device *dev);
+ void netdev_notify_peers(struct net_device *dev);
+ void netdev_features_change(struct net_device *dev);
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -68,6 +68,7 @@
+  *				        - netif_rx() feedback
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/uaccess.h>
+ #include <linux/bitmap.h>
+ #include <linux/capability.h>
+@@ -1587,19 +1588,31 @@
+ }
+ EXPORT_SYMBOL(netdev_features_change);
+ 
+-void netif_state_change(struct net_device *dev)
++static void netif_state_change_origin(struct net_device *dev,
++				      bool bridge_vlan_policy_change)
+ {
+ 	netdev_ops_assert_locked_or_invisible(dev);
+ 
+ 	if (dev->flags & IFF_UP) {
+ 		struct netdev_notifier_change_info change_info = {
+ 			.info.dev = dev,
++			.bridge_vlan_policy_change = bridge_vlan_policy_change,
+ 		};
+ 
+ 		call_netdevice_notifiers_info(NETDEV_CHANGE,
+ 					      &change_info.info);
+ 		rtmsg_ifinfo(RTM_NEWLINK, dev, 0, GFP_KERNEL, 0, NULL);
+ 	}
++}
++
++void netif_state_change(struct net_device *dev)
++{
++	netif_state_change_origin(dev, false);
++}
++
++void netif_state_change_bridge_vlan(struct net_device *dev)
++{
++	netif_state_change_origin(dev, true);
+ }
+ 
+ /**
+@@ -1872,7 +1885,7 @@
+ 	N(SVLAN_FILTER_PUSH_INFO) N(SVLAN_FILTER_DROP_INFO)
+ 	N(PRE_CHANGEADDR) N(OFFLOAD_XSTATS_ENABLE) N(OFFLOAD_XSTATS_DISABLE)
+ 	N(OFFLOAD_XSTATS_REPORT_USED) N(OFFLOAD_XSTATS_REPORT_DELTA)
+-	N(XDP_FEAT_CHANGE)
++	N(XDP_FEAT_CHANGE) N(VLAN_CHANGE) N(BRIDGE_VLAN_POLICY_CHANGE)
+ 	}
+ #undef N
+ 	return "UNKNOWN_NETDEV_EVENT";
+@@ -9615,10 +9628,23 @@
+ 		ops->ndo_change_rx_flags(dev, flags);
+ }
+ 
+-int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
++/* Known unicast bridge forwarding also delivers a local clone when the
++ * bridge master is promiscuous. Pure PROMISC transitions do not issue
++ * NETDEV_CHANGE. Fence before changing the actual master flag, not
++ * port promiscuity or after ndo_change_rx_flags.
++ */
++static bool net_ap_native_promisc_master(const struct net_device *dev)
++{
++	return netif_is_bridge_master(dev) && net_eq(dev_net(dev), &init_net);
++}
++
++static int __dev_set_promiscuity_guarded(struct net_device *dev, int inc,
++					 bool notify, bool already_guarded)
+ {
+ 	unsigned int old_flags = dev->flags;
+ 	unsigned int promiscuity, flags;
++	bool guard = false;
++	int err;
+ 	kuid_t uid;
+ 	kgid_t gid;
+ 
+@@ -9637,6 +9663,13 @@
+ 		flags = old_flags & ~IFF_PROMISC;
+ 	} else {
+ 		flags = old_flags | IFF_PROMISC;
++	}
++	if (!already_guarded && flags != old_flags &&
++	    net_ap_native_promisc_master(dev)) {
++		err = net_ap_native_policy_begin(dev_net(dev));
++		if (err)
++			return err;
++		guard = true;
+ 	}
+ 	WRITE_ONCE(dev->promiscuity, promiscuity);
+ 	if (flags != old_flags) {
+@@ -9668,7 +9701,14 @@
+ 		netdev_ops_assert_locked(dev);
+ 		__dev_notify_flags(dev, old_flags, IFF_PROMISC, 0, NULL);
+ 	}
++	if (guard)
++		net_ap_native_policy_end(dev_net(dev));
+ 	return 0;
++}
++
++int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
++{
++	return __dev_set_promiscuity_guarded(dev, inc, notify, false);
+ }
+ 
+ int netif_set_promiscuity(struct net_device *dev, int inc)
+@@ -9755,9 +9795,24 @@
+ 		       struct netlink_ext_ack *extack)
+ {
+ 	unsigned int old_flags = dev->flags;
++	bool promisc_guard = false;
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
++
++	/* User flag changes may include other mutations. If master
++	 * PROMISC is requested, perform the potentially failing PRECHANGE
++	 * before touching any flags/gflags. Keep the counted mutation
++	 * across the actual flag write; the internal setter need not
++	 * recursively acquire this particular fence.
++	 */
++	if (((flags ^ dev->gflags) & IFF_PROMISC) &&
++	    net_ap_native_promisc_master(dev)) {
++		ret = net_ap_native_policy_begin(dev_net(dev));
++		if (ret)
++			return ret;
++		promisc_guard = true;
++	}
+ 
+ 	/*
+ 	 *	Set the flags on our device.
+@@ -9794,13 +9849,22 @@
+ 
+ 	if ((flags ^ dev->gflags) & IFF_PROMISC) {
+ 		int inc = (flags & IFF_PROMISC) ? 1 : -1;
++		int err;
++
+ 		old_flags = dev->flags;
+-
+ 		dev->gflags ^= IFF_PROMISC;
+-
+-		if (__dev_set_promiscuity(dev, inc, false) >= 0)
++		err = __dev_set_promiscuity_guarded(dev, inc, false, promisc_guard);
++		if (err >= 0) {
+ 			if (dev->flags != old_flags)
+ 				dev_set_rx_mode(dev);
++		} else if (promisc_guard) {
++			/* Preserve the actual master refcount and visible flags
++			 * on failure, rather than reporting a fictitious change.
++			 */
++			dev->gflags ^= IFF_PROMISC;
++			if (!ret)
++				ret = err;
++		}
+ 	}
+ 
+ 	/* NOTE: order of synchronization of IFF_PROMISC and IFF_ALLMULTI
+@@ -9814,6 +9878,8 @@
+ 		netif_set_allmulti(dev, inc, false);
+ 	}
+ 
++	if (promisc_guard)
++		net_ap_native_policy_end(dev_net(dev));
+ 	return ret;
+ }
+ 
+@@ -10454,6 +10520,10 @@
+ 	enum bpf_xdp_mode mode;
+ 	bpf_op_t bpf_op;
+ 	int err;
++	CLASS(ap_policy, change)(link || new_prog ? dev_net(dev) : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	ASSERT_RTNL();
+ 
+@@ -10633,6 +10703,7 @@
+ 			       struct bpf_prog *old_prog)
+ {
+ 	struct bpf_xdp_link *xdp_link = container_of(link, struct bpf_xdp_link, link);
++	struct net *guard_net = NULL;
+ 	enum bpf_xdp_mode mode;
+ 	bpf_op_t bpf_op;
+ 	int err = 0;
+@@ -10644,6 +10715,11 @@
+ 		err = -ENOLINK;
+ 		goto out_unlock;
+ 	}
++
++	err = net_ap_native_policy_begin(dev_net(xdp_link->dev));
++	if (err)
++		goto out_unlock;
++	guard_net = dev_net(xdp_link->dev);
+ 
+ 	if (old_prog && link->prog != old_prog) {
+ 		err = -EPERM;
+@@ -10676,6 +10752,8 @@
+ 	bpf_prog_put(old_prog);
+ 
+ out_unlock:
++	if (guard_net)
++		net_ap_native_policy_end(guard_net);
+ 	rtnl_unlock();
+ 	return err;
+ }
+--- a/net/core/dev_api.c
++++ b/net/core/dev_api.c
+@@ -371,6 +371,17 @@ void netdev_state_change(struct net_device *dev)
+ }
+ EXPORT_SYMBOL(netdev_state_change);
+ 
++/* Same generic notification, with provenance of the completed VLAN-only
++ * mutation. Do not lose other NETDEV_CHANGE or RTM_NEWLINK consumers.
++ */
++void netdev_state_change_bridge_vlan(struct net_device *dev)
++{
++	netdev_lock_ops(dev);
++	netif_state_change_bridge_vlan(dev);
++	netdev_unlock_ops(dev);
++}
++EXPORT_SYMBOL_GPL(netdev_state_change_bridge_vlan);
++
+ int dev_set_threaded(struct net_device *dev,
+ 		     enum netdev_napi_threaded threaded)
+ {
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -3066,6 +3066,7 @@ static int do_set_proto_down(struct net_device *dev,
+ #define DO_SETLINK_MODIFIED	0x01
+ /* notify flag means notify + modified. */
+ #define DO_SETLINK_NOTIFY	0x03
++#define DO_SETLINK_BRIDGE_VLAN_POLICY	0x04
+ static int do_setlink(const struct sk_buff *skb, struct net_device *dev,
+ 		      struct net *tgt_net, struct ifinfomsg *ifm,
+ 		      struct netlink_ext_ack *extack,
+@@ -3434,8 +3435,12 @@ static int do_setlink(const struct sk_buff *skb, struct net_device *dev,
+ 
+ errout:
+ 	if (status & DO_SETLINK_MODIFIED) {
+-		if ((status & DO_SETLINK_NOTIFY) == DO_SETLINK_NOTIFY)
+-			netif_state_change(dev);
++		if ((status & DO_SETLINK_NOTIFY) == DO_SETLINK_NOTIFY) {
++			if (status & DO_SETLINK_BRIDGE_VLAN_POLICY)
++				netif_state_change_bridge_vlan(dev);
++			else
++				netif_state_change(dev);
++		}
+ 
+ 		if (err < 0)
+ 			net_warn_ratelimited("A link change request failed with some changes committed already. Interface %s may have been left with an inconsistent configuration, please check.\n",
+@@ -3745,6 +3750,51 @@ struct rtnl_newlink_tbs {
+ 	struct nlattr *slave_attr[RTNL_SLAVE_MAX_TYPE + 1];
+ };
+ 
++/* Only a pure, real bridge VLAN-filter toggle has the matching bridge
++ * typed pre/post notifications. Preserve generic netdev notification
++ * for any mixed or unknown attribute, flag change, or no-op request.
++ * Compare raw attributes with their parsed positions to exclude duplicates.
++ */
++static bool rtnl_bridge_vlan_policy_only(const struct net_device *dev,
++					 const struct nlmsghdr *nlh,
++					 struct rtnl_newlink_tbs *tbs,
++					 struct nlattr **data)
++{
++#if IS_REACHABLE(CONFIG_BRIDGE) && IS_ENABLED(CONFIG_BRIDGE_VLAN_FILTERING)
++	const struct ifinfomsg *ifm = nlmsg_data(nlh);
++	struct nlattr *attr, *filter;
++	int rem;
++
++	if (!netif_is_bridge_master(dev) || !data || ifm->ifi_flags || ifm->ifi_change)
++		return false;
++	filter = data[IFLA_BR_VLAN_FILTERING];
++	if (!filter)
++		return false;
++
++	nla_for_each_attr(attr, nlmsg_attrdata(nlh, sizeof(*ifm)),
++			  nlmsg_attrlen(nlh, sizeof(*ifm)), rem) {
++		if (attr != tbs->tb[IFLA_LINKINFO] &&
++		    !(ifm->ifi_index <= 0 && attr == tbs->tb[IFLA_IFNAME]))
++			return false;
++	}
++	if (rem)
++		return false;
++	nla_for_each_nested(attr, tbs->tb[IFLA_LINKINFO], rem) {
++		if (attr != tbs->linkinfo[IFLA_INFO_KIND] && attr != tbs->linkinfo[IFLA_INFO_DATA])
++			return false;
++	}
++	if (rem)
++		return false;
++	nla_for_each_nested(attr, tbs->linkinfo[IFLA_INFO_DATA], rem)
++		if (attr != filter)
++			return false;
++
++	return !rem && br_vlan_enabled(dev) != !!nla_get_u8(filter);
++#else
++	return false;
++#endif
++}
++
+ static int rtnl_changelink(const struct sk_buff *skb, struct nlmsghdr *nlh,
+ 			   const struct rtnl_link_ops *ops,
+ 			   struct net_device *dev, struct net *tgt_net,
+@@ -3764,14 +3814,19 @@ static int rtnl_changelink(const struct sk_buff *skb, struct nlmsghdr *nlh,
+ 		return -EOPNOTSUPP;
+ 
+ 	if (linkinfo[IFLA_INFO_DATA]) {
++		bool vlan_policy_change;
++
+ 		if (!ops || ops != dev->rtnl_link_ops || !ops->changelink)
+ 			return -EOPNOTSUPP;
+ 
++		vlan_policy_change = rtnl_bridge_vlan_policy_only(dev, nlh, tbs, data);
+ 		err = ops->changelink(dev, tb, data, extack);
+ 		if (err < 0)
+ 			return err;
+ 
+ 		status |= DO_SETLINK_NOTIFY;
++		if (vlan_policy_change)
++			status |= DO_SETLINK_BRIDGE_VLAN_POLICY;
+ 	}
+ 
+ 	if (linkinfo[IFLA_INFO_SLAVE_DATA]) {
+--- a/net/8021q/vlan_netlink.c
++++ b/net/8021q/vlan_netlink.c
+@@ -108,7 +108,7 @@ static int vlan_changelink(struct net_device *dev, struct nlattr *tb[],
+ 	struct ifla_vlan_flags *flags;
+ 	struct ifla_vlan_qos_mapping *m;
+ 	struct nlattr *attr;
+-	int rem, err;
++	int rem, err = 0;
+ 
+ 	if (data[IFLA_VLAN_FLAGS]) {
+ 		flags = nla_data(data[IFLA_VLAN_FLAGS]);
+@@ -129,10 +129,15 @@ static int vlan_changelink(struct net_device *dev, struct nlattr *tb[],
+ 			m = nla_data(attr);
+ 			err = vlan_dev_set_egress_priority(dev, m->from, m->to);
+ 			if (err)
+-				return err;
++				break;
+ 		}
+ 	}
+-	return 0;
++	if (dev->reg_state == NETREG_REGISTERED &&
++	    (data[IFLA_VLAN_FLAGS] || data[IFLA_VLAN_INGRESS_QOS] ||
++	     data[IFLA_VLAN_EGRESS_QOS]))
++		call_netdevice_notifiers(NETDEV_VLAN_CHANGE, dev);
++
++	return err;
+ }
+ 
+ static int vlan_newlink(struct net_device *dev,

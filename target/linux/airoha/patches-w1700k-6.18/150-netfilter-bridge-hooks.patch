@@ -1,0 +1,39 @@
+Subject: [PATCH] netfilter: close hardware forwarding before installing hooks
+
+Use the same change counter as TC and XDP. If lookup cannot be stopped,
+discard only the unpublished allocation and leave the old hooks live.
+
+---
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -7,6 +7,7 @@
+  * This code is GPL.
+  */
+ #include <linux/kernel.h>
++#include <linux/ap_native_policy.h>
+ #include <linux/netfilter.h>
+ #include <net/protocol.h>
+ #include <linux/init.h>
+@@ -441,9 +442,22 @@
+ 	new_hooks = nf_hook_entries_grow(p, reg);
+ 
+ 	if (!IS_ERR(new_hooks)) {
++		bool fence = pf == NFPROTO_BRIDGE || pf == NFPROTO_NETDEV ||
++			     (pf == NFPROTO_INET && reg->hooknum == NF_INET_INGRESS);
++
+ 		hooks_validate(new_hooks);
++		if (fence) {
++			err = net_ap_native_policy_begin(net);
++			if (err) {
++				mutex_unlock(&nf_hook_mutex);
++				kvfree(new_hooks);
++				return err;
++			}
++		}
+ 		rcu_assign_pointer(*pp, new_hooks);
+ 		bump_hook_base_seq(net);
++		if (fence)
++			net_ap_native_policy_end(net);
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);

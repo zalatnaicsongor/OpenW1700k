@@ -1,0 +1,165 @@
+Subject: [PATCH] net: fence offload during TC and TCX updates
+
+Block new paths while filters, programs or qdiscs change. Cover rollback
+as well as success so the driver can resume after the last writer exits.
+
+---
+--- a/kernel/bpf/tcx.c
++++ b/kernel/bpf/tcx.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2023 Isovalent */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/bpf.h>
+ #include <linux/bpf_mprog.h>
+ #include <linux/netdevice.h>
+@@ -15,6 +16,10 @@
+ 	struct bpf_prog *replace_prog = NULL;
+ 	struct net_device *dev;
+ 	int ret;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	rtnl_lock();
+ 	dev = __dev_get_by_index(net, attr->target_ifindex);
+@@ -146,6 +151,10 @@
+ 	struct bpf_mprog_entry *entry, *entry_new;
+ 	struct net_device *dev = tcx->dev;
+ 	int ret;
++	CLASS(ap_policy, change)(dev_net(dev));
++
++	if (change.err)
++		return change.err;
+ 
+ 	ASSERT_RTNL();
+ 	entry = tcx_entry_fetch_or_create(dev, ingress, &created);
+@@ -207,6 +216,7 @@
+ 	bool ingress = link->attach_type == BPF_TCX_INGRESS;
+ 	struct bpf_mprog_entry *entry, *entry_new;
+ 	struct net_device *dev;
++	struct net *guard_net = NULL;
+ 	int ret = 0;
+ 
+ 	rtnl_lock();
+@@ -215,6 +225,10 @@
+ 		ret = -ENOLINK;
+ 		goto out;
+ 	}
++	ret = net_ap_native_policy_begin(dev_net(dev));
++	if (ret)
++		goto out;
++	guard_net = dev_net(dev);
+ 	if (oprog && link->prog != oprog) {
+ 		ret = -EPERM;
+ 		goto out;
+@@ -239,6 +253,8 @@
+ 		bpf_mprog_commit(entry);
+ 	}
+ out:
++	if (guard_net)
++		net_ap_native_policy_end(guard_net);
+ 	rtnl_unlock();
+ 	return ret;
+ }
+--- a/net/sched/cls_api.c
++++ b/net/sched/cls_api.c
+@@ -9,6 +9,7 @@
+  * Eduardo J. Blanco <ejbs@netlabs.com.uy> :990222: kmod support
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+@@ -2277,6 +2278,10 @@
+ 	enum tcf_tp_insert_state tp_state;
+ 	bool rtnl_held = false;
+ 	u32 flags;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ replay:
+ 	tp_state = TP_NOT_CREATED;
+@@ -2525,6 +2530,10 @@
+ 	void *fh = NULL;
+ 	int err;
+ 	bool rtnl_held = false;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*t), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -3159,6 +3168,11 @@
+ 	struct tcf_block *block;
+ 	unsigned long cl;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_NEWCHAIN ||
++				n->nlmsg_type == RTM_DELCHAIN ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ replay:
+ 	q = NULL;
+--- a/net/sched/sch_api.c
++++ b/net/sched/sch_api.c
+@@ -11,6 +11,7 @@
+  * Jamal Hadi Salim <hadi@nortelnetworks.com>: 990601: ingress support
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+@@ -221,6 +222,10 @@
+ int qdisc_set_default(const char *name)
+ {
+ 	const struct Qdisc_ops *ops;
++	CLASS(ap_policy, change)(&init_net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+@@ -1570,6 +1575,10 @@
+ 	struct nlattr *tca[TCA_MAX + 1];
+ 	struct net_device *dev;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_DELQDISC ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -1828,6 +1837,10 @@
+ 	struct net_device *dev;
+ 	struct tcmsg *tcm;
+ 	int err;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -2323,6 +2336,11 @@
+ 	struct nlattr *tca[TCA_MAX + 1];
+ 	struct net_device *dev;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_NEWTCLASS ||
++				n->nlmsg_type == RTM_DELTCLASS ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
