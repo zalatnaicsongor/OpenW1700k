@@ -1,0 +1,81 @@
+--- a/include/net/cfg80211.h
++++ b/include/net/cfg80211.h
+@@ -6296,6 +6296,7 @@
+  * @WIPHY_FLAG_SUPPORTS_NSTR_NONPRIMARY: support connection to non-primary link
+  *	of an NSTR mobile AP MLD.
+  * @WIPHY_FLAG_DISABLE_WEXT: disable wireless extensions for this device
++ * @WIPHY_FLAG_NO_6GHZ_SP_AP: device cannot enforce standard-power AP limits
+  */
+ enum wiphy_flags {
+ 	WIPHY_FLAG_SUPPORTS_EXT_KEK_KCK		= BIT(0),
+@@ -6323,6 +6324,7 @@
+ 	WIPHY_FLAG_HAS_CHANNEL_SWITCH		= BIT(23),
+ 	WIPHY_FLAG_NOTIFY_REGDOM_BY_DRIVER	= BIT(24),
+ 	WIPHY_FLAG_CHANNEL_CHANGE_ON_BEACON     = BIT(25),
++	WIPHY_FLAG_NO_6GHZ_SP_AP		= BIT(26),
+ };
+ 
+ /**
+--- a/net/wireless/nl80211.c
++++ b/net/wireless/nl80211.c
+@@ -7000,6 +7000,49 @@
+ 	return 0;
+ }
+ 
++static int nl80211_check_6ghz_ap_power(struct nlattr *attrs[],
++				       const struct cfg80211_beacon_data *bcn,
++				       struct netlink_ext_ack *extack)
++{
++	size_t fixed = offsetof(struct ieee80211_mgmt, u.beacon.variable);
++	const struct ieee80211_he_6ghz_oper *op;
++	const struct element *elem;
++
++	/* Only the tail is checked by nl80211_calculate_ap_operation(). */
++	if (bcn->head &&
++	    (bcn->head_len < fixed ||
++	     cfg80211_find_ext_elem(WLAN_EID_EXT_HE_OPERATION,
++				    bcn->head + fixed, bcn->head_len - fixed)))
++		return -EINVAL;
++
++	/* Allow a head-only update, but require a new tail on start or CSA. */
++	if (!bcn->tail)
++		return attrs[NL80211_ATTR_BEACON_INTERVAL] ||
++		       attrs[NL80211_ATTR_CH_SWITCH_COUNT] ? -EINVAL : 0;
++
++	for_each_element_extid(elem, WLAN_EID_EXT_HE_OPERATION,
++			       bcn->tail, bcn->tail_len) {
++		if (elem->data + 1 != (const u8 *)bcn->he_oper)
++			return -EINVAL;
++	}
++
++	op = ieee80211_he_6ghz_oper(bcn->he_oper);
++	if (!op)
++		return -EINVAL;
++
++	/* The client decoder treats legacy indoor SP as LPI. */
++	switch (u8_get_bits(op->control, IEEE80211_HE_6GHZ_OPER_CTRL_REG_INFO)) {
++	case IEEE80211_6GHZ_CTRL_REG_LPI_AP:
++	case IEEE80211_6GHZ_CTRL_REG_INDOOR_LPI_AP:
++	case IEEE80211_6GHZ_CTRL_REG_VLP_AP:
++	case IEEE80211_6GHZ_CTRL_REG_AP_ROLE_NOT_RELEVANT:
++		return 0;
++	default:
++		NL_SET_ERR_MSG(extack, "Unsupported 6 GHz AP power type");
++		return -EOPNOTSUPP;
++	}
++}
++
+ static int nl80211_parse_beacon(struct cfg80211_registered_device *rdev,
+ 				struct nlattr *attrs[], unsigned int link_id,
+ 				struct cfg80211_beacon_data *bcn,
+@@ -7178,6 +7221,10 @@
+ 
+ 	if (bcn->uhr_oper && (chan->flags & IEEE80211_CHAN_NO_UHR))
+ 		return -EOPNOTSUPP;
++
++	if (chan->band == NL80211_BAND_6GHZ &&
++	    (rdev->wiphy.flags & WIPHY_FLAG_NO_6GHZ_SP_AP))
++		return nl80211_check_6ghz_ap_power(attrs, bcn, extack);
+ 
+ 	return 0;
+ }

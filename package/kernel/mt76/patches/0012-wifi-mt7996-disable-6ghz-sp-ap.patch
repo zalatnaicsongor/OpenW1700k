@@ -1,0 +1,12 @@
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -570,6 +570,9 @@
+ 	wiphy->rts_threshold = MT7996_RTS_LEN_THRES;
+ 
+ 	wiphy->reg_notifier = mt7996_regd_notifier;
++	/* No verified firmware deadline for standard-power AP TX. */
++	if (is_mt7996(&dev->mt76))
++		wiphy->flags |= WIPHY_FLAG_NO_6GHZ_SP_AP;
+ 	wiphy->flags |= WIPHY_FLAG_HAS_CHANNEL_SWITCH |
+ 			WIPHY_FLAG_SUPPORTS_MLO;
+ 	wiphy->mbssid_max_interfaces = 16;
