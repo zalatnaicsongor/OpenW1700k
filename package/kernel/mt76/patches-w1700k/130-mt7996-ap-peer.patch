@@ -1,0 +1,1055 @@
+Subject: [PATCH] wifi: mt76: mt7996: expose the AP transmit path and revoke stale keys
+
+Report the direct peer, radio and installed pairwise key through WDMA.
+Invalidate affected entries before changing forwarding state, replacing
+keys or recycling a station index. A change to the optional 5 GHz
+bypass only invalidates forwarding for the affected peers.
+
+---
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -3,10 +3,11 @@
+  * Copyright (C) 2022 MediaTek Inc.
+  */
+ 
++#include <linux/etherdevice.h>
++
+ #include "mt7996.h"
+ #include "mcu.h"
+ #include "mac.h"
+-#include <net/netfilter/nf_flow_table.h>
+ 
+ static u32 mt7996_phy_rts_threshold(struct mt7996_phy *phy)
+ {
+@@ -87,9 +88,8 @@ static int mt7996_start(struct ieee80211_hw *hw)
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 	int ret;
+ 
+-	clear_bit(MT76_RESTART, &dev->mphy.state);
+-
+ 	mutex_lock(&dev->mt76.mutex);
++	clear_bit(MT76_RESTART, &dev->mphy.state);
+ 	ret = mt7996_mcu_set_hdr_trans(dev, true);
+ 	if (!ret && !is_mt7996(&dev->mt76)) {
+ 		u8 queue = mt76_connac_lmac_mapping(IEEE80211_AC_VI);
+@@ -333,6 +333,7 @@ mt7996_vif_link_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
+ 		if (!msta_link)
+ 			return 0;
++		msta_link->native_hw_attempted = true;
+ 
+ 		if (!msta_link->wcid.sta)
+ 			return -EOPNOTSUPP;
+@@ -363,6 +364,16 @@ mt7996_vif_link_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 	}
+ 
+ 	pairwise = msta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE);
++	/* Ordinary non-BIGTK DISABLE of an obsolete index is a no-op.
++	 * Preserve current native action unless this actually changes a
++	 * current data key, the firmware's linked key group, or BIGTK.
++	 */
++	if (pairwise && cmd != SET_KEY &&
++	    (idx == *wcid_keyidx || msta->peer_mld_links || is_bigtk)) {
++		set_bit(MT7996_STA_FLAG_KEY_CHANGING, &msta->flags);
++		mt76_npu_ppe_action_event(&dev->mt76, sta->addr, -1,
++					   AIROHA_PPE_WLAN_KEY_PRECHANGE);
++	}
+ 	if (cmd != SET_KEY && idx == *wcid_keyidx)
+ 		*wcid_keyidx = -1;
+ 	if (cmd != SET_KEY && pairwise)
+@@ -379,8 +390,23 @@ mt7996_vif_link_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 				 &msta_link->wcid, cmd);
+ 	if (!err && cmd == SET_KEY) {
+ 		*wcid_keyidx = idx;
+-		if (pairwise)
++		if (pairwise) {
++			struct ieee80211_link_sta *link_sta;
++
+ 			mt7996_sta_pair_key_idx_set(dev, msta, cmd, idx);
++			link_sta = link_sta_dereference_protected(sta, link_id);
++			/* Actual successful per-link data-key command, not the
++			 * outer no-op-success path for a missing link/record.
++			 */
++			if (vif->type == NL80211_IFTYPE_AP && idx < 4 &&
++			    test_bit(MT7996_STA_FLAG_KEY_CHANGING, &msta->flags) &&
++			    link_sta && link_sta->sta == sta &&
++			    mt76_dereference(dev->mt76.wcid[msta_link->wcid.idx],
++					     &dev->mt76) == &msta_link->wcid)
++				mt76_npu_ppe_action_event(&dev->mt76, link_sta->addr,
++						   msta_link->wcid.idx,
++						   AIROHA_PPE_WLAN_KEY_INSTALLED);
++		}
+ 	}
+ 
+ 	/* remove and add beacon in order to enable beacon protection */
+@@ -408,6 +434,7 @@ mt7996_set_hw_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ }
+ 
+ struct mt7996_key_iter_data {
++	int err;
+ 	enum set_key_cmd cmd;
+ 	unsigned int link_id;
+ 	struct mt7996_vif_link *link;
+@@ -430,6 +457,8 @@ mt7996_key_iter(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 
+ 	err = mt7996_vif_link_set_key(hw, it->cmd, vif, sta, it->link_id,
+ 				      it->link, key);
++	if (err && !it->err)
++		it->err = err;
+ 	WARN(err, "key %d not installed on link %u: %d\n", key->keyidx,
+ 	     it->link_id, err);
+ }
+@@ -1151,6 +1180,24 @@ out:
+ 	return ret;
+ }
+ 
++/* A station-wide change can affect any allocated link, including one
++ * not yet active. Record the attempt even if the operation later fails.
++ */
++static void mt7996_sta_mark_hw_attempted(struct mt7996_dev *dev,
++					 struct mt7996_sta *msta)
++{
++	unsigned int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	for (i = 0; i < ARRAY_SIZE(msta->link); i++) {
++		struct mt7996_sta_link *link;
++
++		link = mt7996_sta_link_protected(dev, msta, i);
++		if (link)
++			link->native_hw_attempted = true;
++	}
++}
++
+ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 			  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
+ 			  struct ieee80211_key_conf *key)
+@@ -1202,6 +1249,16 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		links = vif->valid_links;
+ 	else
+ 		links = BIT(0);
++	if (sta)
++		mt7996_sta_mark_hw_attempted(dev, (void *)sta->drv_priv);
++
++	if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) && cmd == SET_KEY) {
++		struct mt7996_sta *msta = (void *)sta->drv_priv;
++
++		set_bit(MT7996_STA_FLAG_KEY_CHANGING, &msta->flags);
++		mt76_npu_ppe_action_event(&dev->mt76, sta->addr, -1,
++					   AIROHA_PPE_WLAN_KEY_PRECHANGE);
++	}
+ 
+ 	/* the links of a station share one RX PN state, seeded before the
+ 	 * key reaches any of them
+@@ -1223,6 +1280,12 @@ static int mt7996_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
+ 		if (err)
+ 			break;
+ 	}
++	if (sta && (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) &&
++	    cmd == SET_KEY && !err) {
++		struct mt7996_sta *msta = (void *)sta->drv_priv;
++
++		clear_bit(MT7996_STA_FLAG_KEY_CHANGING, &msta->flags);
++	}
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return err;
+@@ -1908,6 +1971,8 @@ void mt7996_sta_tx_links_release(struct mt7996_dev *dev,
+ 		return;
+ 
+ 	msta->tx_released_links |= links & sta->valid_links;
++	if (links & sta->valid_links)
++		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
+ 
+ 	pair = BIT(msta->deflink_id) | BIT(msta->seclink_id);
+ 	if (!(pair & links))
+@@ -1965,6 +2030,11 @@ mt7996_mac_sta_init_link(struct mt7996_dev *dev,
+ 	INIT_LIST_HEAD(&msta_link->wcid.poll_list);
+ 	msta_link->sta = msta;
+ 	msta_link->connected = false;
++	msta_link->port_secure = false;
++	msta_link->sta_rec_direct_tx = false;
++	msta_link->native_hw_attempted = false;
++	msta_link->native_remove_vif = NULL;
++	msta_link->native_alloc_generation = READ_ONCE(dev->recovery.generation);
+ 	msta_link->wcid.tx_info = 0;
+ 	msta_link->wcid.sta = 1;
+ 	msta_link->wcid.idx = idx;
+@@ -2143,16 +2213,84 @@ mt7996_sta_epcs_sync(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ 			    &dev->epcs_slot[slot].set);
+ }
+ 
++static bool mt7996_native_remove_resetting(struct mt7996_dev *dev)
++{
++	return !READ_ONCE(dev->recovery.hw_init_done) ||
++	       READ_ONCE(dev->recovery.restart) ||
++	       test_bit(MT76_RESET, &dev->mphy.state) ||
++	       test_bit(MT76_RESTART, &dev->mphy.state) ||
++	       test_bit(MT76_MCU_RESET, &dev->mphy.state);
++}
++
++static bool
++mt7996_native_remove_new_link(struct mt7996_dev *dev,
++			      struct ieee80211_vif *vif,
++			      struct ieee80211_sta *sta,
++			      struct mt7996_sta_link *link)
++{
++	struct mt7996_sta *msta = (void *)sta->drv_priv;
++	u16 wcid;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (!link || vif->type != NL80211_IFTYPE_AP ||
++	    ieee80211_vif_is_mld(vif) || sta->mlo || sta->valid_links ||
++	    sta->epp_peer || msta->vif != (void *)vif->drv_priv ||
++	    msta->deflink_id != 0 || link != &msta->deflink ||
++	    link->sta != msta || link->wcid.link_id != 0 ||
++	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid_flags) ||
++	    test_bit(MT_WCID_FLAG_4ADDR, &link->wcid.flags) ||
++	    msta->conn_state != CONN_STATE_DISCONNECT ||
++	    link->native_hw_attempted || link->sta_rec_active ||
++	    link->sta_rec_reserved || link->sta_rec_direct_tx ||
++	    link->bf_active || link->connected || link->port_secure ||
++	    link->native_alloc_generation !=
++		READ_ONCE(dev->recovery.generation) ||
++	    mt7996_native_remove_resetting(dev))
++		return false;
++	wcid = link->wcid.idx;
++	return wcid < mt7996_wtbl_sta_limit(dev) &&
++	       (dev->mt76.wcid_mask[wcid / 32] & BIT(wcid % 32));
++}
++
+ void mt7996_mac_sta_remove_link(struct mt7996_dev *dev,
+ 				struct ieee80211_sta *sta,
+-				unsigned int link_id, bool flush)
++				unsigned int link_id, bool flush,
++				bool invalidate_ppe)
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_sta_link *msta_link;
++	bool unstarted = false;
+ 
+ 	msta_link = mt76_dereference(msta->link[link_id], &dev->mt76);
+ 	if (!msta_link)
+ 		return;
++	if (flush && invalidate_ppe && msta->vif &&
++	    msta_link->native_remove_vif == msta->vif) {
++		struct ieee80211_vif *vif = container_of((void *)msta->vif,
++							 struct ieee80211_vif, drv_priv);
++		u16 wcid = msta_link->wcid.idx;
++
++		/* PRE unpublished this WCID but still owns the allocation. */
++		unstarted = mt7996_native_remove_new_link(dev, vif, sta, msta_link) &&
++			    msta_link->native_remove_wcid == wcid &&
++			    msta_link->native_remove_generation ==
++				READ_ONCE(dev->recovery.generation) &&
++			    !mt76_dereference(dev->mt76.wcid[wcid], &dev->mt76);
++	}
++	msta_link->native_remove_vif = NULL;
++
++	/* Stop advertising this WCID before it can be reused. */
++	WRITE_ONCE(msta_link->sta_rec_direct_tx, false);
++	WRITE_ONCE(msta_link->port_secure, false);
++	WRITE_ONCE(msta_link->connected, false);
++	if (invalidate_ppe) {
++		if (unstarted)
++			mt76_npu_ppe_invalidate_unstarted(&dev->mt76, sta->addr,
++							 msta_link->wcid.idx, true);
++		else
++			mt76_npu_ppe_invalidate(&dev->mt76, sta->addr,
++						      msta_link->wcid.idx);
++	}
+ 
+ 	/* mac80211 disables EPCS first, and the firmware keeps the priority
+ 	 * of a wcid that leaves with it
+@@ -2241,7 +2379,7 @@ mt7996_mac_sta_remove_links(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	unsigned int link_id;
+ 
+ 	for_each_set_bit(link_id, &links, IEEE80211_MLD_MAX_NUM_LINKS)
+-		mt7996_mac_sta_remove_link(dev, sta, link_id, flush);
++		mt7996_mac_sta_remove_link(dev, sta, link_id, flush, true);
+ }
+ 
+ static int
+@@ -2310,39 +2448,68 @@ error_unlink:
+ 	return err;
+ }
+ 
+-static void mt7996_npu_bypass_flow_cleanup(void *data, u8 *mac,
+-					   struct ieee80211_vif *vif)
++/* An allocated WCID need not be an active, authorized link (MLO keeps
++ * inactive links allocated). The caller holds the station-table mutex.
++ */
++static bool
++mt7996_npu_bypass_link_active(struct mt76_wcid *wcid)
+ {
+-	struct wireless_dev *wdev = ieee80211_vif_to_wdev(vif);
++	struct mt7996_sta_link *link;
++
++	if (!wcid || !wcid->sta || wcid->sta_disabled)
++		return false;
+ 
+-	if (wdev && wdev->netdev)
+-		nf_flow_table_cleanup(wdev->netdev);
++	link = container_of(wcid, struct mt7996_sta_link, wcid);
++	return link->connected && link->port_secure &&
++	       link->sta->conn_state == CONN_STATE_PORT_SECURE;
+ }
+ 
+ static void mt7996_npu_bypass_check(struct mt7996_dev *dev)
+ {
+-	struct mt76_phy *phy5, *phy6;
+-	bool bypass;
++	struct mt76_dev *mdev = &dev->mt76;
++	bool active5 = false, active6 = false, bypass;
++	unsigned int i;
+ 
+-	if (!npu_bypass_5g_with_6g)
+-		return;
++	lockdep_assert_held(&mdev->mutex);
+ 
+-	mutex_lock(&dev->mt76.mutex);
+-	phy5 = dev->mt76.phys[MT_BAND1];
+-	phy6 = dev->mt76.phys[MT_BAND2];
+-	bypass = phy5 && phy5->num_sta > 0 && phy6 && phy6->num_sta > 0;
+-	if (bypass == READ_ONCE(dev->npu_bypass_5g)) {
+-		mutex_unlock(&dev->mt76.mutex);
++	/* This policy is for the MT7996 Airoha PPE downlink path only. */
++	if (!is_mt7996(mdev) || !mt76_npu_device_active(mdev))
+ 		return;
++
++	if (READ_ONCE(npu_bypass_5g_with_6g)) {
++		for (i = 0; i < mt7996_wtbl_sta_limit(dev); i++) {
++			struct mt76_wcid *wcid;
++
++			wcid = mt76_dereference(mdev->wcid[i], mdev);
++			if (!mt7996_npu_bypass_link_active(wcid))
++				continue;
++
++			active5 |= wcid->phy_idx == MT_BAND1;
++			active6 |= wcid->phy_idx == MT_BAND2;
++			if (active5 && active6)
++				break;
++		}
+ 	}
++
++	bypass = active5 && active6;
++	if (bypass == READ_ONCE(dev->npu_bypass_5g))
++		return;
++
+ 	WRITE_ONCE(dev->npu_bypass_5g, bypass);
+-	mutex_unlock(&dev->mt76.mutex);
+ 
+-	if (IS_ENABLED(CONFIG_NF_FLOW_TABLE))
+-		ieee80211_iterate_interfaces(dev->mt76.hw,
+-					     IEEE80211_IFACE_ITER_NORMAL,
+-					     mt7996_npu_bypass_flow_cleanup,
+-					     NULL);
++	/* The station and its key stay valid across a bypass change. */
++	for (i = 0; i < mt7996_wtbl_sta_limit(dev); i++) {
++		struct mt76_wcid *wcid;
++		struct ieee80211_sta *sta;
++
++		wcid = mt76_dereference(mdev->wcid[i], mdev);
++		if (!mt7996_npu_bypass_link_active(wcid) ||
++		    wcid->phy_idx != MT_BAND1)
++			continue;
++
++		sta = wcid_to_sta(wcid);
++		mt76_npu_ppe_invalidate_forwarding(mdev, sta->addr);
++	}
+ }
+ 
+ static int
+@@ -2372,9 +2539,8 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	if (!err)
+ 		msta->seclink_id = mt7996_sta_seclink_get(dev, msta);
+ 
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	mt7996_npu_bypass_check(dev);
++	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return err;
+ }
+@@ -2639,8 +2805,16 @@ mt7996_mac_sta_rec_finish(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	if (!link_conf || !link_sta)
+ 		return -ENOLINK;
+ 
+-	return mt7996_mcu_add_sta(dev, link_conf, link_sta, link, msta_link,
+-				  CONN_STATE_DISCONNECT, false);
++	err = mt7996_mcu_add_sta(dev, link_conf, link_sta, link, msta_link,
++				 CONN_STATE_DISCONNECT, false);
++	/* Only the actual synchronous BASIC disconnect success, not
++	 * STA_REC_CHECK shortcuts or an error, completes the ordinary
++	 * station record. Do not change the existing allocator or keys.
++	 */
++	if (!err && vif->type == NL80211_IFTYPE_AP && !msta_link->sta_rec_reserved)
++		mt76_npu_ppe_action_event(&dev->mt76, link_sta->addr,
++					   msta_link->wcid.idx, AIROHA_PPE_WLAN_STA_REMOVED);
++	return err;
+ }
+ 
+ static void
+@@ -2729,6 +2903,7 @@ mt7996_mac_sta_links_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 
+ 		switch (ev) {
+ 		case MT76_STA_EVENT_ASSOC:
++			WRITE_ONCE(msta_link->port_secure, false);
+ 			msta_link->wcid.sta = 1;
+ 			msta_link->wcid.sta_disabled = 0;
+ 
+@@ -2739,7 +2914,7 @@ mt7996_mac_sta_links_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 				return err;
+ 
+ 			msta_link->sta_rec_active = true;
+-			msta_link->connected = true;
++			WRITE_ONCE(msta_link->connected, true);
+ 			err = mt7996_mcu_add_rate_ctrl(dev, msta_link->sta, vif,
+ 						       link_id, 0);
+ 			if (err)
+@@ -2753,8 +2928,10 @@ mt7996_mac_sta_links_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 						 CONN_STATE_PORT_SECURE, false);
+ 			if (err)
+ 				return err;
++			WRITE_ONCE(msta_link->port_secure, true);
+ 			break;
+ 		case MT76_STA_EVENT_DISASSOC:
++			WRITE_ONCE(msta_link->port_secure, false);
+ 			for (i = 0; i < ARRAY_SIZE(msta_link->twt.flow); i++)
+ 				mt7996_mac_twt_teardown_flow(dev, link,
+ 							     msta_link, i);
+@@ -2816,7 +2993,7 @@ mt7996_mac_sta_clear_connected(struct mt7996_dev *dev, struct mt7996_sta *msta)
+ 
+ 		msta_link = mt7996_sta_link_protected(dev, msta, link_id);
+ 		if (msta_link)
+-			msta_link->connected = false;
++			WRITE_ONCE(msta_link->connected, false);
+ 	}
+ }
+ 
+@@ -2855,6 +3032,13 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (ev == MT76_STA_EVENT_ASSOC)
++		mt7996_sta_mark_hw_attempted(dev, msta);
++	if (ev == MT76_STA_EVENT_ASSOC || ev == MT76_STA_EVENT_DISASSOC) {
++		WRITE_ONCE(msta->conn_state, CONN_STATE_DISCONNECT);
++		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
++	}
++
+ 	if (ev == MT76_STA_EVENT_ASSOC && sta->mlo) {
+ 		err = mt7996_mac_sta_peer_mld(dev, vif, sta);
+ 		if (err)
+@@ -2869,7 +3053,7 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	switch (ev) {
+ 	case MT76_STA_EVENT_ASSOC:
+-		msta->conn_state = CONN_STATE_CONNECT;
++		WRITE_ONCE(msta->conn_state, CONN_STATE_CONNECT);
+ 		/* a hardware restart replays the association with no
+ 		 * sta_set_4addr, and the first STA_REC_RA after the last
+ 		 * CONNECT put the links other than the setup link into power
+@@ -2885,11 +3069,11 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 						     &msta->neg_ttlm);
+ 		break;
+ 	case MT76_STA_EVENT_AUTHORIZE:
+-		msta->conn_state = CONN_STATE_PORT_SECURE;
++		WRITE_ONCE(msta->conn_state, CONN_STATE_PORT_SECURE);
+ 		mt7996_sta_scs_sync(dev, sta);
+ 		break;
+ 	case MT76_STA_EVENT_DISASSOC:
+-		msta->conn_state = CONN_STATE_DISCONNECT;
++		WRITE_ONCE(msta->conn_state, CONN_STATE_DISCONNECT);
+ 		msta->peer_mld_links = 0;
+ 		WRITE_ONCE(msta->neg_ttlm.valid, false);
+ 		mt7996_mac_sta_clear_connected(dev, msta);
+@@ -2897,12 +3081,13 @@ mt7996_mac_sta_event(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	}
+ 
+ out:
++	mt7996_npu_bypass_check(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return err;
+ }
+ 
+-static void
++static int
+ mt7996_mac_sta_links_set_keys(struct mt7996_dev *dev,
+ 			      struct ieee80211_vif *vif,
+ 			      struct ieee80211_sta *sta, unsigned long links)
+@@ -2918,10 +3103,14 @@ mt7996_mac_sta_links_set_keys(struct mt7996_dev *dev,
+ 		};
+ 
+ 		if (!it.link)
+-			continue;
++			return -EINVAL;
+ 
+ 		ieee80211_iter_keys(mt76_hw(dev), vif, mt7996_key_iter, &it);
++		if (it.err)
++			return it.err;
+ 	}
++
++	return 0;
+ }
+ 
+ static bool
+@@ -3072,7 +3261,10 @@ mt7996_mac_sta_links_sync(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		msta_link->wcid.tx_info |= MT_WCID_TX_INFO_SET;
+ 	}
+ 
+-	mt7996_mac_sta_links_set_keys(dev, vif, sta, links & add);
++	/* Don't authorize the new links if hardware key restoration failed. */
++	err = mt7996_mac_sta_links_set_keys(dev, vif, sta, links & add);
++	if (err)
++		return err;
+ 
+ 	updated = new_links;
+ 	if (msta->conn_state == CONN_STATE_PORT_SECURE) {
+@@ -3129,6 +3321,7 @@ mt7996_mac_sta_links_reset(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 		}
+ 
+ 		msta_link->wcid.tx_info &= ~MT_WCID_TX_INFO_SET;
++		WRITE_ONCE(msta_link->port_secure, false);
+ 		/* the firmware entry of a pair member keeps its key */
+ 		if (!mt7996_sta_pair_link(msta, link_id))
+ 			msta_link->wcid.hw_key_idx = -1;
+@@ -3223,6 +3416,7 @@ mt7996_mac_sta_change_links(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ out:
+ 	mt7996_sta_scs_sync(dev, sta);
+ 	mt7996_sta_epcs_sync(dev, (struct mt7996_sta *)sta->drv_priv);
++	mt7996_npu_bypass_check(dev);
+ 	mutex_unlock(&dev->mt76.mutex);
+ 
+ 	return ret;
+@@ -3249,11 +3443,10 @@ mt7996_mac_sta_remove(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 
+ 	mt7996_mac_sta_rec_teardown(dev, vif, sta);
+ 	for (i = 0; i < ARRAY_SIZE(msta->link); i++)
+-		mt7996_mac_sta_remove_link(dev, sta, i, true);
++		mt7996_mac_sta_remove_link(dev, sta, i, true, true);
+ 	mt7996_sta_scs_free(dev, msta);
+-	mutex_unlock(&dev->mt76.mutex);
+-
+ 	mt7996_npu_bypass_check(dev);
++	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+ static void
+@@ -3280,10 +3473,24 @@ mt7996_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ {
+ 	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++	struct mt7996_sta_link *ordinary;
+ 	unsigned int link_id;
++	bool unstarted = false;
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 	spin_lock_bh(&dev->mt76.status_lock);
++	ordinary = mt7996_sta_link_protected(dev, msta, 0);
++	if (ordinary)
++		ordinary->native_remove_vif = NULL;
++	if (mt7996_native_remove_new_link(dev, vif, sta, ordinary) &&
++	    mt76_dereference(dev->mt76.wcid[ordinary->wcid.idx],
++			     &dev->mt76) == &ordinary->wcid) {
++		ordinary->native_remove_wcid = ordinary->wcid.idx;
++		ordinary->native_remove_generation =
++			READ_ONCE(dev->recovery.generation);
++		ordinary->native_remove_vif = msta->vif;
++		unstarted = true;
++	}
+ 
+ 	for (link_id = 0; link_id < ARRAY_SIZE(msta->link); link_id++) {
+ 		struct mt7996_sta_link *msta_link;
+@@ -3295,6 +3502,21 @@ mt7996_sta_pre_rcu_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	}
+ 
+ 	spin_unlock_bh(&dev->mt76.status_lock);
++
++	/* The native peer path no longer resolves this WCID. Revoke the
++	 * AP station's PPE forwarding ownership before the later STA_REC
++	 * destruction. This existing interface waits for old RCU readers
++	 * and initiates affected row closure; it is not a hardware queue
++	 * drain or a lifetime token. Do not hold status_lock while calling.
++	 */
++	if (vif->type == NL80211_IFTYPE_AP) {
++		if (unstarted)
++			mt76_npu_ppe_invalidate_unstarted(&dev->mt76, sta->addr,
++							 ordinary->wcid.idx, false);
++		else
++			mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
++	}
++
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
+@@ -3317,10 +3539,20 @@ mt7996_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (old_state == IEEE80211_STA_AUTHORIZED &&
+ 	    new_state == IEEE80211_STA_ASSOC) {
+ 		struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++		unsigned int i;
+ 
+ 		mutex_lock(&dev->mt76.mutex);
+-		msta->conn_state = CONN_STATE_CONNECT;
++		WRITE_ONCE(msta->conn_state, CONN_STATE_CONNECT);
++		for (i = 0; i < ARRAY_SIZE(msta->link); i++) {
++			struct mt7996_sta_link *link;
++
++			link = mt7996_sta_link_protected(dev, msta, i);
++			if (link)
++				WRITE_ONCE(link->port_secure, false);
++		}
++		mt76_npu_ppe_invalidate_forwarding(&dev->mt76, sta->addr);
+ 		mt7996_sta_scs_sync(dev, sta);
++		mt7996_npu_bypass_check(dev);
+ 		mutex_unlock(&dev->mt76.mutex);
+ 
+ 		return 0;
+@@ -4077,6 +4309,16 @@ static void mt7996_sta_set_airtime_weight(struct ieee80211_hw *hw,
+ 	mutex_unlock(&dev->mt76.mutex);
+ }
+ 
++static void mt7996_sta_forwarding_changed(struct ieee80211_hw *hw,
++				    struct ieee80211_sta *sta)
++{
++	struct mt7996_dev *dev = mt7996_hw_dev(hw);
++
++	mutex_lock(&dev->mt76.mutex);
++	mt76_npu_ppe_invalidate_forwarding(&dev->mt76, sta->addr);
++	mutex_unlock(&dev->mt76.mutex);
++}
++
+ static void mt7996_sta_set_4addr(struct ieee80211_hw *hw,
+ 				 struct ieee80211_vif *vif,
+ 				 struct ieee80211_sta *sta,
+@@ -4089,7 +4331,11 @@ static void mt7996_sta_set_4addr(struct ieee80211_hw *hw,
+ 
+ 	mutex_lock(&dev->mt76.mutex);
+ 
++	if (enabled)
++		mt7996_sta_mark_hw_attempted(dev, msta);
+ 	assign_bit(MT_WCID_FLAG_4ADDR, &msta->wcid_flags, enabled);
++	if (enabled)
++		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
+ 	for_each_sta_active_link(vif, sta, link_sta, link_id) {
+ 		struct mt7996_sta_link *msta_link;
+ 		struct mt7996_vif_link *link;
+@@ -4237,6 +4483,8 @@ static void mt7996_sta_set_decap_offload(struct ieee80211_hw *hw,
+ 	mutex_lock(&dev->mt76.mutex);
+ 
+ 	assign_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid_flags, enabled);
++	if (!enabled)
++		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
+ 	for_each_sta_active_link(vif, sta, link_sta, link_id) {
+ 		struct mt7996_sta_link *msta_link;
+ 		struct mt7996_vif_link *link;
+@@ -4729,6 +4977,114 @@ mt7996_flow_offload_stats(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	return ret;
+ }
+ 
++/* RCU: never substitute the base BSS for a station's actual AP_VLAN.
++ * The peer and radio link must both still be live when a rule is learned.
++ */
++#ifdef CONFIG_MT7996_NPU
++static struct net_device *
++mt7996_native_bridge_peer(struct mt7996_dev *dev, struct mt7996_sta_link *link)
++{
++	struct mt7996_sta *msta = link->sta;
++	struct ieee80211_sta *sta = wcid_to_sta(&link->wcid);
++	struct ieee80211_vif *vif;
++	unsigned int id = link->wcid.link_id;
++	u16 valid;
++
++	if (!msta || !msta->vif || !sta || (void *)sta->drv_priv != msta ||
++	    mt76_wcid_ptr(dev, link->wcid.idx) != &link->wcid ||
++	    mt7996_sta_link(msta, id) != link ||
++	    READ_ONCE(msta->conn_state) != CONN_STATE_PORT_SECURE ||
++	    test_bit(MT7996_STA_FLAG_KEY_CHANGING, &msta->flags) ||
++	    !READ_ONCE(link->port_secure) || !READ_ONCE(link->connected) ||
++	    test_bit(MT_WCID_FLAG_4ADDR, &msta->wcid_flags) ||
++	    !test_bit(MT_WCID_FLAG_HDR_TRANS, &msta->wcid_flags))
++		return NULL;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	valid = READ_ONCE(sta->valid_links);
++	if (valid && (!READ_ONCE(link->wcid.link_valid) ||
++		      !(valid & READ_ONCE(vif->active_links) & BIT(id)) ||
++		      (READ_ONCE(msta->tx_released_links) & BIT(id))))
++		return NULL;
++
++	return ieee80211_sta_ap_bridge_dev(sta);
++}
++
++/* A learned MAC-pair row has one actual WCID/BSS action, no per-packet
++ * selector or address-remap description. Check the programmed record and
++ * current TX identity, not the station's advertised Wi-Fi features.
++ */
++static bool
++mt7996_native_direct_action(struct ieee80211_sta *sta,
++			    struct mt7996_sta_link *link)
++{
++	struct mt7996_sta *msta = link->sta;
++	struct ieee80211_link_sta *link_sta;
++	u8 id = link->wcid.link_id;
++
++	if (!READ_ONCE(link->sta_rec_direct_tx) ||
++	    id >= IEEE80211_MLD_MAX_NUM_LINKS ||
++	    READ_ONCE(msta->deflink_id) != id ||
++	    READ_ONCE(msta->seclink_id) != id ||
++	    READ_ONCE(msta->peer_mld_links))
++		return false;
++
++	link_sta = rcu_dereference(sta->link[id]);
++	return link_sta && link_sta->sta == sta && link_sta->link_id == id &&
++	       ether_addr_equal(link_sta->addr, sta->addr);
++}
++
++/* WDMA1 serves both upper bands. Check the live channel and TX key. */
++static u8
++mt7996_native_protected_path(struct mt7996_dev *dev,
++			     struct ieee80211_sta *sta,
++			     struct mt7996_vif_link *link,
++			     struct mt7996_sta_link *sta_link,
++			     u8 link_id, u8 *key_idx)
++{
++	struct ieee80211_channel *chan;
++	struct mt76_phy *mphy;
++	enum nl80211_band freq;
++	u8 band, radio, idx;
++
++	*key_idx = U8_MAX;
++	band = sta_link->wcid.phy_idx;
++	if (band == MT_BAND1) {
++		freq = NL80211_BAND_5GHZ;
++		radio = DEV_PATH_MTK_NATIVE_RADIO_5GHZ;
++	} else if (band == MT_BAND2) {
++		freq = NL80211_BAND_6GHZ;
++		radio = DEV_PATH_MTK_NATIVE_RADIO_6GHZ;
++	} else {
++		return DEV_PATH_MTK_NATIVE_RADIO_NONE;
++	}
++	if (!is_mt7996(&dev->mt76) ||
++	    sta_link->wcid.link_id != link_id ||
++	    READ_ONCE(link->mt76.link_idx) != link_id ||
++	    READ_ONCE(link->mt76.band_idx) != band ||
++	    sta_link->wcid.offchannel || sta_link->wcid.sta_disabled ||
++	    READ_ONCE(link->mt76.offchannel))
++		return DEV_PATH_MTK_NATIVE_RADIO_NONE;
++
++	/* The live chanctx must resolve to this exact upper physical radio. */
++	mphy = mt76_vif_link_phy(&link->mt76);
++	if (!mphy || mphy != READ_ONCE(dev->mt76.phys[band]) ||
++	    mphy->dev != &dev->mt76 || READ_ONCE(mphy->band_idx) != band ||
++	    !test_bit(MT76_STATE_RUNNING, &mphy->state) ||
++	    READ_ONCE(mphy->offchannel))
++		return DEV_PATH_MTK_NATIVE_RADIO_NONE;
++	chan = READ_ONCE(mphy->chandef.chan);
++	if (!chan || READ_ONCE(chan->band) != freq)
++		return DEV_PATH_MTK_NATIVE_RADIO_NONE;
++
++	idx = READ_ONCE(sta_link->wcid.hw_key_idx);
++	if (idx >= 4 || !ieee80211_sta_tx_ptk_matches(sta, idx))
++		return DEV_PATH_MTK_NATIVE_RADIO_NONE;
++	*key_idx = idx;
++	return radio;
++}
++#endif
++
+ static int
+ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 			     struct ieee80211_vif *vif,
+@@ -4741,12 +5097,13 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	struct mt7996_sta_link *msta_link;
+ 	struct mt7996_vif_link *link;
+ 	struct mtk_wed_device *wed;
++	u8 link_id = READ_ONCE(msta->deflink_id);
+ 
+-	link = mt7996_vif_link(dev, vif, msta->deflink_id);
++	link = mt7996_vif_link(dev, vif, link_id);
+ 	if (!link)
+ 		return -EIO;
+ 
+-	msta_link = mt7996_sta_link(msta, msta->deflink_id);
++	msta_link = mt7996_sta_link(msta, link_id);
+ 	if (!msta_link)
+ 		return -EIO;
+ 
+@@ -4756,12 +5113,20 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 
+ 	wed = mt7996_sta_wed(dev, msta_link);
+ 
++	if (mt76_npu_device_active(&dev->mt76) &&
++	    (test_bit(MT76_RESET, &dev->mphy.state) ||
++	     test_bit(MT76_RESTART, &dev->mphy.state) ||
++	     READ_ONCE(msta->conn_state) != CONN_STATE_PORT_SECURE ||
++	     !READ_ONCE(msta_link->connected) ||
++	     !READ_ONCE(msta_link->port_secure)))
++		return -EAGAIN;
++
+ 	if (!mtk_wed_device_active(wed) &&
+ 	    !mt76_npu_device_active(&dev->mt76))
+ 		return -ENODEV;
+ 
+ 	if (is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76) &&
+-	    !mtk_wed_device_active(wed) && npu_bypass_5g_with_6g &&
++	    !mtk_wed_device_active(wed) && READ_ONCE(npu_bypass_5g_with_6g) &&
+ 	    READ_ONCE(dev->npu_bypass_5g) &&
+ 	    msta_link->wcid.phy_idx == MT_BAND1)
+ 		return -ENODEV;
+@@ -4781,6 +5146,19 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	path->mtk_wdma.bss = link->mt76.idx;
+ 	path->mtk_wdma.queue = 0;
+ 	path->mtk_wdma.wcid = msta_link->wcid.idx;
++#ifdef CONFIG_MT7996_NPU
++	ether_addr_copy(path->mtk_wdma.peer, sta->addr);
++	path->mtk_wdma.native_bridge_ok =
++		mt76_npu_device_active(&dev->mt76) && !mtk_wed_device_active(wed) &&
++		mt7996_native_bridge_peer(dev, msta_link) == ctx->dev &&
++		mt7996_native_direct_action(sta, msta_link);
++	path->mtk_wdma.native_key_idx = U8_MAX;
++	path->mtk_wdma.native_protected_radio = DEV_PATH_MTK_NATIVE_RADIO_NONE;
++	if (path->mtk_wdma.native_bridge_ok)
++		path->mtk_wdma.native_protected_radio =
++			mt7996_native_protected_path(dev, sta, link, msta_link, link_id,
++						    &path->mtk_wdma.native_key_idx);
++#endif
+ 
+ 	if (ieee80211_hw_check(hw, SUPPORTS_AMSDU_IN_AMPDU) &&
+ 	    mtk_wed_is_amsdu_supported(wed))
+@@ -4792,20 +5170,18 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	return 0;
+ }
+ 
+-#if defined(CONFIG_NET_MEDIATEK_SOC_WED) || defined(CONFIG_MT7996_NPU)
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ static int
+ mt7996_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		    struct net_device *netdev, enum tc_setup_type type,
+ 		    void *type_data)
+ {
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		return mt76_wed_net_setup_tc(hw, vif, netdev, type,
+ 					     type_data);
+-#endif
+-	return mt76_npu_net_setup_tc(hw, vif, netdev, type, type_data);
++	return -EOPNOTSUPP;
+ }
+ #endif
+ 
+@@ -5036,6 +5412,7 @@ mt7996_sta_set_epcs(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 	if (!msta_link)
+ 		goto out;
+ 
++	msta_link->native_hw_attempted = true;
+ 	if (epcs)
+ 		ret = mt7996_sta_epcs_enable(dev, vif, msta_link,
+ 					     link_sta->link_id, epcs);
+@@ -5098,6 +5475,7 @@ const struct ieee80211_ops mt7996_ops = {
+ 	.sta_statistics = mt7996_sta_statistics,
+ 	.link_sta_statistics = mt7996_link_sta_statistics,
+ 	.sta_set_4addr = mt7996_sta_set_4addr,
++	.sta_forwarding_changed = mt7996_sta_forwarding_changed,
+ 	.sta_set_scs = mt7996_sta_set_scs,
+ 	.sta_set_decap_offload = mt7996_sta_set_decap_offload,
+ 	.sta_set_airtime_weight = mt7996_sta_set_airtime_weight,
+@@ -5115,7 +5493,7 @@ const struct ieee80211_ops mt7996_ops = {
+ 	.net_fill_forward_path = mt7996_net_fill_forward_path,
+ 	.flow_offload_flush = mt7996_flow_offload_flush,
+ 	.flow_offload_stats = mt7996_flow_offload_stats,
+-#if defined(CONFIG_NET_MEDIATEK_SOC_WED) || defined(CONFIG_MT7996_NPU)
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	.net_setup_tc = mt7996_net_setup_tc,
+ #endif
+ 	.can_start_ap_removal = mt7996_can_start_ap_removal,
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1433,6 +1433,11 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ 	if (!mt7996_has_hwrro(dev) || skb->len < sizeof(*event))
+ 		return;
+ 
++	if (!READ_ONCE(dev->recovery.hw_init_done) ||
++	    READ_ONCE(dev->recovery.restart) ||
++	    test_bit(MT76_RESTART, &dev->mphy.state))
++		return;
++
+ 	skb_pull(skb, sizeof(struct mt7996_mcu_rxd) + 4);
+ 
+ 	switch (le16_to_cpu(event->tag)) {
+@@ -1470,8 +1475,15 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ 
+ 			e = (void *)skb->data;
+ 			session = kzalloc(sizeof(*session), GFP_ATOMIC);
+-			if (!session)
++			if (!session) {
++				if (mt76_npu_device_active(&dev->mt76)) {
++					dev_err_ratelimited(dev->mt76.dev,
++							    "failed to queue RRO session %u deletion\n",
++							    le16_to_cpu(e->session_id));
++					mt7996_rro_queue_reset(dev);
++				}
+ 				break;
++			}
+ 
+ 			session->id = le16_to_cpu(e->session_id);
+ 
+@@ -3068,6 +3080,27 @@ int mt7996_mcu_set_protection(struct mt7996_phy *phy, struct mt7996_vif_link *li
+ 				     MCU_WM_UNI_CMD(BSS_INFO_UPDATE), true);
+ }
+ 
++static void
++mt7996_mcu_group_tx_action(struct mt7996_dev *dev, struct ieee80211_sta *sta)
++{
++	struct mt7996_sta *msta = (struct mt7996_sta *)sta->drv_priv;
++	bool changed = false;
++	unsigned int i;
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	for (i = 0; i < ARRAY_SIZE(msta->link); i++) {
++		struct mt7996_sta_link *link = mt7996_sta_link_protected(dev, msta, i);
++
++		if (!link || !READ_ONCE(link->sta_rec_direct_tx))
++			continue;
++		WRITE_ONCE(link->sta_rec_direct_tx, false);
++		changed = true;
++	}
++	/* ASSOC already withdraws prior forwarding before entering here. */
++	if (changed && READ_ONCE(msta->conn_state) == CONN_STATE_PORT_SECURE)
++		mt76_npu_ppe_invalidate(&dev->mt76, sta->addr, -1);
++}
++
+ static void
+ mt7996_mcu_sta_eht_mld_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 			   struct ieee80211_sta *sta)
+@@ -3083,6 +3116,7 @@ mt7996_mcu_sta_eht_mld_tlv(struct mt7996_dev *dev, struct sk_buff *skb,
+ 		eht_mld->str_cap[i] = 0x7;
+ 
+ 	eht_mld->eml_cap = cpu_to_le16(sta->eml_cap);
++	mt7996_mcu_group_tx_action(dev, sta);
+ }
+ 
+ static int mt7996_mcu_sta_eht_mld(struct mt7996_dev *dev,
+@@ -3106,7 +3140,8 @@ static int mt7996_mcu_sta_eht_mld(struct mt7996_dev *dev,
+ 
+ static int mt7996_mcu_sta_eml_op(struct mt7996_dev *dev,
+ 				 struct mt7996_vif_link *link,
+-				 struct mt7996_sta_link *msta_link, u8 bands)
++				 struct mt7996_sta_link *msta_link,
++				 struct ieee80211_sta *sta, u8 bands)
+ {
+ 	struct sta_rec_eml_op *eml_op;
+ 	struct sk_buff *skb;
+@@ -3121,6 +3156,7 @@ static int mt7996_mcu_sta_eml_op(struct mt7996_dev *dev,
+ 	tlv = mt76_connac_mcu_add_tlv(skb, STA_REC_EML_OP, sizeof(*eml_op));
+ 	eml_op = (struct sta_rec_eml_op *)tlv;
+ 	eml_op->link_bitmap = bands;
++	mt7996_mcu_group_tx_action(dev, sta);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+@@ -3175,14 +3211,14 @@ int mt7996_mcu_set_emlsr_mode(struct mt7996_dev *dev,
+ 
+ 	/* the firmware ignores a new band set while EMLSR is on */
+ 	if (bands && msta->eml_bands && bands != msta->eml_bands) {
+-		ret = mt7996_mcu_sta_eml_op(dev, link, msta_link, 0);
++		ret = mt7996_mcu_sta_eml_op(dev, link, msta_link, sta, 0);
+ 		if (ret)
+ 			return ret;
+ 
+ 		msta->eml_bands = 0;
+ 	}
+ 
+-	ret = mt7996_mcu_sta_eml_op(dev, link, msta_link, bands);
++	ret = mt7996_mcu_sta_eml_op(dev, link, msta_link, sta, bands);
+ 	if (!ret)
+ 		msta->eml_bands = bands;
+ 
+@@ -3262,6 +3298,7 @@ int mt7996_mcu_add_tx_ba(struct mt7996_dev *dev,
+ 		if (enable && !params->amsdu)
+ 			msta_link->wcid.amsdu = false;
+ 
++		msta_link->native_hw_attempted = true;
+ 		ret = mt7996_mcu_sta_ba(dev, &link->mt76, params,
+ 					&msta_link->wcid, enable, true);
+ 		if (ret)
+@@ -3293,6 +3330,7 @@ int mt7996_mcu_add_rx_ba(struct mt7996_dev *dev,
+ 		if (!link)
+ 			continue;
+ 
++		msta_link->native_hw_attempted = true;
+ 		ret = mt7996_mcu_sta_ba(dev, &link->mt76, params,
+ 					&msta_link->wcid, enable, false);
+ 		if (ret)
+@@ -5346,6 +5384,7 @@ int mt7996_mcu_peer_mld_ttlm_req(struct mt7996_dev *dev,
+ 		}
+ 	}
+ 
++	mt7996_mcu_group_tx_action(dev, sta);
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WM_UNI_CMD(PEER_MLD), true);
+ }
+@@ -5426,6 +5465,7 @@ int mt7996_mcu_set_peer_mld(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	cap_entry->type = cpu_to_le32(UNI_CMD_PEER_MLD_CAP_TYPE_AMSDU_MAX_CNT);
+ 	cap_entry->val = cpu_to_le32(31);
+ 
++	mt7996_mcu_group_tx_action(dev, sta);
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_WMWA_UNI_CMD(PEER_MLD), true);
+ 	if (!ret) {
+@@ -5448,9 +5488,14 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ 	struct mt76_wcid *wcid = msta_link ? &msta_link->wcid : link->mt76.wcid;
+ 	struct ieee80211_sta *sta = link_sta ? link_sta->sta : NULL;
+ 	u16 weight = IEEE80211_DEFAULT_AIRTIME_WEIGHT;
++	bool direct_tx = false;
+ 	struct sk_buff *skb;
+ 	int ret;
+ 
++	if (msta_link) {
++		lockdep_assert_held(&dev->mt76.mutex);
++		msta_link->native_hw_attempted = true;
++	}
+ 	if (sta)
+ 		weight = mt7996_sta_airtime_weight((struct mt7996_sta *)
+ 						   sta->drv_priv);
+@@ -5507,12 +5552,21 @@ int mt7996_mcu_add_sta(struct mt7996_dev *dev,
+ 			mt7996_mcu_sta_mld_setup_tlv(dev, skb, link_conf->vif,
+ 						     sta);
+ 			mt7996_mcu_sta_eht_mld_tlv(dev, skb, sta);
++		} else {
++			direct_tx = true;
+ 		}
+ 	}
+ 
+ out:
++	/* This is the actual request format, not a station capability.
++	 * No direct action is advertised for a group or failed record.
++	 */
++	if (msta_link && !direct_tx)
++		WRITE_ONCE(msta_link->sta_rec_direct_tx, false);
+ 	ret = mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				    MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
++	if (msta_link)
++		WRITE_ONCE(msta_link->sta_rec_direct_tx, !ret && direct_tx);
+ 	if (ret || conn_state == CONN_STATE_DISCONNECT)
+ 		return ret;
+ 
+@@ -5567,6 +5621,7 @@ int mt7996_mcu_teardown_mld_sta(struct mt7996_dev *dev,
+ 		return PTR_ERR(skb);
+ 
+ 	mt76_connac_mcu_add_tlv(skb, STA_REC_MLD_OFF, sizeof(struct tlv));
++	WRITE_ONCE(msta_link->sta_rec_direct_tx, false);
+ 
+ 	return mt76_mcu_skb_send_msg(&dev->mt76, skb,
+ 				     MCU_WMWA_UNI_CMD(STA_REC_UPDATE), true);
+@@ -5692,6 +5747,8 @@ void mt7996_mcu_update_sta_rec_bw(void *data, struct ieee80211_sta *sta)
+ 	if (!link_conf)
+ 		return;
+ 
++	lockdep_assert_held(&dev->mt76.mutex);
++	msta_link->native_hw_attempted = true;
+ 	skb = __mt76_connac_mcu_alloc_sta_req(&dev->mt76, &link->mt76,
+ 					      &msta_link->wcid,
+ 					      MT7996_STA_UPDATE_MAX_SIZE);
