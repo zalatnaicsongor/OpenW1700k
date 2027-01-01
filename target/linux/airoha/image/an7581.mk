@@ -68,6 +68,10 @@ define Device/airoha_an7581-evb-multievb
 endef
 TARGET_DEVICES += airoha_an7581-evb-multievb
 
+ifdef CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+  DTS_CPPFLAGS += -DW1700K_L2
+endif
+
 define Device/gemtek_w1700k-ubi
   DEVICE_VENDOR := Gemtek
   DEVICE_MODEL := W1700K

@@ -8,6 +8,19 @@
 	model = "Gemtek W1700K (OpenWrt U-Boot layout)";
 	compatible = "gemtek,w1700k-ubi", "airoha,an7581", "airoha,en7581";
 
+#ifdef W1700K_L2
+	reserved-memory {
+		npu_dma: npu-dma {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0x0 0x1000000>;
+			alignment = <0x0 0x1000000>;
+			/* The NPU can only address the first 1 GiB of DRAM. */
+			alloc-ranges = <0x0 0x80000000 0x0 0x40000000>;
+		};
+	};
+#endif
+
 	leds {
 		led-4 {
 			color = <LED_COLOR_ID_GREEN>;
@@ -38,6 +51,30 @@
 		};
 	};
 };
+
+#ifdef W1700K_L2
+/* The MT7996 token table extends into the default BA reservation. */
+&npu_txbufid {
+	reg = <0x0 0x90c00000 0x0 0xe000>;
+};
+
+/delete-node/ &npu_ba;
+
+&{/reserved-memory} {
+	npu_ba: npu-ba@90c0e000 {
+		no-map;
+		reg = <0x0 0x90c0e000 0x0 0x200000>;
+	};
+};
+
+&npu {
+	resets = <&scuclk EN7581_NPU_RST>;
+	memory-region = <&npu_binary>, <&npu_pkt>, <&npu_txpkt>,
+			<&npu_txbufid>, <&npu_ba>, <&npu_dma>;
+	memory-region-names = "binary", "pkt", "tx-pkt",
+			      "tx-bufid", "ba", "dma";
+};
+#endif
 
 &en7581_pinctrl {
 	uart2_pins: uart2-pins {
