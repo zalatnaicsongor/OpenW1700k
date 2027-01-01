@@ -634,7 +634,7 @@ struct airoha_l2_hw {
 	u32 prior_hash[AIROHA_L2_PPE_COUNT];
 	u64 next_cookie, window_cookie;
 	enum airoha_l2_phase phase;
-	bool idle_ready;
+	bool idle_ready, radio_reset_pending;
 	struct airoha_l2_sample sample; /* cookie zero for a first bind */
 	DECLARE_BITMAP(reserved, PPE_SRAM_NUM_ENTRIES);
 	struct airoha_l2_owner owner[];
@@ -693,13 +693,17 @@ struct airoha_l2_queue {
 	struct airoha_l2_queue_slot slot[];
 };
 
-static bool airoha_l2_exposed(const struct airoha_l2_hw *hw)
+/* A completed radio lifetime permits verified STOP retirement, but still
+ * counts as exposed for the existing quarantined-provider recovery gate.
+ */
+static bool airoha_l2_exposed(const struct airoha_l2_hw *hw, bool retired_ok)
 {
 	unsigned long slot;
 
 	lockdep_assert_held(&airoha_ppe_lock);
 	for_each_set_bit(slot, hw->reserved, PPE_SRAM_NUM_ENTRIES)
-		if (hw->owner[slot].lookup_attempted)
+		if (hw->owner[slot].lookup_attempted &&
+		    (!retired_ok || hw->owner[slot].radio_state != AIROHA_L2_RADIO_COMPLETED))
 			return true;
 	return false;
 }
@@ -1032,7 +1036,7 @@ static int airoha_l2_retire(struct airoha_l2_hw *hw)
 	bool stop = hw->phase == L2_STOP;
 	bool retired = false;
 
-	if (stop && airoha_l2_exposed(hw)) {
+	if (stop && airoha_l2_exposed(hw, true)) {
 		hw->phase = L2_HOLD;
 		return 0;
 	}
@@ -1128,6 +1132,7 @@ static bool airoha_l2_running(struct airoha_l2_queue *q)
 	struct airoha_ppe *ppe = q->ppe;
 
 	return ppe->l2 == q && !ppe->stopping && !ppe->l2_parser_stop &&
+	       !q->hw->radio_reset_pending &&
 	       q->hw->phase != L2_QUARANTINE && q->hw->phase != L2_HOLD;
 }
 
@@ -1257,7 +1262,7 @@ static void airoha_l2_enqueue_hint_locked(struct airoha_ppe *ppe, struct airoha_
 
 	lockdep_assert_held(&airoha_ppe_lock);
 	q = ppe->l2;
-	if (!q || ppe->invalidating || ppe->stopping ||
+	if (!q || q->hw->radio_reset_pending || ppe->invalidating || ppe->stopping ||
 	    ppe->lookup_quarantined || net_ap_native_policy_busy(&init_net))
 		return;
 	rcu_read_lock();
@@ -1296,6 +1301,65 @@ static void airoha_l2_path_changed_locked(struct airoha_ppe *ppe)
 	if (ppe->l2_path_epoch != U64_MAX)
 		ppe->l2_path_epoch++;
 	airoha_l2_prechange_locked(ppe);
+}
+
+/* Called with the radio mutex held, before stopping the old NPU rings.
+ * Do not publish or retire rows until the paired successful full reset.
+ */
+static bool airoha_l2_full_reset_pre_locked(struct airoha_ppe *ppe)
+{
+	struct airoha_l2_hw *hw = ppe->l2 ? ppe->l2->hw : NULL;
+
+	lockdep_assert_held(&airoha_ppe_lock);
+	if (!hw)
+		return false;
+	hw->radio_reset_pending = true;
+	airoha_l2_path_changed_locked(ppe);
+	return hw->phase == L2_STOP;
+}
+
+/* FULL_RESET_DONE describes the whole radio, not an ordinary invalidation
+ * or a peer's inactivity.  Keep the original reservation until the worker
+ * verifies and retires its SRAM row; never thaw a quarantined command port.
+ */
+static void airoha_l2_full_reset_done_locked(struct airoha_ppe *ppe)
+{
+	struct airoha_l2_hw *hw = ppe->l2 ? ppe->l2->hw : NULL;
+	unsigned long i;
+
+	lockdep_assert_held(&flow_offload_mutex);
+	lockdep_assert_held(&airoha_ppe_lock);
+	if (!hw || !hw->radio_reset_pending)
+		return;
+	hw->radio_reset_pending = false;
+	if (hw->phase == L2_QUARANTINE)
+		return;
+	if (hw->phase == L2_IDLE && bitmap_empty(hw->reserved, PPE_SRAM_NUM_ENTRIES))
+		goto complete;
+	if ((hw->phase != L2_STOP && hw->phase != L2_HOLD) ||
+	    !ppe->invalidating || !ppe->l2_window ||
+	    !airoha_l2_classifier_ready_locked(ppe) ||
+	    airoha_native_window_hw_state(ppe) == AIROHA_WINDOW_HW_LOOKUP ||
+	    !airoha_native_window_config_stable(ppe))
+		goto quarantine;
+	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES) {
+		const struct airoha_l2_owner *o = &hw->owner[i];
+
+		if (!o->cookie || o->slot != i ||
+		    o->scope.npu_generation != ppe->l2_parser_generation ||
+		    (o->state != AIROHA_L2_OWNER_CLOSING &&
+		     o->state != AIROHA_L2_OWNER_DETACHED))
+			goto quarantine;
+	}
+	if (airoha_l2_stop(hw))
+		goto quarantine;
+	for_each_set_bit(i, hw->reserved, PPE_SRAM_NUM_ENTRIES)
+		hw->owner[i].radio_state = AIROHA_L2_RADIO_COMPLETED;
+complete:
+	airoha_l2_queue_again_locked(ppe->l2, 0);
+	return;
+quarantine:
+	airoha_ppe_quarantine_tables(ppe);
 }
 
 enum l2_change_kind {
@@ -1687,6 +1751,25 @@ static void airoha_ppe_wlan_action_event(struct airoha_ppe_dev *dev, const u8 *a
 
 	mutex_lock(&flow_offload_mutex);
 	spin_lock_bh(&airoha_ppe_lock);
+	if (!addr && wcid == -1) {
+		if (event == AIROHA_PPE_WLAN_FULL_RESET_PRE) {
+			if (airoha_l2_full_reset_pre_locked(ppe)) {
+				int err;
+
+				/* Drain FE before the radio stops its NPU rings. */
+				spin_unlock_bh(&airoha_ppe_lock);
+				err = airoha_ppe_wait_idle(ppe);
+				spin_lock_bh(&airoha_ppe_lock);
+				if (err)
+					airoha_ppe_quarantine_tables(ppe);
+			}
+			goto out;
+		}
+		if (event == AIROHA_PPE_WLAN_FULL_RESET_DONE) {
+			airoha_l2_full_reset_done_locked(ppe);
+			goto out;
+		}
+	}
 	if (!addr || !is_valid_ether_addr(addr) || wcid < -1 ||
 	    wcid > (int)FIELD_MAX(AIROHA_FOE_MAC_WDMA_WCID))
 		goto stop;
@@ -1835,7 +1918,7 @@ int airoha_l2_can_reset_locked(struct airoha_ppe *ppe)
 	lockdep_assert_held(&airoha_ppe_lock);
 	if (!ppe->l2 || ppe->l2_parser_stop || ppe->stopping)
 		return -ESHUTDOWN;
-	return airoha_l2_exposed(ppe->l2->hw) ? -EBUSY : 0;
+	return airoha_l2_exposed(ppe->l2->hw, false) ? -EBUSY : 0;
 }
 
 /* Invalidate pending observations and a worker waiting for idle. */

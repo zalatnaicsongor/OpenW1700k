@@ -1,0 +1,46 @@
+--- a/mt7996/mac.c
++++ b/mt7996/mac.c
+@@ -2773,7 +2773,8 @@
+ 				ret);
+ 			goto out;
+ 		}
+-		mt7996_ppe_event(mdev, NULL, -1, AIROHA_PPE_WLAN_INVALIDATE);
++		if (!is_mt7996(mdev))
++			mt7996_ppe_event(mdev, NULL, -1, AIROHA_PPE_WLAN_INVALIDATE);
+ 	}
+ 
+ 	mt7996_for_each_phy(dev, phy) {
+@@ -2979,6 +2980,7 @@
+ 	struct ieee80211_hw *hw = mt76_hw(dev);
+ 	struct mt7996_twt_flow *flow, *tmp;
+ 	struct mt7996_phy *phy;
++	bool native_reset;
+ 	int i;
+ 
+ 	spin_lock_bh(&dev->mt76.lock);
+@@ -3005,7 +3007,9 @@
+ 	 * mutex. Keep path resolution closed through the atomic teardown.
+ 	 */
+ 	set_bit(MT76_RESTART, &dev->mphy.state);
+-	mt7996_ppe_event(&dev->mt76, NULL, -1, AIROHA_PPE_WLAN_INVALIDATE);
++	native_reset = is_mt7996(&dev->mt76) && mt76_npu_device_active(&dev->mt76);
++	mt7996_ppe_event(&dev->mt76, NULL, -1, native_reset ?
++			 AIROHA_PPE_WLAN_FULL_RESET_PRE : AIROHA_PPE_WLAN_INVALIDATE);
+ 	mt76_put_kept_links(&dev->mt76);
+ 	for (i = 0; i < 10; i++) {
+ 		if (!mt7996_mac_restart(dev))
+@@ -3073,7 +3077,13 @@
+ 	dev->twt.btwt_mask = 0;
+ 	memset(dev->epcs_slot, 0, sizeof(dev->epcs_slot));
+ 
+-	mt7996_global_wcid_init(dev);
++	/* A successful restart stopped NPU rings, drained/reset WFDMA,
++	 * reloaded the radio and discarded all old host WCIDs. Only now
++	 * may PPE retire the old radio lifetime. RESTART still gates paths.
++	 */
++	if (!mt7996_global_wcid_init(dev) && i < 10 && native_reset &&
++	    mt76_npu_device_active(&dev->mt76) && !READ_ONCE(dev->mt76.npu_paused))
++		mt7996_ppe_event(&dev->mt76, NULL, -1, AIROHA_PPE_WLAN_FULL_RESET_DONE);
+ 	spin_lock_bh(&dev->mt76.lock);
+ 	dev->recovery.hw_full_reset = false;
+ 	spin_unlock_bh(&dev->mt76.lock);

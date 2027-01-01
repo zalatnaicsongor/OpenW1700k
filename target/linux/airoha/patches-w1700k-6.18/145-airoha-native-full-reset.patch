@@ -1,0 +1,12 @@
+--- a/include/linux/soc/airoha/airoha_offload.h
++++ b/include/linux/soc/airoha/airoha_offload.h
+@@ -24,6 +24,9 @@
+ 	AIROHA_PPE_WLAN_FORWARDING,
+ 	AIROHA_PPE_WLAN_UNSTARTED_PRE,
+ 	AIROHA_PPE_WLAN_UNSTARTED_FINAL,
++	/* PRE closes lookup; DONE proves old NPU/WFDMA/radio ownership retired. */
++	AIROHA_PPE_WLAN_FULL_RESET_PRE,
++	AIROHA_PPE_WLAN_FULL_RESET_DONE,
+ };
+ 
+ struct net_device_path_mtk_rx;
