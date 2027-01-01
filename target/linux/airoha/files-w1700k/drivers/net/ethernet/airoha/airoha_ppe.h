@@ -9,6 +9,7 @@
 extern spinlock_t airoha_ppe_lock;
 
 bool airoha_ap_classifier_target(struct airoha_eth *eth);
+int airoha_ap_steer_other_ports(struct airoha_eth *eth);
 bool airoha_l2_classifier_ready_locked(struct airoha_ppe *ppe);
 int airoha_ppe_get_num_stats_entries(struct airoha_ppe *ppe);
 u32 airoha_ppe_get_timestamp(struct airoha_ppe *ppe);

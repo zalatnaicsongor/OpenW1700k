@@ -21,6 +21,12 @@ PKG_BUILD_DEPENDS:=bpf-headers
 
 PKG_BUILD_PARALLEL:=1
 
+PKG_PREPARED_DEPENDS += CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+
+ifdef CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+  PATCH_DIR:=$(CURDIR)/patches-w1700k
+endif
+
 include $(INCLUDE_DIR)/package.mk
 include $(INCLUDE_DIR)/cmake.mk
 include $(INCLUDE_DIR)/bpf.mk
