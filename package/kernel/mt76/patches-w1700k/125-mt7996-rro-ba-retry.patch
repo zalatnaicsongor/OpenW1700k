@@ -1,0 +1,366 @@
+Subject: [PATCH] wifi: mt76: mt7996: renegotiate a skipped RX block ack session
+
+An acknowledged add can still return status 3 while the previous
+session is being deleted. Once that release completes, ask mac80211
+for a fresh negotiation if the same peer and TID still need it.
+
+---
+--- a/mt7996/mt7996.h
++++ b/mt7996/mt7996.h
+@@ -343,6 +343,19 @@ struct mt7996_epcs_set {
+ 	u8 __rsv[2];
+ } __packed;
+ 
++/* NPU RX BA recovery state, protected by wed_rro.lock. */
++struct mt7996_rro_ba {
++	u64 epoch;
++	u64 release_epoch;
++	u32 generation;
++	u16 session_id;
++	u16 release_id;
++	bool installed;
++	bool released;
++	bool skipped;
++	bool queued;
++};
++
+ struct mt7996_sta_ba {
+ 	u16 ssn;
+ 	u16 buf_size;
+@@ -425,6 +438,7 @@ struct mt7996_sta {
+ 	u16 ba_rx_mask;
+ 	struct mt7996_sta_ba ba_tx[IEEE80211_NUM_TIDS];
+ 	struct mt7996_sta_ba ba_rx[IEEE80211_NUM_TIDS];
++	struct mt7996_rro_ba rro_ba[IEEE80211_NUM_TIDS];
+ 
+ 	struct list_head scs_list;
+ 
+@@ -592,7 +606,11 @@ struct mt7996_wed_rro_addr {
+ 
+ struct mt7996_wed_rro_session_id {
+ 	struct list_head list;
++	u64 epoch;
+ 	u16 id;
++	u16 wcid;
++	u8 tid;
++	bool retry;
+ };
+ 
+ struct mt7996_msdu_page {
+@@ -793,6 +811,7 @@ struct mt7996_dev {
+ 		struct work_struct work;
+ 		struct list_head poll_list;
+ 		spinlock_t lock;
++		u64 ba_epoch;
+ 
+ 		struct list_head page_cache;
+ 		struct list_head page_map[MT7996_RRO_MSDU_PG_HASH_SIZE];
+@@ -1052,6 +1071,12 @@ void mt7996_rro_hw_init(struct mt7996_dev *dev);
+ int mt7996_rro_init_tables(struct mt7996_dev *dev);
+ void mt7996_rro_queue_reset(struct mt7996_dev *dev);
+ void mt7996_rro_purge(struct mt7996_dev *dev);
++void mt7996_rro_ba_update(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++			 u8 tid, bool enable, bool cancel);
++bool mt7996_rro_ba_status(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++			  struct mt76_rx_tid *aggr, u8 tid, u32 status, u16 id);
++void mt7996_rro_ba_delete(struct mt7996_dev *dev,
++			 struct mt7996_wed_rro_session_id *entry);
+ void mt7996_wfsys_reset(struct mt7996_dev *dev);
+ irqreturn_t mt7996_irq_handler(int irq, void *dev_instance);
+ u64 __mt7996_get_tsf(struct ieee80211_hw *hw, struct mt7996_vif_link *link);
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -2366,6 +2366,9 @@ mt7996_mac_sta_add(struct mt7996_dev *dev, struct ieee80211_vif *vif,
+ 	msta->tx_released_links = 0;
+ 	msta->ba_tx_mask = 0;
+ 	msta->ba_rx_mask = 0;
++	spin_lock_bh(&dev->wed_rro.lock);
++	memset(msta->rro_ba, 0, sizeof(msta->rro_ba));
++	spin_unlock_bh(&dev->wed_rro.lock);
+ 	msta->vif = mvif;
+ 	INIT_LIST_HEAD(&msta->scs_list);
+ 	err = mt7996_mac_sta_add_links(dev, vif, sta, links);
+@@ -3506,11 +3509,16 @@ mt7996_ampdu_action(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		 */
+ 		mt76_rx_aggr_start(&dev->mt76, &msta->deflink.wcid, tid,
+ 				   ssn, params->buf_size);
++		mt7996_rro_ba_update(dev, &msta->deflink.wcid, tid, true, false);
+ 		ret = mt7996_mcu_add_rx_ba(dev, params, vif, links, true);
++		if (ret)
++			mt7996_rro_ba_update(dev, &msta->deflink.wcid, tid,
++					     false, true);
+ 		mt7996_sta_ba_update(&msta->ba_rx_mask, msta->ba_rx, params,
+ 				     !ret);
+ 		break;
+ 	case IEEE80211_AMPDU_RX_STOP:
++		mt7996_rro_ba_update(dev, &msta->deflink.wcid, tid, false, false);
+ 		mt76_rx_aggr_stop(&dev->mt76, &msta->deflink.wcid, tid);
+ 		mt7996_sta_ba_update(&msta->ba_rx_mask, msta->ba_rx, params,
+ 				     false);
+--- a/mt7996/mcu.c
++++ b/mt7996/mcu.c
+@@ -1462,7 +1462,10 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ 			if (!tid)
+ 				break;
+ 
+-			tid->id = le16_to_cpu(e->id);
++			if (!mt7996_rro_ba_status(dev, wcid, tid, e->tid,
++						  le32_to_cpu(e->status),
++						  le16_to_cpu(e->id)))
++				tid->id = le16_to_cpu(e->id);
+ 			skb_pull(skb, sizeof(*e));
+ 		}
+ 		break;
+@@ -1486,6 +1489,9 @@ mt7996_mcu_wed_rro_event(struct mt7996_dev *dev, struct sk_buff *skb)
+ 			}
+ 
+ 			session->id = le16_to_cpu(e->session_id);
++			session->wcid = le16_to_cpu(e->wlan_id);
++			session->tid = e->tid;
++			mt7996_rro_ba_delete(dev, session);
+ 
+ 			spin_lock_bh(&dev->wed_rro.lock);
+ 			list_add_tail(&session->list, &dev->wed_rro.poll_list);
+--- a/mt7996/init.c
++++ b/mt7996/init.c
+@@ -1331,6 +1331,222 @@ static bool mt7996_rro_work_blocked(struct mt7996_dev *dev)
+ 	       test_bit(MT76_MCU_RESET, &dev->mphy.state);
+ }
+ 
++/* Only a single-link NPU AP peer has a one-to-one BA/session lifetime. */
++static struct mt7996_rro_ba *
++mt7996_rro_ba(struct mt7996_dev *dev, struct mt76_wcid *wcid, u8 tid)
++{
++	struct ieee80211_sta *sta = wcid_to_sta(wcid);
++	struct mt7996_sta *msta;
++	struct ieee80211_vif *vif;
++
++	if (!mt76_npu_device_active(&dev->mt76) || !mt7996_has_hwrro(dev) ||
++	    !sta || sta->mlo || sta->valid_links || tid >= IEEE80211_NUM_TIDS)
++		return NULL;
++
++	msta = (void *)sta->drv_priv;
++	if (wcid != &msta->deflink.wcid || msta->deflink_id != 0 || !msta->vif)
++		return NULL;
++
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	if (vif->type != NL80211_IFTYPE_AP || ieee80211_vif_is_mld(vif))
++		return NULL;
++
++	return &msta->rro_ba[tid];
++}
++
++static bool mt7996_rro_ba_blocked(struct mt7996_dev *dev)
++{
++	return mt7996_rro_work_blocked(dev) ||
++	       READ_ONCE(dev->mt76.npu_paused) ||
++	       test_bit(MT76_RESET, &dev->mphy.state) ||
++	       test_bit(MT76_RESTART, &dev->mphy.state);
++}
++
++void mt7996_rro_ba_update(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++			 u8 tid, bool enable, bool cancel)
++{
++	struct mt7996_rro_ba *ba = mt7996_rro_ba(dev, wcid, tid);
++	u32 generation = READ_ONCE(dev->recovery.generation);
++
++	lockdep_assert_held(&dev->mt76.mutex);
++	if (!ba)
++		return;
++
++	spin_lock_bh(&dev->wed_rro.lock);
++	if (ba->generation != generation || cancel ||
++	    mt7996_rro_ba_blocked(dev) ||
++	    (enable && (!rcu_access_pointer(wcid->aggr[tid]) || ba->epoch)))
++		memset(ba, 0, sizeof(*ba));
++
++	ba->generation = generation;
++	if (enable && rcu_access_pointer(wcid->aggr[tid]) &&
++	    !mt7996_rro_ba_blocked(dev)) {
++		/* A queued event from a former BA or reused WCID cannot match. */
++		if (!++dev->wed_rro.ba_epoch)
++			++dev->wed_rro.ba_epoch;
++		ba->epoch = dev->wed_rro.ba_epoch;
++	} else {
++		/* Remember only an acknowledged successful RRO allocation. */
++		if (ba->epoch && ba->installed && !cancel) {
++			ba->release_epoch = ba->epoch;
++			ba->release_id = ba->session_id;
++			ba->released = false;
++		}
++		ba->epoch = 0;
++	}
++	ba->installed = false;
++	ba->skipped = false;
++	ba->queued = false;
++	spin_unlock_bh(&dev->wed_rro.lock);
++}
++
++bool mt7996_rro_ba_status(struct mt7996_dev *dev, struct mt76_wcid *wcid,
++			  struct mt76_rx_tid *aggr, u8 tid, u32 status, u16 id)
++{
++	struct mt7996_rro_ba *ba = mt7996_rro_ba(dev, wcid, tid);
++	struct mt7996_wed_rro_session_id *entry = NULL;
++
++	if (!ba)
++		return false;
++
++	/* The asynchronous event has no request epoch; status 3 is not a
++	 * successful allocation and its session ID may be a placeholder.
++	 */
++	spin_lock_bh(&dev->wed_rro.lock);
++	if (!ba->epoch || ba->generation != READ_ONCE(dev->recovery.generation) ||
++	    rcu_access_pointer(wcid->aggr[tid]) != aggr ||
++	    mt7996_rro_ba_blocked(dev))
++		goto out;
++
++	if (!status) {
++		if (id > MT7996_RRO_MAX_SESSION)
++			goto out;
++		aggr->id = id;
++		/* The particular session is shared.  An old ID cannot be
++		 * attributed to this BA before its release is observed.
++		 */
++		if (id == MT7996_RRO_MAX_SESSION) {
++			ba->skipped = false;
++			goto out;
++		}
++		if (ba->release_epoch && !ba->released && ba->release_id == id)
++			goto out;
++		ba->session_id = id;
++		ba->installed = true;
++		ba->release_epoch = 0;
++		ba->released = false;
++		ba->skipped = false;
++		ba->queued = false;
++		goto out;
++	}
++
++	if (status != 3) {
++		ba->skipped = false;
++		goto out;
++	}
++	if (ba->installed)
++		goto out;
++
++	if (!ba->release_epoch)
++		goto out;
++	ba->skipped = true;
++	if (!ba->released || ba->queued)
++		goto out;
++
++	entry = kzalloc(sizeof(*entry), GFP_ATOMIC);
++	if (!entry)
++		goto out;
++	entry->retry = true;
++	entry->epoch = ba->epoch;
++	entry->wcid = wcid->idx;
++	entry->tid = tid;
++	ba->queued = true;
++	list_add_tail(&entry->list, &dev->wed_rro.poll_list);
++out:
++	spin_unlock_bh(&dev->wed_rro.lock);
++	if (entry)
++		ieee80211_queue_work(mt76_hw(dev), &dev->wed_rro.work);
++	return true;
++}
++
++void mt7996_rro_ba_delete(struct mt7996_dev *dev,
++			 struct mt7996_wed_rro_session_id *entry)
++{
++	struct mt76_wcid *wcid = mt76_wcid_ptr(dev, entry->wcid);
++	struct mt7996_rro_ba *ba = mt7996_rro_ba(dev, wcid, entry->tid);
++
++	if (!ba)
++		return;
++
++	spin_lock_bh(&dev->wed_rro.lock);
++	if (ba->release_epoch && !ba->released &&
++	    ba->release_id == entry->id &&
++	    ba->generation == READ_ONCE(dev->recovery.generation) &&
++	    !mt7996_rro_ba_blocked(dev))
++		entry->epoch = ba->release_epoch;
++	spin_unlock_bh(&dev->wed_rro.lock);
++}
++
++/* Process a skipped add or the actual successful NPU/WM release.  Never
++ * replay an old SSN: mac80211 sends DELBA and the peer negotiates a new one.
++ */
++static void
++mt7996_rro_ba_finish(struct mt7996_dev *dev,
++		     struct mt7996_wed_rro_session_id *entry)
++{
++	struct mt76_dev *mdev = &dev->mt76;
++	struct mt7996_rro_ba *ba;
++	struct mt76_wcid *wcid;
++	struct ieee80211_sta *sta;
++	struct mt7996_sta *msta;
++	struct ieee80211_vif *vif;
++	bool retry = false;
++
++	if (!entry->epoch || entry->wcid >= ARRAY_SIZE(mdev->wcid))
++		return;
++
++	mutex_lock(&mdev->mutex);
++	wcid = mt76_dereference(mdev->wcid[entry->wcid], mdev);
++	ba = mt7996_rro_ba(dev, wcid, entry->tid);
++	if (!ba || mt7996_rro_ba_blocked(dev))
++		goto out;
++
++	sta = wcid_to_sta(wcid);
++	msta = (void *)sta->drv_priv;
++	vif = container_of((void *)msta->vif, struct ieee80211_vif, drv_priv);
++	spin_lock_bh(&dev->wed_rro.lock);
++	if (ba->generation != READ_ONCE(dev->recovery.generation) ||
++	    (entry->retry ? ba->epoch != entry->epoch :
++	     ba->release_epoch != entry->epoch || ba->release_id != entry->id)) {
++		spin_unlock_bh(&dev->wed_rro.lock);
++		goto out;
++	}
++	if (entry->retry)
++		ba->queued = false;
++	else
++		ba->released = true;
++
++	if (ba->epoch && ba->skipped && !ba->installed && ba->released &&
++	    (msta->ba_rx_mask & BIT(entry->tid)) &&
++	    rcu_access_pointer(wcid->aggr[entry->tid]) &&
++	    !mt7996_rro_ba_blocked(dev)) {
++		/* One fresh negotiation per known old release.  If the next
++		 * add also skips with no known allocation, leave it to SW.
++		 */
++		ba->release_epoch = 0;
++		ba->released = false;
++		ba->skipped = false;
++		ba->queued = false;
++		retry = true;
++	}
++	spin_unlock_bh(&dev->wed_rro.lock);
++
++	if (retry && !mt7996_rro_ba_blocked(dev))
++		ieee80211_stop_rx_ba_session(vif, BIT(entry->tid), sta->addr);
++out:
++	mutex_unlock(&mdev->mutex);
++}
++
+ static void mt7996_wed_rro_work(struct work_struct *work)
+ {
+ 	u32 val = FIELD_PREP(WED_RRO_ADDR_SIGNATURE_MASK, 0xff);
+@@ -1358,9 +1574,17 @@ static void mt7996_wed_rro_work(struct work_struct *work)
+ 				     list);
+ 		list_del_init(&e->list);
+ 
++		if (e->retry) {
++			mt7996_rro_ba_finish(dev, e);
++			kfree(e);
++			continue;
++		}
++
+ 		if (mt76_npu_device_active(&dev->mt76)) {
+ 			int ret = mt7996_npu_rro_reset_session(dev, e->id);
+ 
++			if (!ret)
++				mt7996_rro_ba_finish(dev, e);
+ 			kfree(e);
+ 			if (!ret)
+ 				continue;
