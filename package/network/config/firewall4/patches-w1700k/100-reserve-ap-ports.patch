@@ -1,0 +1,61 @@
+Subject: [PATCH] firewall4: reserve the LAN2 bridge for the PPE
+
+Leave the AP ports out of the inet flowtable. Remove a bridge
+flowtable left by an earlier image and keep software offload on
+other ports. Do not request hardware offload in this profile.
+
+---
+--- a/root/usr/share/ucode/fw4.uc
++++ b/root/usr/share/ucode/fw4.uc
+@@ -759,6 +759,12 @@ return {
+ 			push(devices, ...resolve_wireless_ports(wireless, networks));
+ 		}
+ 
++		// An inet ingress hook on either port prevents native forwarding.
++		if (fs.access('/sys/class/net/lan2/brport'))
++			devices = filter(devices, d => d != 'lan2' &&
++				!(device_is_wireless(d) &&
++				  fs.access(`/sys/class/net/lan2/master/brif/${d}`)));
++
+ 		devices = drop_covered_devices(sort(uniq(devices)));
+ 
+ 		// the same devices serve a hardware flowtable: the software path
+@@ -947,6 +953,14 @@ return {
+ 		        this.static_sets() == (fs.readfile(SETSFILE) ?? ""));
+ 	},
+ 
++	check_bridge_flowtable: function() {
++		for (let item in nft_json_command("list", "flowtables", "bridge"))
++			if (item.flowtable?.table == "fw4" && item.flowtable?.name == "fb")
++				return true;
++
++		return false;
++	},
++
+ 	read_state: function() {
+ 		let fd = fs.open(STATEFILE, "r");
+ 		let state = null;
+@@ -2794,6 +2808,9 @@ return {
+ 
+ 		delete defs.syn_flood;
+ 
++		// Both PPEs are reserved by the dedicated AP image.
++		defs.flow_offloading_hw = false;
++
+ 		this.state.defaults = defs;
+ 	},
+ 
+--- a/root/usr/share/firewall4/templates/ruleset.uc
++++ b/root/usr/share/firewall4/templates/ruleset.uc
+@@ -501,5 +501,11 @@ table inet fw4 {
+ 	}
+ {% fw4.includes('table-append') %}
+ }
++table bridge fw4
++flush table bridge fw4
++{% if (fw4.check_bridge_flowtable()): %}
++delete flowtable bridge fw4 fb
++{% endif %}
++
+ {% fw4.includes('ruleset-append') %}
+ {% fw4.warn_unused_includes() -%}

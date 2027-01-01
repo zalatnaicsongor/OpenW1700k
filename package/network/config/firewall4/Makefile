@@ -15,6 +15,13 @@ PKG_MIRROR_HASH:=a3399c8d732cbdab80f1df2c3c1ecdf2b4902fd520af073199dbd1644d84ef6
 PKG_MAINTAINER:=
 PKG_LICENSE:=ISC
 
+PKG_PREPARED_DEPENDS += CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+
+# Replace the bridge flowtable patch in the dedicated AP image.
+ifdef CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+  PATCH_DIR:=$(CURDIR)/patches-w1700k
+endif
+
 include $(INCLUDE_DIR)/package.mk
 
 define Package/firewall4

@@ -1,0 +1,186 @@
+Subject: [PATCH] net: airoha: reserve both PPEs for the AP bridge
+
+Reject competing flower rules and legacy learns. Route GDM1 and GDM2
+ingress to the CPU, including after HWNAT_INIT. These frames have no
+usable PPE hash, so let the stack hash the original protocol.
+
+---
+--- a/drivers/net/ethernet/airoha/airoha_eth.c
++++ b/drivers/net/ethernet/airoha/airoha_eth.c
+@@ -21,7 +21,7 @@
+ #include <uapi/linux/ppp_defs.h>
+ 
+ #include "airoha_regs.h"
+-#include "airoha_eth.h"
++#include "airoha_ppe.h"
+ 
+ u32 airoha_rr(void __iomem *base, u32 offset)
+ {
+@@ -162,6 +162,45 @@ static void airoha_set_gdm_port_fwd_cfg(struct airoha_eth *eth, u32 addr,
+ 		      FIELD_PREP(GDM_UCFQ_MASK, val));
+ }
+ 
++static u32 airoha_ap_gdm_cpu_port(int id)
++{
++	return id == AIROHA_GDM1_IDX ? FE_PSE_PORT_CDM1 : FE_PSE_PORT_CDM2;
++}
++
++/* HWNAT_INIT also programs GDM1/2. Keep these ports out of the
++ * native bridge's shared PPE lookup domain.
++ */
++int airoha_ap_steer_other_ports(struct airoha_eth *eth)
++{
++	const u32 mask = GDM_OCFQ_MASK | GDM_MCFQ_MASK |
++			 GDM_BCFQ_MASK | GDM_UCFQ_MASK;
++	int id;
++
++	lockdep_assert_held(&flow_offload_mutex);
++	if (!airoha_ap_classifier_target(eth))
++		return 0;
++
++	for (id = AIROHA_GDM1_IDX; id <= AIROHA_GDM2_IDX; id++) {
++		struct airoha_gdm_port *port = eth->ports[id - 1];
++		u32 addr = REG_GDM_FWD_CFG(id);
++		u32 dst, expected;
++
++		if (!port)
++			continue;
++
++		dst = port->users ? airoha_ap_gdm_cpu_port(id) : FE_PSE_PORT_DROP;
++		expected = FIELD_PREP(GDM_OCFQ_MASK, dst) |
++			   FIELD_PREP(GDM_MCFQ_MASK, dst) |
++			   FIELD_PREP(GDM_BCFQ_MASK, dst) |
++			   FIELD_PREP(GDM_UCFQ_MASK, dst);
++		airoha_set_gdm_port_fwd_cfg(eth, addr, dst);
++		if ((airoha_fe_rr(eth, addr) & mask) != expected)
++			return -EIO;
++	}
++
++	return 0;
++}
++
+ static int airoha_set_vip_for_gdm_port(struct airoha_gdm_dev *dev, bool enable)
+ {
+ 	struct airoha_gdm_port *port = dev->port;
+@@ -1031,11 +1070,12 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 	enum dma_data_direction dir = page_pool_get_dma_dir(q->page_pool);
+ 	int qid = q - &q->qdma->q_rx[0], done = 0;
+ 	struct airoha_eth *eth = q->qdma->eth;
++	bool ap_cpu_ports = airoha_ap_classifier_target(eth);
+ 
+ 	while (q->queued && done < budget) {
+ 		struct airoha_queue_entry *e = &q->entry[q->tail];
+ 		struct airoha_qdma_desc *desc = &q->desc[q->tail];
+-		u32 hash, reason, msg1, desc_ctrl, msg2 = 0;
++		u32 hash, reason, sport, msg1, desc_ctrl, msg2 = 0;
+ 		struct airoha_gdm_dev *dev;
+ 		struct net_device *netdev = NULL;
+ 		bool more, first = false, native_sg_valid = false;
+@@ -1176,9 +1216,37 @@ static int airoha_qdma_rx_process(struct airoha_queue *q, int budget)
+ 		}
+ 
+ 		hash = FIELD_GET(AIROHA_RXD4_FOE_ENTRY, msg1);
+-		if (hash != AIROHA_RXD4_FOE_ENTRY)
++		sport = FIELD_GET(QDMA_ETH_RXMSG_SPORT_MASK, msg1);
++		/* GDM1 also receives QDMA/NPU ping-pong traffic. Only the
++		 * physical switch and GDM2 ingress bypass the PPE here.
++		 */
++		if (ap_cpu_ports && q->skb->dev == netdev &&
++		    ((dev->port->id == AIROHA_GDM1_IDX &&
++		      sport >= 0x10 && sport <= 0x14) ||
++		     (dev->port->id == AIROHA_GDM2_IDX && sport == 2))) {
++			struct sk_buff *skb = q->skb;
++			struct metadata_dst *md = skb_metadata_dst(skb);
++
++			/* These ports bypass the PPE. When the DSA tag has been
++			 * stripped in hardware, dissect the real EtherType before
++			 * restoring the protocol required for DSA delivery.
++			 */
++			if (skb->protocol == htons(ETH_P_XDSA) && md &&
++			    md->type == METADATA_HW_PORT_MUX &&
++			    eth_proto_is_802_3(eth_hdr(skb)->h_proto)) {
++				__be16 proto = skb->protocol;
++				u16 network_header = skb->network_header;
++
++				skb->protocol = eth_hdr(skb)->h_proto;
++				skb_reset_network_header(skb);
++				skb_get_hash(skb);
++				skb->network_header = network_header;
++				skb->protocol = proto;
++			}
++		} else if (hash != AIROHA_RXD4_FOE_ENTRY) {
+ 			skb_set_hash(q->skb, jhash_1word(hash, 0),
+ 				     PKT_HASH_TYPE_L4);
++		}
+ 
+ 		reason = FIELD_GET(AIROHA_RXD4_PPE_CPU_REASON, msg1);
+ 		if (reason == PPE_CPU_REASON_HIT_UNBIND_RATE_REACHED &&
+@@ -2470,13 +2538,19 @@ static int airoha_dev_open(struct net_device *netdev)
+ 				GDM_STAG_EN_MASK);
+ 
+ 	airoha_dev_set_xmit_frame_size(netdev);
++
++	mutex_lock(&flow_offload_mutex);
+ 	port->users++;
+ 
+-	if (!airoha_is_lan_gdm_dev(dev) &&
+-	    airoha_ppe_is_enabled(qdma->eth, 1))
++	if (airoha_ap_classifier_target(qdma->eth) &&
++	    port->id <= AIROHA_GDM2_IDX)
++		pse_port = airoha_ap_gdm_cpu_port(port->id);
++	else if (!airoha_is_lan_gdm_dev(dev) &&
++		 airoha_ppe_is_enabled(qdma->eth, 1))
+ 		pse_port = FE_PSE_PORT_PPE2;
+ 	airoha_set_gdm_port_fwd_cfg(qdma->eth, REG_GDM_FWD_CFG(port->id),
+ 				    pse_port);
++	mutex_unlock(&flow_offload_mutex);
+ 
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_enable(dev);
+@@ -2492,12 +2566,14 @@ static int airoha_dev_stop(struct net_device *netdev)
+ 	netif_tx_disable(netdev);
+ 	airoha_set_vip_for_gdm_port(dev, false);
+ 
++	mutex_lock(&flow_offload_mutex);
+ 	if (--port->users)
+ 		airoha_ppe_set_xmit_frame_size(dev);
+ 	else
+ 		airoha_set_gdm_port_fwd_cfg(dev->eth,
+ 					    REG_GDM_FWD_CFG(port->id),
+ 					    FE_PSE_PORT_DROP);
++	mutex_unlock(&flow_offload_mutex);
+ 
+ 	if (netdev->features & NETIF_F_LRO)
+ 		airoha_dev_lro_disable(dev);
+--- a/drivers/net/ethernet/airoha/airoha_ppe.c
++++ b/drivers/net/ethernet/airoha/airoha_ppe.c
+@@ -1980,6 +1980,9 @@ static int airoha_ppe_start(struct airoha_ppe *ppe)
+ 
+ 	airoha_ppe_hw_init(ppe);
+ 	airoha_ppe_foe_flow_stats_reset(ppe, npu);
++	err = airoha_ap_steer_other_ports(eth);
++	if (err)
++		goto error;
+ 	rcu_assign_pointer(eth->npu, npu);
+ 	return airoha_l2_parser_apply(ppe);
+ error:
+@@ -2060,6 +2063,10 @@ int airoha_ppe_setup_tc_block_cb(struct airoha_ppe_dev *dev, void *type_data)
+ 	struct airoha_eth *eth = ppe->eth;
+ 	int err = 0;
+ 
++	/* The native parser occupies both banks. */
++	if (IS_ENABLED(CONFIG_NET_AIROHA_W1700K_L2))
++		return -EOPNOTSUPP;
++
+ 	/* Netfilter flowtable can try to offload flower rules while not all
+ 	 * the net_devices are registered or initialized. Delay offloading
+ 	 * until all net_devices are registered in the system.
+@@ -2086,7 +2093,7 @@ void airoha_ppe_check_skb(struct airoha_ppe_dev *dev, struct sk_buff *skb,
+ 	u32 ppe_hash_mask = airoha_ppe_get_total_num_entries(ppe) - 1;
+ 	u16 now, diff;
+ 
+-	if (hash > ppe_hash_mask)
++	if (IS_ENABLED(CONFIG_NET_AIROHA_W1700K_L2) || hash > ppe_hash_mask)
+ 		return;
+ 
+ 	now = (u16)jiffies;

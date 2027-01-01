@@ -1,0 +1,160 @@
+Subject: [PATCH] wifi: mt76: leave NPU flow setup to the native bridge
+
+Remove the NPU flower callbacks from the dedicated AP build. Keep
+the WED callback for devices that use it.
+
+---
+--- a/mt76.h
++++ b/mt76.h
+@@ -1919,9 +1919,6 @@ int mt76_npu_init(struct mt76_dev *dev, phys_addr_t phy_addr, int type);
+ void mt76_npu_deinit(struct mt76_dev *dev);
+ void mt76_npu_queue_setup(struct mt76_dev *dev, struct mt76_queue *q);
+ void mt76_npu_txdesc_cleanup(struct mt76_queue *q, int index);
+-int mt76_npu_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-			  struct net_device *dev, enum tc_setup_type type,
+-			  void *type_data);
+ int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
+ 			    u32 direction, u32 i_count_addr,
+ 			    u32 o_status_addr, u32 o_count_addr);
+@@ -1970,15 +1967,6 @@ static inline void mt76_npu_txdesc_cleanup(struct mt76_queue *q,
+ {
+ }
+ 
+-static inline int mt76_npu_net_setup_tc(struct ieee80211_hw *hw,
+-					struct ieee80211_vif *vif,
+-					struct net_device *dev,
+-					enum tc_setup_type type,
+-					void *type_data)
+-{
+-	return -EOPNOTSUPP;
+-}
+-
+ static inline int mt76_npu_send_txrx_addr(struct mt76_dev *dev, int ifindex,
+ 					  u32 direction, u32 i_count_addr,
+ 					  u32 o_status_addr, u32 o_count_addr)
+--- a/mt7996/main.c
++++ b/mt7996/main.c
+@@ -5162,20 +5162,18 @@ mt7996_net_fill_forward_path(struct ieee80211_hw *hw,
+ 	return 0;
+ }
+ 
+-#if defined(CONFIG_NET_MEDIATEK_SOC_WED) || defined(CONFIG_MT7996_NPU)
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ static int
+ mt7996_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+ 		    struct net_device *netdev, enum tc_setup_type type,
+ 		    void *type_data)
+ {
+-#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	struct mt7996_dev *dev = mt7996_hw_dev(hw);
+ 
+ 	if (mtk_wed_device_active(&dev->mt76.mmio.wed))
+ 		return mt76_wed_net_setup_tc(hw, vif, netdev, type,
+ 					     type_data);
+-#endif
+-	return mt76_npu_net_setup_tc(hw, vif, netdev, type, type_data);
++	return -EOPNOTSUPP;
+ }
+ #endif
+ 
+@@ -5490,7 +5488,7 @@ const struct ieee80211_ops mt7996_ops = {
+ 	.net_fill_forward_path = mt7996_net_fill_forward_path,
+ 	.flow_offload_flush = mt7996_flow_offload_flush,
+ 	.flow_offload_stats = mt7996_flow_offload_stats,
+-#if defined(CONFIG_NET_MEDIATEK_SOC_WED) || defined(CONFIG_MT7996_NPU)
++#ifdef CONFIG_NET_MEDIATEK_SOC_WED
+ 	.net_setup_tc = mt7996_net_setup_tc,
+ #endif
+ 	.can_start_ap_removal = mt7996_can_start_ap_removal,
+--- a/npu.c
++++ b/npu.c
+@@ -496,89 +496,6 @@ out:
+ }
+ EXPORT_SYMBOL_GPL(mt76_npu_rx_queue_init);
+ 
+-static int mt76_npu_setup_tc_block_cb(enum tc_setup_type type,
+-				      void *type_data, void *cb_priv)
+-{
+-	struct mt76_phy *phy = cb_priv;
+-
+-	if (type != TC_SETUP_CLSFLOWER)
+-		return -EOPNOTSUPP;
+-
+-	if (!mt76_ppe_device_active(phy->dev))
+-		return -EOPNOTSUPP;
+-
+-	return airoha_ppe_dev_setup_tc_block_cb(phy->dev->mmio.ppe_dev,
+-						type_data);
+-}
+-
+-static int mt76_npu_setup_tc_block(struct mt76_phy *phy,
+-				   struct net_device *dev,
+-				   struct flow_block_offload *f)
+-{
+-	flow_setup_cb_t *cb = mt76_npu_setup_tc_block_cb;
+-	static LIST_HEAD(block_cb_list);
+-	struct flow_block_cb *block_cb;
+-
+-	if (f->binder_type != FLOW_BLOCK_BINDER_TYPE_CLSACT_INGRESS)
+-		return -EOPNOTSUPP;
+-
+-	if (!tc_can_offload(dev))
+-		return -EOPNOTSUPP;
+-
+-	f->driver_block_list = &block_cb_list;
+-	switch (f->command) {
+-	case FLOW_BLOCK_BIND:
+-		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+-		if (block_cb) {
+-			flow_block_cb_incref(block_cb);
+-			return 0;
+-		}
+-
+-		block_cb = flow_block_cb_alloc(cb, dev, phy, NULL);
+-		if (IS_ERR(block_cb))
+-			return PTR_ERR(block_cb);
+-
+-		flow_block_cb_incref(block_cb);
+-		flow_block_cb_add(block_cb, f);
+-		list_add_tail(&block_cb->driver_list, &block_cb_list);
+-		return 0;
+-	case FLOW_BLOCK_UNBIND:
+-		block_cb = flow_block_cb_lookup(f->block, cb, dev);
+-		if (!block_cb)
+-			return -ENOENT;
+-
+-		if (!flow_block_cb_decref(block_cb)) {
+-			flow_block_cb_remove(block_cb, f);
+-			list_del(&block_cb->driver_list);
+-		}
+-		return 0;
+-	default:
+-		return -EOPNOTSUPP;
+-	}
+-}
+-
+-int mt76_npu_net_setup_tc(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+-			  struct net_device *dev, enum tc_setup_type type,
+-			  void *type_data)
+-{
+-	struct mt76_phy *phy = hw->priv;
+-
+-	if (!tc_can_offload(dev))
+-		return -EOPNOTSUPP;
+-
+-	if (!mt76_npu_device_active(phy->dev))
+-		return -EOPNOTSUPP;
+-
+-	switch (type) {
+-	case TC_SETUP_BLOCK:
+-	case TC_SETUP_FT:
+-		return mt76_npu_setup_tc_block(phy, dev, type_data);
+-	default:
+-		return -EOPNOTSUPP;
+-	}
+-}
+-EXPORT_SYMBOL_GPL(mt76_npu_net_setup_tc);
+-
+ /* The caller has stopped this NAPI instance; remove the shared handler
+  * before deleting it or freeing the queue's device private memory.
+  */

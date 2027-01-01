@@ -1,0 +1,11 @@
+config KERNEL_NET_AIROHA_W1700K_L2
+	bool "W1700K LAN2 and Wi-Fi bridge offload"
+	depends on TARGET_airoha_an7581_DEVICE_gemtek_w1700k-ubi
+	depends on PACKAGE_airoha-en7581-mt7996-npu-firmware=y
+	depends on PACKAGE_kmod-mt7996-firmware=y
+	help
+	  Offload IPv4 and IPv6 unicast in both directions between LAN2 and
+	  protected 5 GHz and 6 GHz stations. This reserves both PPEs
+	  for bridging and disables routed hardware offload.
+
+	  See target/linux/airoha/w1700k-l2.md for setup and limitations.

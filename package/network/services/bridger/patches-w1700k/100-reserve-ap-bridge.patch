@@ -1,0 +1,85 @@
+Subject: [PATCH] bridger: leave the AP bridge and both PPEs to the driver
+
+Exclude the stock AP bridge before attaching TC programs. Keep
+CPU forwarding on other ports without installing hardware rules.
+
+---
+--- a/ubus.c
++++ b/ubus.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <fnmatch.h>
++#include <string.h>
+ 
+ #include <libubox/kvlist.h>
+ #include <libubus.h>
+@@ -21,6 +22,13 @@ bool bridger_ubus_dev_name_blacklisted(s
+ 	const char *name;
+ 	int rem;
+ 
++	/* Exclude the stock AP bridge before the first TC attachment,
++	 * including during startup before UCI has reached ubus.
++	 */
++	if (!strcmp(dev->ifname, "lan2") || !strcmp(dev->ifname, "br-lan") ||
++	    (dev->master && !strcmp(dev->master->ifname, "br-lan")))
++		return true;
++
+ 	kvlist_for_each(&blacklist, name, list)
+ 		blobmsg_for_each_attr(cur, list, rem) {
+ 			if (!fnmatch(blobmsg_get_string(cur), dev->ifname, 0))
+--- a/nl.c
++++ b/nl.c
+@@ -5,7 +5,6 @@
+ #define _GNU_SOURCE
+ #include <poll.h>
+ #include <sys/socket.h>
+-#include <sys/utsname.h>
+ #include <netinet/if_ether.h>
+ #include <netlink/msg.h>
+ #include <netlink/attr.h>
+@@ -30,7 +29,8 @@
+ static struct nl_sock *event_sock, *cmd_sock;
+ static struct uloop_fd event_fd;
+ static struct uloop_timeout resync_timer;
+-static bool has_flow_offload;
++/* Both PPEs are dedicated to the AP bridge. */
++static const bool has_flow_offload = false;
+ static bool ignore_errors;
+ static bool recv_idle;
+ 
+@@ -1099,25 +1099,6 @@ bridger_open_rtnl_socket(void)
+ 	return sock;
+ }
+ 
+-static bool bridger_has_flow_offload(void)
+-{
+-	struct utsname uts;
+-	char *sep;
+-
+-	if (uname(&uts))
+-		return true;
+-
+-	sep = strchr(uts.release, '.');
+-	if (!sep)
+-		return true;
+-
+-	*sep = 0;
+-	if (atoi(uts.release) < 5)
+-		return false;
+-
+-	return true;
+-}
+-
+ #ifdef NL_UDEBUG
+ static void bridger_nl_udebug_cb(void *priv, struct nl_msg *msg)
+ {
+@@ -1187,8 +1168,6 @@ retry:
+ 
+ int bridger_nl_init(void)
+ {
+-	has_flow_offload = bridger_has_flow_offload();
+-
+ 	cmd_sock = bridger_open_rtnl_socket();
+ 	if (!cmd_sock)
+ 		return -1;

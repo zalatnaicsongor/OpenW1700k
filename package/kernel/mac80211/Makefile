@@ -43,6 +43,8 @@ PKG_CONFIG_DEPENDS:= \
 
 SCAN_DEPS = *.mk
 
+PKG_PREPARED_DEPENDS += CONFIG_KERNEL_NET_AIROHA_W1700K_L2
+
 include $(INCLUDE_DIR)/package.mk
 
 WMENU:=Wireless Drivers
@@ -355,6 +357,7 @@ define Build/Patch
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/mwl,mwl/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/brcm,brcm/)
 	$(call PatchDir,$(PKG_BUILD_DIR),$(PATCH_DIR)/rtl,rtl/)
+	$(if $(CONFIG_KERNEL_NET_AIROHA_W1700K_L2),$(call PatchDir,$(PKG_BUILD_DIR),$(CURDIR)/patches-w1700k,w1700k/))
 	$(if $(QUILT),touch $(PKG_BUILD_DIR)/.quilt_used)
 endef
 

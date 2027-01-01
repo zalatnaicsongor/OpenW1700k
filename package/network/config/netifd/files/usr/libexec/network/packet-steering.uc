@@ -1,6 +1,7 @@
 #!/usr/bin/env ucode
 'use strict';
 import { glob, basename, dirname, readlink, readfile, realpath, writefile, error, open } from "fs";
+import { cursor } from "uci";
 
 let napi_weight = 1.0;
 let cpu_thread_weight = 0.75;
@@ -115,6 +116,43 @@ cpus = slice(cpus, 0, 64);
 if (length(cpus) < 2)
 	exit(0);
 
+// The dedicated W1700K L2 image reserves its NPU DMA pool in DT.
+// Enable the placement only for that profile; a user override or disabled
+// packet steering takes priority.
+let w1700k_online = trim(readfile("/sys/devices/system/cpu/online") ?? "");
+let w1700k_possible = trim(readfile("/sys/devices/system/cpu/possible") ?? "");
+let w1700k_napi_cpus;
+
+function cpu_in_list(id, list) {
+	for (let range in split(list, ",")) {
+		let pair = split(range, "-");
+		if (id >= +pair[0] && id <= +(pair[1] ?? pair[0]))
+			return true;
+	}
+	return false;
+}
+
+if (!disable &&
+    trim(readfile("/tmp/sysinfo/board_name") ?? "") == "gemtek,w1700k-ubi" &&
+    index(readfile("/sys/firmware/devicetree/base/reserved-memory/npu-dma/compatible") ?? "",
+          "shared-dma-pool") >= 0) {
+	let config = cursor();
+	if (config && config.load("network") &&
+	    (config.get_first("network", "globals", "w1700k_napi_offcpu0") ?? "1") == "1")
+		w1700k_napi_cpus = join(",", map(filter(cpus, (cpu) => cpu.id != 0 &&
+			cpu_in_list(cpu.id, w1700k_online)), (cpu) => cpu.id));
+}
+
+// mt76 registers its dummy NAPI netdev before assigning NAPI IDs. Identify
+// the whole same-device worker group, not individual queues by PID order.
+function w1700k_dummy_task(name, dev) {
+	if (!w1700k_napi_cpus || dev.driver != "mt7996e" ||
+	    readfile(`${dev.path}/of_node/airoha,npu`) == null)
+		return false;
+	let m = match(name, /^napi\/(phy[0-9]+)-0$/);
+	return m && realpath(`/sys/class/ieee80211/${m[1]}/device`) == dev.path;
+}
+
 function cpu_add_weight(cpu_id, weight)
 {
 	let cpu = cpus[cpu_id];
@@ -186,6 +224,7 @@ for (let dev in netdevs) {
 	netdev_phys[dev] = pdev;
 }
 
+let w1700k_tasks = [];
 for (let path in glob("/proc/*/exe")) {
 	readlink(path);
 	if (error() != "No such file or directory")
@@ -195,6 +234,8 @@ for (let path in glob("/proc/*/exe")) {
 	let name = task_name(pid);
 	for (let devname in phys_devs) {
 		let dev = phys_devs[devname];
+		if (w1700k_dummy_task(name, dev))
+			push(w1700k_tasks, { pid, dev });
 		if (!task_device_match(name, dev))
 			continue;
 
@@ -348,7 +389,8 @@ function assign_dev_cpu(dev) {
 	if (length(dev.tasks) > 0) {
 		let cpu = dev.napi_cpu = get_next_cpu(napi_weight);
 		for (let task in dev.tasks)
-			set_task_cpu(task, cpu);
+			if (!w1700k_dummy_task(task_name(task), dev))
+				set_task_cpu(task, cpu);
 	}
 
 	if (length(dev.netdev) > 0) {
@@ -384,6 +426,19 @@ for (let devname in phys_devs) {
 	let dev = phys_devs[devname];
 	if (length(dev.phy) > 0)
 		assign_dev_cpu(dev);
+}
+
+// Apply the W1700K mask without adding unmatched dummy workers to the
+// generic tasks/RPS accounting (e.g. when only a secondary PHY has a VAP).
+for (let task in w1700k_tasks) {
+	if (!w1700k_dummy_task(task_name(task.pid), task.dev))
+		continue;
+	let allowed = match(readfile(`/proc/${task.pid}/status`) ?? "",
+		/^Cpus_allowed_list:[ \t]*([0-9,-]+)$/m);
+	// Preserve a manually narrowed mask other than the stock CPU0 pin.
+	if (allowed && (allowed[1] == "0" ||
+	    allowed[1] == w1700k_online || allowed[1] == w1700k_possible))
+		set_task_cpu(task.pid, w1700k_napi_cpus);
 }
 
 if (debug > 1)

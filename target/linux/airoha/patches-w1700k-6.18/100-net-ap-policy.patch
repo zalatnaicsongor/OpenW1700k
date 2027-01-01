@@ -1,0 +1,391 @@
+Subject: [PATCH] net: notify AP drivers before forwarding policy changes
+
+Stop hardware lookup before attaching a hook. Count overlapping
+changes until the last writer finishes, including rollback. Notify
+consumers of VLAN changes after the update.
+
+---
+--- a/net/core/Makefile
++++ b/net/core/Makefile
+@@ -49,3 +49,5 @@ obj-$(CONFIG_NET_TEST) += net_test.o
+ obj-$(CONFIG_NET_DEVMEM) += devmem.o
+ obj-$(CONFIG_DEBUG_NET) += lock_debug.o
+ obj-$(CONFIG_FAIL_SKB_REALLOC) += skb_fault_injection.o
++
++obj-y += ap_native_policy.o
+--- a/kernel/bpf/tcx.c
++++ b/kernel/bpf/tcx.c
+@@ -1,6 +1,7 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2023 Isovalent */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/bpf.h>
+ #include <linux/bpf_mprog.h>
+ #include <linux/netdevice.h>
+@@ -15,6 +16,10 @@ int tcx_prog_attach(const union bpf_attr *attr, struct bpf_prog *prog)
+ 	struct bpf_prog *replace_prog = NULL;
+ 	struct net_device *dev;
+ 	int ret;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	rtnl_lock();
+ 	dev = __dev_get_by_index(net, attr->target_ifindex);
+@@ -146,6 +151,10 @@ static int tcx_link_prog_attach(struct bpf_link *link, u32 flags, u32 id_or_fd,
+ 	struct bpf_mprog_entry *entry, *entry_new;
+ 	struct net_device *dev = tcx->dev;
+ 	int ret;
++	CLASS(ap_policy, change)(dev_net(dev));
++
++	if (change.err)
++		return change.err;
+ 
+ 	ASSERT_RTNL();
+ 	entry = tcx_entry_fetch_or_create(dev, ingress, &created);
+@@ -207,6 +216,7 @@ static int tcx_link_update(struct bpf_link *link, struct bpf_prog *nprog,
+ 	bool ingress = link->attach_type == BPF_TCX_INGRESS;
+ 	struct bpf_mprog_entry *entry, *entry_new;
+ 	struct net_device *dev;
++	struct net *guard_net = NULL;
+ 	int ret = 0;
+ 
+ 	rtnl_lock();
+@@ -215,6 +225,10 @@ static int tcx_link_update(struct bpf_link *link, struct bpf_prog *nprog,
+ 		ret = -ENOLINK;
+ 		goto out;
+ 	}
++	ret = net_ap_native_policy_begin(dev_net(dev));
++	if (ret)
++		goto out;
++	guard_net = dev_net(dev);
+ 	if (oprog && link->prog != oprog) {
+ 		ret = -EPERM;
+ 		goto out;
+@@ -239,6 +253,8 @@ static int tcx_link_update(struct bpf_link *link, struct bpf_prog *nprog,
+ 		bpf_mprog_commit(entry);
+ 	}
+ out:
++	if (guard_net)
++		net_ap_native_policy_end(guard_net);
+ 	rtnl_unlock();
+ 	return ret;
+ }
+--- a/net/sched/cls_api.c
++++ b/net/sched/cls_api.c
+@@ -9,6 +9,7 @@
+  * Eduardo J. Blanco <ejbs@netlabs.com.uy> :990222: kmod support
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+@@ -2277,6 +2278,10 @@ static int tc_new_tfilter(struct sk_buff *skb, struct nlmsghdr *n,
+ 	enum tcf_tp_insert_state tp_state;
+ 	bool rtnl_held = false;
+ 	u32 flags;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ replay:
+ 	tp_state = TP_NOT_CREATED;
+@@ -2525,6 +2530,10 @@ static int tc_del_tfilter(struct sk_buff *skb, struct nlmsghdr *n,
+ 	void *fh = NULL;
+ 	int err;
+ 	bool rtnl_held = false;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*t), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -3159,6 +3168,11 @@ static int tc_ctl_chain(struct sk_buff *skb, struct nlmsghdr *n,
+ 	struct tcf_block *block;
+ 	unsigned long cl;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_NEWCHAIN ||
++				 n->nlmsg_type == RTM_DELCHAIN ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ replay:
+ 	q = NULL;
+--- a/net/sched/sch_api.c
++++ b/net/sched/sch_api.c
+@@ -11,6 +11,7 @@
+  * Jamal Hadi Salim <hadi@nortelnetworks.com>: 990601: ingress support
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/module.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+@@ -221,6 +222,10 @@ static struct Qdisc_ops *qdisc_lookup_default(const char *name)
+ int qdisc_set_default(const char *name)
+ {
+ 	const struct Qdisc_ops *ops;
++	CLASS(ap_policy, change)(&init_net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	if (!capable(CAP_NET_ADMIN))
+ 		return -EPERM;
+@@ -1570,6 +1575,10 @@ static int tc_get_qdisc(struct sk_buff *skb, struct nlmsghdr *n,
+ 	struct nlattr *tca[TCA_MAX + 1];
+ 	struct net_device *dev;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_DELQDISC ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -1828,6 +1837,10 @@ static int tc_modify_qdisc(struct sk_buff *skb, struct nlmsghdr *n,
+ 	struct net_device *dev;
+ 	struct tcmsg *tcm;
+ 	int err;
++	CLASS(ap_policy, change)(net);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+@@ -2323,6 +2336,11 @@ static int tc_ctl_tclass(struct sk_buff *skb, struct nlmsghdr *n,
+ 	struct nlattr *tca[TCA_MAX + 1];
+ 	struct net_device *dev;
+ 	int err;
++	CLASS(ap_policy, change)(n->nlmsg_type == RTM_NEWTCLASS ||
++				 n->nlmsg_type == RTM_DELTCLASS ? net : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	err = nlmsg_parse_deprecated(n, sizeof(*tcm), tca, TCA_MAX,
+ 				     rtm_tca_policy, extack);
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -3225,6 +3225,8 @@ enum netdev_cmd {
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_USED,
+ 	NETDEV_OFFLOAD_XSTATS_REPORT_DELTA,
+ 	NETDEV_XDP_FEAT_CHANGE,
++	NETDEV_VLAN_CHANGE,	/* VLAN forwarding configuration changed */
++	NETDEV_BRIDGE_VLAN_POLICY_CHANGE, /* Bridge VLAN post event, master dev */
+ };
+ const char *netdev_cmd_to_name(enum netdev_cmd cmd);
+ 
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -68,6 +68,7 @@
+  *				        - netif_rx() feedback
+  */
+ 
++#include <linux/ap_native_policy.h>
+ #include <linux/uaccess.h>
+ #include <linux/bitmap.h>
+ #include <linux/capability.h>
+@@ -1872,7 +1873,7 @@ const char *netdev_cmd_to_name(enum netdev_cmd cmd)
+ 	N(SVLAN_FILTER_PUSH_INFO) N(SVLAN_FILTER_DROP_INFO)
+ 	N(PRE_CHANGEADDR) N(OFFLOAD_XSTATS_ENABLE) N(OFFLOAD_XSTATS_DISABLE)
+ 	N(OFFLOAD_XSTATS_REPORT_USED) N(OFFLOAD_XSTATS_REPORT_DELTA)
+-	N(XDP_FEAT_CHANGE)
++	N(XDP_FEAT_CHANGE) N(VLAN_CHANGE) N(BRIDGE_VLAN_POLICY_CHANGE)
+ 	}
+ #undef N
+ 	return "UNKNOWN_NETDEV_EVENT";
+@@ -9615,7 +9616,16 @@ static void dev_change_rx_flags(struct net_device *dev, int flags)
+ 		ops->ndo_change_rx_flags(dev, flags);
+ }
+ 
+-int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
++/* A promiscuous bridge needs a local copy. Changing PROMISC alone does not
++ * emit NETDEV_CHANGE.
++ */
++static bool net_ap_native_promisc_master(const struct net_device *dev)
++{
++	return netif_is_bridge_master(dev) && net_eq(dev_net(dev), &init_net);
++}
++
++static int __dev_set_promiscuity_guarded(struct net_device *dev, int inc,
++					 bool notify, bool already_guarded)
+ {
+ 	unsigned int old_flags = dev->flags;
+ 	unsigned int promiscuity, flags;
+@@ -9638,6 +9648,11 @@ int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
+ 	} else {
+ 		flags = old_flags | IFF_PROMISC;
+ 	}
++	CLASS(ap_policy, change)(!already_guarded && flags != old_flags &&
++				 net_ap_native_promisc_master(dev) ? dev_net(dev) : NULL);
++
++	if (change.err)
++		return change.err;
+ 	WRITE_ONCE(dev->promiscuity, promiscuity);
+ 	if (flags != old_flags) {
+ 		WRITE_ONCE(dev->flags, flags);
+@@ -9671,6 +9686,11 @@ int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
+ 	return 0;
+ }
+ 
++int __dev_set_promiscuity(struct net_device *dev, int inc, bool notify)
++{
++	return __dev_set_promiscuity_guarded(dev, inc, notify, false);
++}
++
+ int netif_set_promiscuity(struct net_device *dev, int inc)
+ {
+ 	unsigned int old_flags = dev->flags;
+@@ -9755,10 +9775,18 @@ int __dev_change_flags(struct net_device *dev, unsigned int flags,
+ 		       struct netlink_ext_ack *extack)
+ {
+ 	unsigned int old_flags = dev->flags;
++	bool promisc_guard = ((flags ^ dev->gflags) & IFF_PROMISC) &&
++			     net_ap_native_promisc_master(dev);
+ 	int ret;
+ 
+ 	ASSERT_RTNL();
+ 
++	/* Fail before changing any flags, then cover the entire update. */
++	CLASS(ap_policy, change)(promisc_guard ? dev_net(dev) : NULL);
++
++	if (change.err)
++		return change.err;
++
+ 	/*
+ 	 *	Set the flags on our device.
+ 	 */
+@@ -9794,13 +9822,20 @@ int __dev_change_flags(struct net_device *dev, unsigned int flags,
+ 
+ 	if ((flags ^ dev->gflags) & IFF_PROMISC) {
+ 		int inc = (flags & IFF_PROMISC) ? 1 : -1;
+-		old_flags = dev->flags;
++		int err;
+ 
++		old_flags = dev->flags;
+ 		dev->gflags ^= IFF_PROMISC;
+-
+-		if (__dev_set_promiscuity(dev, inc, false) >= 0)
++		err = __dev_set_promiscuity_guarded(dev, inc, false, promisc_guard);
++		if (err >= 0) {
+ 			if (dev->flags != old_flags)
+ 				dev_set_rx_mode(dev);
++		} else if (promisc_guard) {
++			/* Keep the old flags and reference count on error. */
++			dev->gflags ^= IFF_PROMISC;
++			if (!ret)
++				ret = err;
++		}
+ 	}
+ 
+ 	/* NOTE: order of synchronization of IFF_PROMISC and IFF_ALLMULTI
+@@ -10454,6 +10489,10 @@ static int dev_xdp_attach(struct net_device *dev, struct netlink_ext_ack *extack
+ 	enum bpf_xdp_mode mode;
+ 	bpf_op_t bpf_op;
+ 	int err;
++	CLASS(ap_policy, change)(link || new_prog ? dev_net(dev) : NULL);
++
++	if (change.err)
++		return change.err;
+ 
+ 	ASSERT_RTNL();
+ 
+@@ -10633,6 +10672,7 @@ static int bpf_xdp_link_update(struct bpf_link *link, struct bpf_prog *new_prog,
+ 			       struct bpf_prog *old_prog)
+ {
+ 	struct bpf_xdp_link *xdp_link = container_of(link, struct bpf_xdp_link, link);
++	struct net *guard_net = NULL;
+ 	enum bpf_xdp_mode mode;
+ 	bpf_op_t bpf_op;
+ 	int err = 0;
+@@ -10645,6 +10685,11 @@ static int bpf_xdp_link_update(struct bpf_link *link, struct bpf_prog *new_prog,
+ 		goto out_unlock;
+ 	}
+ 
++	err = net_ap_native_policy_begin(dev_net(xdp_link->dev));
++	if (err)
++		goto out_unlock;
++	guard_net = dev_net(xdp_link->dev);
++
+ 	if (old_prog && link->prog != old_prog) {
+ 		err = -EPERM;
+ 		goto out_unlock;
+@@ -10676,6 +10721,8 @@ static int bpf_xdp_link_update(struct bpf_link *link, struct bpf_prog *new_prog,
+ 	bpf_prog_put(old_prog);
+ 
+ out_unlock:
++	if (guard_net)
++		net_ap_native_policy_end(guard_net);
+ 	rtnl_unlock();
+ 	return err;
+ }
+--- a/net/8021q/vlan_netlink.c
++++ b/net/8021q/vlan_netlink.c
+@@ -108,7 +108,7 @@ static int vlan_changelink(struct net_device *dev, struct nlattr *tb[],
+ 	struct ifla_vlan_flags *flags;
+ 	struct ifla_vlan_qos_mapping *m;
+ 	struct nlattr *attr;
+-	int rem, err;
++	int rem, err = 0;
+ 
+ 	if (data[IFLA_VLAN_FLAGS]) {
+ 		flags = nla_data(data[IFLA_VLAN_FLAGS]);
+@@ -129,10 +129,15 @@ static int vlan_changelink(struct net_device *dev, struct nlattr *tb[],
+ 			m = nla_data(attr);
+ 			err = vlan_dev_set_egress_priority(dev, m->from, m->to);
+ 			if (err)
+-				return err;
++				break;
+ 		}
+ 	}
+-	return 0;
++	if (dev->reg_state == NETREG_REGISTERED &&
++	    (data[IFLA_VLAN_FLAGS] || data[IFLA_VLAN_INGRESS_QOS] ||
++	     data[IFLA_VLAN_EGRESS_QOS]))
++		call_netdevice_notifiers(NETDEV_VLAN_CHANGE, dev);
++
++	return err;
+ }
+ 
+ static int vlan_newlink(struct net_device *dev,
+--- a/net/netfilter/core.c
++++ b/net/netfilter/core.c
+@@ -7,6 +7,7 @@
+  * This code is GPL.
+  */
+ #include <linux/kernel.h>
++#include <linux/ap_native_policy.h>
+ #include <linux/netfilter.h>
+ #include <net/protocol.h>
+ #include <linux/init.h>
+@@ -441,9 +442,22 @@ static int __nf_register_net_hook(struct net *net, int pf,
+ 	new_hooks = nf_hook_entries_grow(p, reg);
+ 
+ 	if (!IS_ERR(new_hooks)) {
++		bool fence = pf == NFPROTO_BRIDGE || pf == NFPROTO_NETDEV ||
++			     (pf == NFPROTO_INET && reg->hooknum == NF_INET_INGRESS);
++
+ 		hooks_validate(new_hooks);
++		if (fence) {
++			err = net_ap_native_policy_begin(net);
++			if (err) {
++				mutex_unlock(&nf_hook_mutex);
++				kvfree(new_hooks);
++				return err;
++			}
++		}
+ 		rcu_assign_pointer(*pp, new_hooks);
+ 		bump_hook_base_seq(net);
++		if (fence)
++			net_ap_native_policy_end(net);
+ 	}
+ 
+ 	mutex_unlock(&nf_hook_mutex);
